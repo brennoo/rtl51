@@ -1,0 +1,29 @@
+pkg/rtl837x/nic.go
+  s_5e9131d408b6ac::t_bd6d3ee02e3db8 27-28,230-234
+  s_5e9131d408b6ac::t_ee7d335fbfc928 228-229
+  s_5e9131d408b6ac::t_e61f9ccf234b66 235-236
+pkg/rtl837x/soc_test.go
+  s_5e9131d408b6ac::t_96245148d72712 213-259
+pkg/rtl837x/asic.go
+  s_5e9131d408b6ac::t_2175121cac245a 428,430,436,438,468,521-522
+  s_5e9131d408b6ac::t_dcdcb0d7a256fb 526
+  s_5e9131d408b6ac::t_96245148d72712 90
+pkg/rtl837x/asic_test.go
+  s_5e9131d408b6ac::t_11410514be9a8c 1-132
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "01206499ac17cf62d836a8d3b107157fbf915390",
+  "prompts": {},
+  "sessions": {
+    "s_5e9131d408b6ac": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "abbca086-49dd-4bf4-b7d2-78f88ee3c1e2",
+        "model": "claude-sonnet-5"
+      },
+      "human_author": "Brenno Oliveira <brenno.oliveira@deliveryhero.com>"
+    }
+  }
+}
