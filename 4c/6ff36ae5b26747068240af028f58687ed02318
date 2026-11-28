@@ -1,0 +1,61 @@
+pkg/rtl837x/boards.go
+  s_ff03c8e7aa4658::t_e0faa3ba019bfe 1-14
+pkg/rtl837x/asic.go
+  s_ff03c8e7aa4658::t_5463ba111c0150 517,519
+  s_ff03c8e7aa4658::t_bc22fb354a8f3a 180
+  s_ff03c8e7aa4658::t_d6aa03e3d29bfe 57,59-60
+  s_ff03c8e7aa4658::t_4f59e0eb91a3b9 281
+  s_ff03c8e7aa4658::t_981c90cf699a42 556,562,566
+  s_ff03c8e7aa4658::t_db4f44db8cd9b4 578-584
+  s_ff03c8e7aa4658::t_3820b7ef2bb4ec 605,613
+  s_ff03c8e7aa4658::t_2d869ddf3bd986 99
+  s_ff03c8e7aa4658::t_6b19df35dabc6f 198-226,231,234-277,279-280,282-292,295-299,302,304-324
+  s_ff03c8e7aa4658::t_3c0d5927f0daec 278
+pkg/rtl837x/switch.go
+  s_ff03c8e7aa4658::t_5852029b2faf82 318
+  s_ff03c8e7aa4658::t_d8d499609ef977 85-86
+  s_ff03c8e7aa4658::t_4766f12aeeea34 292-294,296,298,305
+  s_ff03c8e7aa4658::t_5c53ec444bd28a 412
+  s_ff03c8e7aa4658::t_4f5d74aba2b22f 462,464
+  s_ff03c8e7aa4658::t_62e2262c1c0ca9 285
+  s_ff03c8e7aa4658::t_098badcb452b9a 200-202
+  s_ff03c8e7aa4658::t_9245b6b32c64cd 368
+  s_ff03c8e7aa4658::t_6cb8d614701f52 1-38,41-84,87-123,125-131,137-165,167-199,203-223,226-284,286-291,295,297,299,302-303,306-317,319-338,341-367,369-411,413-419,423-449,452-461,463,465-525
+  s_ff03c8e7aa4658::t_8bf0df57c282b1 300-301,304
+  s_ff03c8e7aa4658::t_7f5b231b83abff 39-40
+  s_ff03c8e7aa4658::t_62612379dab313 166
+  s_ff03c8e7aa4658::t_a8709f63ce6a7e 420-422
+  s_ff03c8e7aa4658::t_969e7d9d7681ff 450-451
+  s_ff03c8e7aa4658::t_d849813555ff77 124,132-136
+  s_ff03c8e7aa4658::t_0d5c7c883a20ab 224-225
+  s_ff03c8e7aa4658::t_cb7069f26469c0 339-340
+pkg/rtl837x/switch_test.go
+  s_ff03c8e7aa4658::t_d434fafa46ada9 554
+  s_ff03c8e7aa4658::t_da5ceae60b2ec9 1-82,89-198,200-490,492-511,513-546,549,551-553,555-746,750-755,758-765,768-796,800-830
+  s_ff03c8e7aa4658::t_17e255c7bc7dbc 766-767
+  s_ff03c8e7aa4658::t_996968dce56787 83-88
+  s_ff03c8e7aa4658::t_967cc70a33d531 199
+  s_ff03c8e7aa4658::t_68851d7d6624d8 547-548,550
+  s_ff03c8e7aa4658::t_a7e269d5e80cb8 747-749
+  s_ff03c8e7aa4658::t_a543a379e9d00d 756-757
+  s_ff03c8e7aa4658::t_e2bf309fae4c0a 797-799
+  s_ff03c8e7aa4658::t_0fbbcc6ea9e16d 491,512
+pkg/rtl837x/asic_test.go
+  s_ff03c8e7aa4658::t_a42a0e6d6e75ee 133-153
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "4c6ff36ae5b26747068240af028f58687ed02318",
+  "prompts": {},
+  "sessions": {
+    "s_ff03c8e7aa4658": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d79fbc99-571b-4d63-96af-c78be4540c56",
+        "model": "arn:aws:bedrock:us-east-1:859822527547:application-inference-profile/wm8snz9s5mkh"
+      },
+      "human_author": "Brenno Oliveira <brenno.oliveira@deliveryhero.com>"
+    }
+  }
+}
