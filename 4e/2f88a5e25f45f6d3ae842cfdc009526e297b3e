@@ -1,0 +1,52 @@
+pkg/rtl837x/attachment.go
+  s_ff03c8e7aa4658::t_473623f6aa92fe 1-114
+pkg/netbridge/netbridge.go
+  s_ff03c8e7aa4658::t_431f315605a0e6 55
+  s_ff03c8e7aa4658::t_4a772b53dff9a4 443-456
+  s_ff03c8e7aa4658::t_74389f3fd0fb98 710
+  s_ff03c8e7aa4658::t_4585f0524e5713 34,38,41
+  s_ff03c8e7aa4658::t_8cbb87937c9812 184
+  s_ff03c8e7aa4658::t_50846aa479f420 86,111-114,116
+  s_ff03c8e7aa4658::t_b84bae73ce9680 173
+  s_ff03c8e7aa4658::t_1b53e25524172f 32-33
+pkg/rtl837x/switch_test.go
+  s_ff03c8e7aa4658::t_71e478d454fea1 25-27,51-57
+pkg/rtl837x/nic.go
+  s_ff03c8e7aa4658::t_a52419dbe6a40d 130,133-134
+  s_ff03c8e7aa4658::t_733c410a9cb3e7 196,209,216-217,219,223
+  s_ff03c8e7aa4658::t_698af614e5f81e 40-42
+pkg/rtl837x/asic.go
+  s_ff03c8e7aa4658::t_bd715c87f8f4a1 133-134
+pkg/rtl837x/regression_test.go
+  s_ff03c8e7aa4658::t_0ea5e6e4005f85 56-57
+pkg/rtl837x/asic_test.go
+  s_ff03c8e7aa4658::t_33023ed321e00b 101,121-122,128-130
+pkg/rtl837x/attachment_test.go
+  s_ff03c8e7aa4658::t_8e1875f61eb121 1-91,94,98,100
+  s_ff03c8e7aa4658::t_77b634eb5baf15 92-93
+  s_ff03c8e7aa4658::t_100be2fdec120f 95-97
+  s_ff03c8e7aa4658::t_98cfaccc75df27 99
+  s_ff03c8e7aa4658::t_9f85e16d3588e9 101-103
+pkg/netbridge/netbridge_test.go
+  s_ff03c8e7aa4658::t_dff83fbdd09aee 440-441
+pkg/rtl837x/soc.go
+  s_ff03c8e7aa4658::t_06b4a1cc888efc 25,32,43-46
+  s_ff03c8e7aa4658::t_fe3264455c6851 197-198,202,208-212
+  s_ff03c8e7aa4658::t_ed1cf949444a4d 80,84
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "4e2f88a5e25f45f6d3ae842cfdc009526e297b3e",
+  "prompts": {},
+  "sessions": {
+    "s_ff03c8e7aa4658": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d79fbc99-571b-4d63-96af-c78be4540c56",
+        "model": "arn:aws:bedrock:us-east-1:859822527547:application-inference-profile/wm8snz9s5mkh"
+      },
+      "human_author": "Brenno Oliveira <brenno@bsd.com.br>"
+    }
+  }
+}
