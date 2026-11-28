@@ -1,0 +1,39 @@
+cmd/rtl51/boot_test.go
+  s_5e9131d408b6ac::t_1e1f9103dd8c16 1-11,13-36
+  s_5e9131d408b6ac::t_8a4dc72a9e3e18 12
+pkg/rtl837x/soc.go
+  s_5e9131d408b6ac::t_818255232c1c2b 198
+  s_5e9131d408b6ac::t_6e686c256c74e6 188-189,196,199
+  s_5e9131d408b6ac::t_ed77da59edffd6 187
+pkg/netbridge/netbridge.go
+  s_5e9131d408b6ac::t_eb9f417d7e2b36 42,105,361-363,477-479,482-483
+pkg/rtl837x/regression_test.go
+  s_5e9131d408b6ac::t_e918bd9524988e 57
+  s_5e9131d408b6ac::t_3c607b947b3d72 1-8,10-15,17-44,47-56,58-59
+  s_5e9131d408b6ac::t_906b95409b1b37 16
+  s_5e9131d408b6ac::t_f80502bd15159c 9
+  s_5e9131d408b6ac::t_68f9cfe4e1fc4d 45-46
+pkg/netbridge/close_test.go
+  s_5e9131d408b6ac::t_a8014b00d7c2bc 1-52
+cmd/rtl51/boot.go
+  s_5e9131d408b6ac::t_62bc03647c970b 35-36,42-44
+pkg/rtl837x/asic.go
+  s_5e9131d408b6ac::t_6788e7db48e55b 468
+  s_5e9131d408b6ac::t_6e686c256c74e6 469
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "4c656831781edf02087ee99548ed3470a0d7feb0",
+  "prompts": {},
+  "sessions": {
+    "s_5e9131d408b6ac": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "abbca086-49dd-4bf4-b7d2-78f88ee3c1e2",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Brenno Oliveira <brenno.oliveira@deliveryhero.com>"
+    }
+  }
+}
