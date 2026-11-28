@@ -1,0 +1,25 @@
+go.mod
+  s_f5ec30da03a342::t_6ae9971ee75cc5 1-12
+pkg/netbridge/netbridge.go
+  s_f5ec30da03a342::t_1cb29c820ac0eb 1-686
+pkg/rtl837x/flash.go
+  s_f5ec30da03a342::t_a905dd01637eb0 1-247
+pkg/rtl837x/soc_test.go
+  s_f5ec30da03a342::t_d8012c6b1c8455 1-212
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "ecaff854505eaede2f891e881c226cf643e519f7",
+  "prompts": {},
+  "sessions": {
+    "s_f5ec30da03a342": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3bdb42ab-9736-4cf1-9fbe-85d4190ed948",
+        "model": "claude-sonnet-5"
+      },
+      "human_author": "Brenno Oliveira <brenno.oliveira@deliveryhero.com>"
+    }
+  }
+}
