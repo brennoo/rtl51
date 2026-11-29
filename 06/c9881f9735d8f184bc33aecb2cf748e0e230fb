@@ -1,0 +1,30 @@
+.github/workflows/ci.yml
+  h_5f168b124b55ba 39-43
+README.md
+  h_5f168b124b55ba 69,73-74,77,93-94
+cmd/rtl51/boot.go
+  h_5f168b124b55ba 6,109-110,140-141,149
+cmd/rtl51/main.go
+  h_5f168b124b55ba 7,165,167,183-192,198-202
+pkg/firmware/firmware_test.go
+  h_5f168b124b55ba 4,6,163-194
+pkg/firmware/image.go
+  h_5f168b124b55ba 236-250
+pkg/netbridge/netbridge.go
+  h_5f168b124b55ba 8,15,33-71,76-85,89,95-109,133-141,154-155,163,197,214-215,217-220,226-228,242-243,247,254,280,292-294,301,312,428,435,438,448,625-627,652,658
+pkg/netbridge/netbridge_test.go
+  h_5f168b124b55ba 4,13,21,23-24,33-34,87,107-108,126,154-289
+pkg/rtl837x/soc.go
+  h_5f168b124b55ba 6,8,267-296
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "06c9881f9735d8f184bc33aecb2cf748e0e230fb",
+  "prompts": {},
+  "humans": {
+    "h_5f168b124b55ba": {
+      "author": "Brenno Oliveira <brenno@bsd.com.br>"
+    }
+  }
+}
