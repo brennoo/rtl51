@@ -543,6 +543,15 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 	case RegI2CCtrl:
 		// Bit 0: I2C_TRIG execute, Bit 2: RWOP (0=read, 1=write), RegI2CRegAddr (0x0420) = register, RegI2CData (0x0424) = data.
 		if (val & 0x01) != 0 {
+			// DEV_ADDR is bits 9:3 [SDK]. Only the PSE controller (0x0D) is on the bus: any other slave,
+			// e.g. an empty SFP cage polled at 0x50, does not ACK, which reads 0xFF and sets I2C_FAIL (bit 1).
+			if (val>>3)&0x7F != 0x0D {
+				if (val & 0x04) == 0 {
+					a.Regs[RegI2CData] = 0xFF
+				}
+				a.Regs[RegI2CCtrl] = (val &^ 1) | 0x02
+				break
+			}
 			regAddr := byte(a.Regs[RegI2CRegAddr])
 			if (val & 0x04) != 0 {
 				data := byte(a.Regs[RegI2CData])
@@ -562,7 +571,7 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 				}
 				a.Regs[RegI2CData] = uint32(data)
 			}
-			a.Regs[RegI2CCtrl] = val &^ 1
+			a.Regs[RegI2CCtrl] = val &^ 0x03
 		}
 
 	case RegStatGet:

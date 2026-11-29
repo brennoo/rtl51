@@ -154,3 +154,33 @@ func TestFindL2DistinguishesL3MCFromUnicastByKind(t *testing.T) {
 		t.Fatalf("findL2(L3MC key) = %d, want 2", got)
 	}
 }
+
+// i2cRead reads PSE-style register reg from 7-bit slave dev (I2C_MST1_CTRL1 DEV_ADDR bits 9:3) and
+// returns the data byte and the I2C_FAIL bit.
+func i2cRead(a *ASIC, dev, reg uint32) (data uint32, failed bool) {
+	a.Regs[RegI2CRegAddr] = reg
+	a.WriteReg(RegI2CCtrl, dev<<3|1)
+	return a.Regs[RegI2CData], a.Regs[RegI2CCtrl]&0x02 != 0
+}
+
+func TestI2CAnswersOnlyAtPSEAddress(t *testing.T) {
+	a := NewASIC(0)
+	if got, failed := i2cRead(a, 0x0D, 0x0C); failed || got != 0x91 {
+		t.Fatalf("PSE device ID at 0x0D = 0x%02X (failed=%v), want 0x91", got, failed)
+	}
+	// SWTG124AS and ZX310S firmware poll their SFP cages at 0x50, register 0x0C.
+	if got, failed := i2cRead(a, 0x50, 0x0C); !failed || got != 0xFF {
+		t.Fatalf("read at 0x50 = 0x%02X (failed=%v), want 0xFF with I2C_FAIL", got, failed)
+	}
+	if a.Regs[RegI2CCtrl]&1 != 0 {
+		t.Fatal("I2C_TRIG did not self-clear on a failed transfer")
+	}
+	a.Regs[RegI2CRegAddr], a.Regs[RegI2CData] = 0x14, 0x00
+	a.WriteReg(RegI2CCtrl, 0x50<<3|0x04|1)
+	if a.PSERegs[0x14] != 0x0F {
+		t.Fatalf("write to slave 0x50 reached the PSE: PSERegs[0x14] = 0x%02X", a.PSERegs[0x14])
+	}
+	if _, failed := i2cRead(a, 0x0D, 0x0C); failed {
+		t.Fatal("I2C_FAIL not cleared by the next good transfer")
+	}
+}
