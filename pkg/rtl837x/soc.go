@@ -47,7 +47,7 @@ type SoC struct {
 	ingressDrops [numChipPorts]uint64
 	egressDrops  [numChipPorts]uint64
 	pcap         *PcapSink
-	seconds      uint64 // whole emulated seconds elapsed, the clock behind L2 aging and RLDP
+	seconds      uint64        // whole emulated seconds elapsed, the clock behind L2 aging and RLDP
 	cpuMAC       atomic.Uint64 // 1<<48 | MAC of the last CPU-sent ARP/IPv4 frame; 0 until then
 }
 

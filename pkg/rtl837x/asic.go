@@ -83,11 +83,11 @@ const (
 type ASIC struct {
 	Regs      [65536]uint32
 	VLANTable [4096]uint32
-	L2Table   [4096][3]uint32   // hashed SRAM only; the 64 CAM slots (4096..4159) are never allocated and always miss
-	SDSRegs   map[uint32]uint16 // key: (sdsID<<16) | (page<<8) | reg
-	PHYRegs   map[uint32]uint16 // key: (phyID<<24) | (dev<<16) | reg
-	PHYSRAM   map[uint32]uint16 // key: (phyID<<16) | sramAddr
-	PSERegs   [256]byte         // 4-port IEEE 802.3af/at/bt I2C PSE controller registers (slave 0x0D, Device ID 0x91)
+	L2Table   [4096][3]uint32                  // hashed SRAM only; the 64 CAM slots (4096..4159) are never allocated and always miss
+	SDSRegs   map[uint32]uint16                // key: (sdsID<<16) | (page<<8) | reg
+	PHYRegs   map[uint32]uint16                // key: (phyID<<24) | (dev<<16) | reg
+	PHYSRAM   map[uint32]uint16                // key: (phyID<<16) | sramAddr
+	PSERegs   [256]byte                        // 4-port IEEE 802.3af/at/bt I2C PSE controller registers (slave 0x0D, Device ID 0x91)
 	MIB       [CPUPort + 1][mibCounters]uint64 // per-port counters by SDK id; see mib.go
 
 	highestL2Idx int // highest valid L2Table index, bounds L2 scans; maintained by putL2
