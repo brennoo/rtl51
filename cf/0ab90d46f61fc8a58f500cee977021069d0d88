@@ -1,0 +1,16 @@
+pkg/netbridge/netbridge.go
+  h_5f168b124b55ba 32-33,57,87,102,118,123,151,169-170,181,188,197-198,265-281,295-296,300-301,365,381-382,393,414-423,438,465,469,517,610,614-618,622-623,647-656,681-686,688,694
+pkg/netbridge/portlink.go
+  h_5f168b124b55ba 141,191,205-206,217,223-224,229-243
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "cf0ab90d46f61fc8a58f500cee977021069d0d88",
+  "prompts": {},
+  "humans": {
+    "h_5f168b124b55ba": {
+      "author": "Brenno Oliveira <brenno@bsd.com.br>"
+    }
+  }
+}
