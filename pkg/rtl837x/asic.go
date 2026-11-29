@@ -47,7 +47,9 @@ const (
 	RegI2CRegAddr     uint16 = 0x0420
 	RegI2CData        uint16 = 0x0424
 	RegSecCounter     uint16 = 0x06F4 // MIB_0_DUMY_0 [SDK]: scratch register firmware counts seconds in
-	RegStatGet        uint16 = 0x0F60
+	RegStatReset      uint16 = 0x0F48 // STAT_RST: bit 0 RST_GLB_MIB [SDK]
+	RegStatPortReset  uint16 = 0x0F4C // STAT_PORT_RST: bit 4 RST_PORT_FLAG, bits 3:0 port [SDK]
+	RegStatGet        uint16 = 0x0F60 // INDIRECT_ACCESS_CTRL: MIB_ID 10:5, PORT_ID 4:1, ACC_CMD 0 [SDK]
 	RegStatVHigh      uint16 = 0x0F64
 	RegStatVLow       uint16 = 0x0F68
 	RegL2LearnCnt     uint16 = 0x537C
@@ -86,6 +88,7 @@ type ASIC struct {
 	PHYRegs   map[uint32]uint16 // key: (phyID<<24) | (dev<<16) | reg
 	PHYSRAM   map[uint32]uint16 // key: (phyID<<16) | sramAddr
 	PSERegs   [256]byte         // 4-port IEEE 802.3af/at/bt I2C PSE controller registers (slave 0x0D, Device ID 0x91)
+	MIB       [CPUPort + 1][mibCounters]uint64 // per-port counters by SDK id; see mib.go
 
 	highestL2Idx int // highest valid L2Table index, bounds L2 scans; maintained by putL2
 
@@ -455,35 +458,30 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 		}
 
 	case RegI2CCtrl:
-		// Bit 0: I2C_TRIG execute, Bit 2: RWOP (0=read, 1=write), RegI2CRegAddr (0x0420) = register, RegI2CData (0x0424) = data.
-		if (val & 0x01) != 0 {
-			regAddr := byte(a.Regs[RegI2CRegAddr])
-			if (val & 0x04) != 0 {
-				data := byte(a.Regs[RegI2CData])
-				switch regAddr {
-				case 0x14: // Port Enable mask (bits 3..0 = ports 0..3; bit 6 = write commit strobe)
-					a.PSERegs[0x14] = data & 0x0F
-					a.PSERegs[0x01] = 0x40 | (data & 0x0F)
-				case 0x1F: // Port Reset strobe (self-clearing)
-					a.PSERegs[0x1F] = 0
-				default:
-					a.PSERegs[regAddr] = data
-				}
-			} else {
-				data := a.PSERegs[regAddr]
-				if regAddr == 0x01 {
-					data = 0x40 | (a.PSERegs[0x14] & 0x0F)
-				}
-				a.Regs[RegI2CData] = uint32(data)
-			}
-			a.Regs[RegI2CCtrl] = val &^ 1
+		if val&i2cTrig != 0 {
+			a.Regs[RegI2CCtrl] = a.i2cTransfer(val)
 		}
 
 	case RegStatGet:
-		// Clear busy/execute bit
-		a.Regs[RegStatGet] = val &^ 1
-		a.Regs[RegStatVHigh] = 0
-		a.Regs[RegStatVLow] = 0
+		if val&1 != 0 {
+			a.Regs[RegStatVHigh], a.Regs[RegStatVLow] = a.readMIB(uint8(val>>1&0x0F), val>>5&0x3F)
+			a.Regs[RegStatGet] = val &^ 1
+		}
+
+	case RegStatReset:
+		// RST_GLB_MIB clears every port's counters [SDK]; the trigger is assumed to self-clear.
+		if val&1 != 0 {
+			for p := range uint32(len(a.MIB)) {
+				a.resetMIB(p)
+			}
+			a.Regs[RegStatReset] = val &^ 1
+		}
+
+	case RegStatPortReset:
+		if val&(1<<4) != 0 {
+			a.resetMIB(val & 0x0F)
+			a.Regs[RegStatPortReset] = val &^ (1 << 4)
+		}
 
 	case RegL2FlushCtrl:
 		// FLUSH_ACT (bit 16) self-clears; FLUSH_PMSK is bits 9:0 (vendor firmware flushes 0x1FF/0x1F8).
