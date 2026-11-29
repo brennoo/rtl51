@@ -404,8 +404,10 @@ func TestOpcodeTable(t *testing.T) {
 }
 
 func TestTimerTicksOncePerMachineCycle(t *testing.T) {
-	// 5 NOPs = 5 machine cycles; Timer 0 in 16-bit mode (TMOD=0x01) must advance by exactly 5.
+	// 5 NOPs = 5 machine cycles; Timer 0 in 16-bit mode (TMOD=0x01) must advance by exactly 5
+	// when CKCON.T0M selects clk/4 (the reset default is clk/12, covered in dw8051_test.go).
 	cpu := newFlatCPU([]byte{0x00, 0x00, 0x00, 0x00, 0x00})
+	cpu.SetRawSFR(SFR_CKCON, 0x09)
 	cpu.SetRawSFR(SFR_TMOD, 0x01)
 	cpu.SetRawSFR(SFR_TCON, 0x10) // TR0 = 1
 	for range 5 {
@@ -421,6 +423,7 @@ func TestTimer2AutoReloadToZero(t *testing.T) {
 	// 3 NOPs = 3 machine cycles; Timer 2 starts at 0xFFFE with RCAP2 = 0, so it overflows once
 	// after 2 cycles and must reload to 0 (not back to the stale pre-overflow value).
 	cpu := newFlatCPU([]byte{0x00, 0x00, 0x00})
+	cpu.SetRawSFR(SFR_CKCON, 0x21) // T2M: clk/4, one tick per machine cycle
 	cpu.SetRawSFR(SFR_TH2, 0xFF)
 	cpu.SetRawSFR(SFR_TL2, 0xFE)
 	cpu.SetRawSFR(SFR_RCAP2H, 0)

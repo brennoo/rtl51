@@ -1,19 +1,23 @@
 package mcs51
 
 // Step executes a single 8051 instruction at c.PC, updates flags/registers, and advances timers/interrupts.
+// It returns the instruction cycles consumed, including the vectoring LCALL of an interrupt it serviced.
+// In idle mode no instruction runs: one cycle passes and only timers and interrupts advance.
 func (c *CPU) Step() uint32 {
+	if c.idle {
+		return c.finishCycles(1)
+	}
+	c.irqHoldoff = false
 	op := c.fetch8()
-	var cyc uint32 = 1
+	cyc := c.opcodeCycles(op)
 
 	switch op {
 	case 0x00: // NOP
 	case 0x01, 0x21, 0x41, 0x61, 0x81, 0xA1, 0xC1, 0xE1: // AJMP addr11
 		lo := uint16(c.fetch8())
 		c.PC = (c.PC & 0xF800) | (uint16(op&0xE0) << 3) | lo
-		cyc = 2
 	case 0x02: // LJMP addr16
 		c.PC = c.fetch16()
-		cyc = 2
 	case 0x03: // RR A
 		a := c.A()
 		c.SetA((a >> 1) | (a << 7))
@@ -36,18 +40,15 @@ func (c *CPU) Step() uint32 {
 			c.WriteBit(bit, false)
 			c.jumpRel(rel)
 		}
-		cyc = 2
 	case 0x11, 0x31, 0x51, 0x71, 0x91, 0xB1, 0xD1, 0xF1: // ACALL addr11
 		lo := uint16(c.fetch8())
 		target := (c.PC & 0xF800) | (uint16(op&0xE0) << 3) | lo
 		c.PushPC()
 		c.PC = target
-		cyc = 2
 	case 0x12: // LCALL addr16
 		target := c.fetch16()
 		c.PushPC()
 		c.PC = target
-		cyc = 2
 	case 0x13: // RRC A
 		a := c.A()
 		oldCY := c.CY()
@@ -75,10 +76,8 @@ func (c *CPU) Step() uint32 {
 		if c.ReadBit(bit) {
 			c.jumpRel(rel)
 		}
-		cyc = 2
 	case 0x22: // RET
 		c.PopPC()
-		cyc = 2
 	case 0x23: // RL A
 		a := c.A()
 		c.SetA((a << 1) | (a >> 7))
@@ -97,15 +96,14 @@ func (c *CPU) Step() uint32 {
 		if !c.ReadBit(bit) {
 			c.jumpRel(rel)
 		}
-		cyc = 2
 	case 0x32: // RETI
+		c.irqHoldoff = true
 		c.PopPC()
 		if (c.irqActiveMask & 0x02) != 0 {
 			c.irqActiveMask &^= 0x02
 		} else {
 			c.irqActiveMask &^= 0x01
 		}
-		cyc = 2
 	case 0x33: // RLC A
 		a := c.A()
 		oldCY := c.CY()
@@ -129,7 +127,6 @@ func (c *CPU) Step() uint32 {
 		if c.CY() {
 			c.jumpRel(rel)
 		}
-		cyc = 2
 	case 0x42: // ORL direct, A
 		addr := c.fetch8()
 		c.WriteDirect(addr, c.ReadDirect(addr)|c.A())
@@ -137,7 +134,6 @@ func (c *CPU) Step() uint32 {
 		addr := c.fetch8()
 		imm := c.fetch8()
 		c.WriteDirect(addr, c.ReadDirect(addr)|imm)
-		cyc = 2
 	case 0x44: // ORL A, #imm
 		c.SetA(c.A() | c.fetch8())
 	case 0x45: // ORL A, direct
@@ -152,7 +148,6 @@ func (c *CPU) Step() uint32 {
 		if !c.CY() {
 			c.jumpRel(rel)
 		}
-		cyc = 2
 	case 0x52: // ANL direct, A
 		addr := c.fetch8()
 		c.WriteDirect(addr, c.ReadDirect(addr)&c.A())
@@ -160,7 +155,6 @@ func (c *CPU) Step() uint32 {
 		addr := c.fetch8()
 		imm := c.fetch8()
 		c.WriteDirect(addr, c.ReadDirect(addr)&imm)
-		cyc = 2
 	case 0x54: // ANL A, #imm
 		c.SetA(c.A() & c.fetch8())
 	case 0x55: // ANL A, direct
@@ -175,7 +169,6 @@ func (c *CPU) Step() uint32 {
 		if c.A() == 0 {
 			c.jumpRel(rel)
 		}
-		cyc = 2
 	case 0x62: // XRL direct, A
 		addr := c.fetch8()
 		c.WriteDirect(addr, c.ReadDirect(addr)^c.A())
@@ -183,7 +176,6 @@ func (c *CPU) Step() uint32 {
 		addr := c.fetch8()
 		imm := c.fetch8()
 		c.WriteDirect(addr, c.ReadDirect(addr)^imm)
-		cyc = 2
 	case 0x64: // XRL A, #imm
 		c.SetA(c.A() ^ c.fetch8())
 	case 0x65: // XRL A, direct
@@ -198,23 +190,19 @@ func (c *CPU) Step() uint32 {
 		if c.A() != 0 {
 			c.jumpRel(rel)
 		}
-		cyc = 2
 	case 0x72: // ORL C, bit
 		bit := c.fetch8()
 		if c.ReadBit(bit) {
 			c.SetCY(true)
 		}
-		cyc = 2
 	case 0x73: // JMP @A+DPTR
 		c.PC = uint16(c.A()) + c.DPTR()
-		cyc = 2
 	case 0x74: // MOV A, #imm
 		c.SetA(c.fetch8())
 	case 0x75: // MOV direct, #imm
 		addr := c.fetch8()
 		imm := c.fetch8()
 		c.WriteDirect(addr, imm)
-		cyc = 2
 	case 0x76, 0x77: // MOV @Ri, #imm
 		c.WriteIndirect(c.R(op&1), c.fetch8())
 	case 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x7F: // MOV Rn, #imm
@@ -223,16 +211,13 @@ func (c *CPU) Step() uint32 {
 	case 0x80: // SJMP rel
 		rel := int8(c.fetch8())
 		c.jumpRel(rel)
-		cyc = 2
 	case 0x82: // ANL C, bit
 		bit := c.fetch8()
 		if !c.ReadBit(bit) {
 			c.SetCY(false)
 		}
-		cyc = 2
 	case 0x83: // MOVC A, @A+PC
 		c.SetA(c.ReadCode(c.PC + uint16(c.A())))
-		cyc = 2
 	case 0x84: // DIV AB
 		b := c.B()
 		if b == 0 {
@@ -245,31 +230,24 @@ func (c *CPU) Step() uint32 {
 			c.SetCY(false)
 			c.SetOV(false)
 		}
-		cyc = 4
 	case 0x85: // MOV direct_dst, direct_src (NOTE: src is first byte, dst is second byte!)
 		src := c.fetch8()
 		dst := c.fetch8()
 		c.WriteDirect(dst, c.ReadDirect(src))
-		cyc = 2
 	case 0x86, 0x87: // MOV direct, @Ri
 		addr := c.fetch8()
 		c.WriteDirect(addr, c.ReadIndirect(c.R(op&1)))
-		cyc = 2
 	case 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F: // MOV direct, Rn
 		addr := c.fetch8()
 		c.WriteDirect(addr, c.R(op&7))
-		cyc = 2
 
 	case 0x90: // MOV DPTR, #imm16
 		c.SetDPTR(c.fetch16())
-		cyc = 2
 	case 0x92: // MOV bit, C
 		bit := c.fetch8()
 		c.WriteBit(bit, c.CY())
-		cyc = 2
 	case 0x93: // MOVC A, @A+DPTR
 		c.SetA(c.ReadCode(c.DPTR() + uint16(c.A())))
-		cyc = 2
 	case 0x94: // SUBB A, #imm
 		c.subb(c.fetch8())
 	case 0x95: // SUBB A, direct
@@ -284,36 +262,30 @@ func (c *CPU) Step() uint32 {
 		if !c.ReadBit(bit) {
 			c.SetCY(true)
 		}
-		cyc = 2
 	case 0xA2: // MOV C, bit
 		bit := c.fetch8()
 		c.SetCY(c.ReadBit(bit))
 	case 0xA3: // INC DPTR
 		c.SetDPTR(c.DPTR() + 1)
-		cyc = 2
 	case 0xA4: // MUL AB
 		prod := uint16(c.A()) * uint16(c.B())
 		c.SetA(byte(prod))
 		c.SetB(byte(prod >> 8))
 		c.SetCY(false)
 		c.SetOV(prod > 0xFF)
-		cyc = 4
 	case 0xA5: // Reserved opcode
 	case 0xA6, 0xA7: // MOV @Ri, direct
 		src := c.fetch8()
 		c.WriteIndirect(c.R(op&1), c.ReadDirect(src))
-		cyc = 2
 	case 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF: // MOV Rn, direct
 		src := c.fetch8()
 		c.SetR(op&7, c.ReadDirect(src))
-		cyc = 2
 
 	case 0xB0: // ANL C, /bit
 		bit := c.fetch8()
 		if c.ReadBit(bit) {
 			c.SetCY(false)
 		}
-		cyc = 2
 	case 0xB2: // CPL bit
 		bit := c.fetch8()
 		c.WriteBit(bit, !c.ReadBit(bit))
@@ -322,26 +294,21 @@ func (c *CPU) Step() uint32 {
 	case 0xB4: // CJNE A, #imm, rel
 		imm := c.fetch8()
 		c.cjne(c.A(), imm, int8(c.fetch8()))
-		cyc = 2
 	case 0xB5: // CJNE A, direct, rel
 		val := c.ReadDirect(c.fetch8())
 		c.cjne(c.A(), val, int8(c.fetch8()))
-		cyc = 2
 	case 0xB6, 0xB7: // CJNE @Ri, #imm, rel
 		imm := c.fetch8()
 		rel := int8(c.fetch8())
 		c.cjne(c.ReadIndirect(c.R(op&1)), imm, rel)
-		cyc = 2
 	case 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF: // CJNE Rn, #imm, rel
 		imm := c.fetch8()
 		rel := int8(c.fetch8())
 		c.cjne(c.R(op&7), imm, rel)
-		cyc = 2
 
 	case 0xC0: // PUSH direct
 		addr := c.fetch8()
 		c.PushByte(c.ReadDirect(addr))
-		cyc = 2
 	case 0xC2: // CLR bit
 		c.WriteBit(c.fetch8(), false)
 	case 0xC3: // CLR C
@@ -368,7 +335,6 @@ func (c *CPU) Step() uint32 {
 	case 0xD0: // POP direct
 		addr := c.fetch8()
 		c.WriteDirect(addr, c.PopByte())
-		cyc = 2
 	case 0xD2: // SETB bit
 		c.WriteBit(c.fetch8(), true)
 	case 0xD3: // SETB C
@@ -396,7 +362,6 @@ func (c *CPU) Step() uint32 {
 		if val != 0 {
 			c.jumpRel(rel)
 		}
-		cyc = 2
 	case 0xD6, 0xD7: // XCHD A, @Ri
 		addr := c.R(op & 1)
 		a := c.A()
@@ -411,16 +376,13 @@ func (c *CPU) Step() uint32 {
 		if val != 0 {
 			c.jumpRel(rel)
 		}
-		cyc = 2
 
 	case 0xE0: // MOVX A, @DPTR
 		c.SetA(c.ReadX(c.DPTR()))
-		cyc = 2
 	case 0xE2, 0xE3: // MOVX A, @Ri
 		hi := uint16(c.ReadDirect(SFR_MPAGE))
 		lo := uint16(c.R(op & 1))
 		c.SetA(c.ReadX((hi << 8) | lo))
-		cyc = 2
 	case 0xE4: // CLR A
 		c.SetA(0)
 	case 0xE5: // MOV A, direct
@@ -432,12 +394,10 @@ func (c *CPU) Step() uint32 {
 
 	case 0xF0: // MOVX @DPTR, A
 		c.WriteX(c.DPTR(), c.A())
-		cyc = 2
 	case 0xF2, 0xF3: // MOVX @Ri, A
 		hi := uint16(c.ReadDirect(SFR_MPAGE))
 		lo := uint16(c.R(op & 1))
 		c.WriteX((hi<<8)|lo, c.A())
-		cyc = 2
 	case 0xF4: // CPL A
 		c.SetA(^c.A())
 	case 0xF5: // MOV direct, A
@@ -448,9 +408,7 @@ func (c *CPU) Step() uint32 {
 		c.SetR(op&7, c.A())
 	}
 
-	c.Cycles += uint64(cyc)
-	c.StepTimersAndInterrupts(cyc)
-	return cyc
+	return c.finishCycles(cyc)
 }
 
 func (c *CPU) jumpRel(rel int8) {
