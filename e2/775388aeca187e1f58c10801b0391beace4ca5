@@ -1,0 +1,28 @@
+cmd/rtl51/boot.go
+  h_5f168b124b55ba 100,109,117,138-140,142-143,148-151
+cmd/rtl51/main.go
+  h_5f168b124b55ba 170-173
+pkg/firmware/image.go
+  h_5f168b124b55ba 10,34-36,73-78,80-81,137-138,140,186-187,222,327-328,330,370
+pkg/firmware/otp.go
+  h_5f168b124b55ba 58,60,62,64,70,72,85,103-114,118,173,228,233
+pkg/mcs51/cpu.go
+  h_5f168b124b55ba 84,169-170,268-269,271-275,277,279,281
+pkg/mcs51/opcodes.go
+  h_5f168b124b55ba 37,76,98,130,153,176,199,225,324,328,333,338,397,412,456-466
+pkg/rtl837x/flash.go
+  h_5f168b124b55ba 69-70,75-83,87-88,113-117,120,140,144,172,175,206-208,216,227,239
+pkg/rtl837x/soc.go
+  h_5f168b124b55ba 16,73,90,93,121-132,149,151,163,241,251,258,264-267
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "e2775388aeca187e1f58c10801b0391beace4ca5",
+  "prompts": {},
+  "humans": {
+    "h_5f168b124b55ba": {
+      "author": "Brenno Oliveira <brenno@bsd.com.br>"
+    }
+  }
+}
