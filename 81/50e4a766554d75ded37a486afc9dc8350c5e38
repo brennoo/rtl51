@@ -1,0 +1,14 @@
+README.md
+  h_5f168b124b55ba 103
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "8150e4a766554d75ded37a486afc9dc8350c5e38",
+  "prompts": {},
+  "humans": {
+    "h_5f168b124b55ba": {
+      "author": "Brenno Oliveira <brenno@bsd.com.br>"
+    }
+  }
+}
