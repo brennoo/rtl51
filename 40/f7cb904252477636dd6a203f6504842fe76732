@@ -1,0 +1,14 @@
+.github/workflows/ci.yml
+  h_5f168b124b55ba 41-42
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "40f7cb904252477636dd6a203f6504842fe76732",
+  "prompts": {},
+  "humans": {
+    "h_5f168b124b55ba": {
+      "author": "Brenno Oliveira <brenno@bsd.com.br>"
+    }
+  }
+}
