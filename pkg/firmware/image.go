@@ -303,8 +303,15 @@ func detectExpectedChipID(data []byte) uint32 {
 			return 0x83720000
 		}
 	}
+	// Builds without that check still name their chip: the compiled-in default sys_config is the config
+	// magic, a zero DHCP flag and the model string.
+	if bytes.Contains(data, defaultConfigModelRTL8372) {
+		return 0x83720000
+	}
 	return 0x83730000
 }
+
+var defaultConfigModelRTL8372 = []byte("#y#y\x00RTL8372\x00")
 
 func detectSerialPassword(data []byte) string {
 	switch {
