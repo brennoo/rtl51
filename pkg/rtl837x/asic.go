@@ -89,10 +89,18 @@ type ASIC struct {
 
 	highestL2Idx int // highest valid L2Table index, bounds L2 scans; maintained by putL2
 
-	OnRegWrite  func(reg uint16, val uint32)
-	OnRegRead   func(reg uint16) (uint32, bool)
-	OnSoftReset func()
+	OnRegWrite func(reg uint16, val uint32)
+	OnRegRead  func(reg uint16) (uint32, bool)
+	// OnReset is called with the self-clearing RST_GLB_CTRL_0 bits firmware just wrote.
+	OnReset func(bits uint32)
 }
+
+// RST_GLB_CTRL_0 (0x0024) reset bits [SDK].
+const (
+	ResetChip uint32 = 1 << 0 // SW_CHIP_RST: whole chip
+	ResetNIC  uint32 = 1 << 2 // SW_NIC_RST
+	ResetCPU  uint32 = 1 << 4 // DW8051_RST
+)
 
 // NewASIC initializes the Switchcore register file with the RTL8372/RTL8373 Rev C power-on defaults
 // dal_rtl8373_switch_init() needs.
@@ -116,6 +124,7 @@ func NewASIC(chipID uint32) *ASIC {
 	// Temperature sensor (~42 C)
 	a.Regs[RegTMResult] = 0x00002A00
 	// Port link states: all ports 0..9 up (2.5G on 0..7, 10G on 8..9), both LINK_STS (9:0) and MAC_LINK_STS (25:16) [SDK].
+	// This is the bare-ASIC default for forwarding tests; a SoC takes every front port down until it is attached.
 	a.Regs[RegLinksSts] = 0x03FF03FF
 	a.Regs[RegLinks] = 0x55555555
 	a.Regs[RegLinks89] = 0x00000066
@@ -161,6 +170,14 @@ func NewASIC(chipID uint32) *ASIC {
 	}
 
 	return a
+}
+
+// Reset returns every register, table and attached device model to its power-on state, keeping the
+// chip identity and the callbacks.
+func (a *ASIC) Reset() {
+	fresh := NewASIC(a.Regs[RegModelNameInfo])
+	fresh.OnRegWrite, fresh.OnRegRead, fresh.OnReset = a.OnRegWrite, a.OnRegRead, a.OnReset
+	*a = *fresh
 }
 
 // EncodeL2Unicast packs an RTL8373 96-bit L2 unicast LUT entry ([3]uint32 for 0x5CCC..0x5CD4).
@@ -416,10 +433,10 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 
 	switch reg {
 	case RegReset:
-		// All bits in 0x0024 (RESET_SOC_BIT bit 0, RESET_NIC_BIT bit 2, etc.) are self-clearing reset triggers.
+		// The reset bits of 0x0024 are self-clearing triggers.
 		a.Regs[RegReset] = 0
-		if (val&1) != 0 && a.OnSoftReset != nil {
-			a.OnSoftReset()
+		if a.OnReset != nil {
+			a.OnReset(val)
 		}
 
 	case RegSDSIndacsCmd:

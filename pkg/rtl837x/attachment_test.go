@@ -48,7 +48,8 @@ func TestAttachDetachLinkState(t *testing.T) {
 			t.Fatalf("port %d link bit not restored by a second Attach: 0x%08X", p, s.ASIC.Regs[RegLinksSts])
 		}
 	}
-	if s.ASIC.Regs[RegLinks] != 0x55555555 || s.ASIC.Regs[RegLinks89]&0xFF != 0x66 || s.ASIC.Regs[RegLinksDuplex] != 0x3FF {
+	// Only the two attached ports and the CPU are up: 2.5G on port 4, 10G on ports 8 and 9.
+	if s.ASIC.Regs[RegLinks] != 0x00050000 || s.ASIC.Regs[RegLinks89]&0xFF != 0x66 || s.ASIC.Regs[RegLinksDuplex] != 0x310 {
 		t.Fatalf("RegLinks = 0x%08X, RegLinks89 = 0x%08X, RegLinksDuplex = 0x%08X",
 			s.ASIC.Regs[RegLinks], s.ASIC.Regs[RegLinks89], s.ASIC.Regs[RegLinksDuplex])
 	}

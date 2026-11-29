@@ -307,6 +307,9 @@ func TestFirmwareRSTPBlocksSelfLoop(t *testing.T) {
 	w.postNoWait("/loop.cgi", "func_type=3&interval_time=2&recover_time=10&cmd=loop")
 	p2, p3 := frontChip(t, soc, 2), frontChip(t, soc, 3)
 	stp := func(p uint8) uint32 { return soc.Reg(rtl837x.RegMSTPState) >> (2 * p) & 3 }
+	// A port without link never forwards, so cable each port to an idle host before closing the loop.
+	soc.Attach(p2)
+	soc.Attach(p3)
 	waitFor(t, 30*time.Second, "STP to settle", func() bool { return stp(p2) == 3 && stp(p3) == 3 })
 
 	t.Cleanup(ConnectPorts(t.Context(), soc, p2, soc, p3))

@@ -89,12 +89,8 @@ func NewSoC(rawImage []byte, info firmware.ImageInfo, serialOut io.Writer) (*SoC
 	s.NIC.OnTXFrame = s.handleNICTXFrame
 
 	s.CPU = mcs51.NewCPU(s.readCode)
-	s.ASIC.OnSoftReset = func() {
-		s.reloadCommonCode()
-		s.bankStack = s.bankStack[:0]
-		s.CPU.Reset()
-		s.resetSCON()
-	}
+	s.ASIC.OnReset = s.handleReset
+	s.resetLinksLocked()
 
 	// Hook SFR_BANK_RET (0xBB) as a hardware LIFO stack for nested Keil C51 banked calls
 	// (85 96 bb = MOV 0xBB, PSBANK pushes; 85 bb 96 = MOV PSBANK, 0xBB pops).
@@ -119,6 +115,30 @@ func NewSoC(rawImage []byte, info firmware.ImageInfo, serialOut io.Writer) (*SoC
 	s.attachUARTSFRs()
 
 	return s, nil
+}
+
+// handleReset runs the reset bits firmware wrote to RST_GLB_CTRL_0; it is called from inside CPU.Step.
+// SW_CHIP_RST restarts everything: the switch core and its tables, the NIC, the flash controller's
+// volatile status and the CPU [assumed from the bit's name; the SDK does not spell out its scope].
+// Attachments are cabling, so their links come straight back up.
+func (s *SoC) handleReset(bits uint32) {
+	if bits&ResetChip != 0 {
+		s.ASIC.Reset()
+		s.Flash.StatusReg = 0
+		s.resetLinksLocked()
+	}
+	if bits&(ResetChip|ResetNIC) != 0 {
+		s.NIC.Reset()
+	}
+	if bits&(ResetChip|ResetCPU) != 0 {
+		s.reloadCommonCode()
+		s.bankStack = s.bankStack[:0]
+		s.CPU.Reset()
+		s.resetSCON()
+		s.uartMu.Lock()
+		s.rxCooldown = 0
+		s.uartMu.Unlock()
+	}
 }
 
 // reloadCommonCode copies the 16 KB Common Code from flash offset 0x0002..0x4001.

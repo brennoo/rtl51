@@ -42,9 +42,13 @@ func (s *SoC) Detach(port uint8) {
 
 // setLinkLocked updates RegLinksSts (bits 9:0 LINK_STS and 25:16 MAC_LINK_STS [SDK]), RegLinksDuplex and the
 // port's speed nibble in RegLinks (ports 0-7) or RegLinks89 (ports 8-9); the CPU port stays permanently up.
+// A port the chip does not have never gets link.
 func (s *SoC) setLinkLocked(port uint8, up bool) {
 	if port == CPUPort || port >= numChipPorts {
 		return
+	}
+	if ChipPortMask(s.ASIC.Regs[RegModelNameInfo])>>port&1 == 0 {
+		up = false
 	}
 	bit := uint32(1) << port
 	reg, shift, speed := RegLinks, 4*uint32(port), uint32(0x5) // 2.5G
@@ -60,6 +64,14 @@ func (s *SoC) setLinkLocked(port uint8, up bool) {
 	} else {
 		r[RegLinksSts] &^= bit | bit<<16
 		r[RegLinksDuplex] &^= bit
+	}
+}
+
+// resetLinksLocked gives every front port the link state its attachment implies: nothing is cabled at
+// power-on, so a port without an attachment is down.
+func (s *SoC) resetLinksLocked() {
+	for p := range uint8(CPUPort) {
+		s.setLinkLocked(p, s.attachments[p] != nil)
 	}
 }
 

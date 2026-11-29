@@ -49,6 +49,16 @@ func NewNIC(asic *ASIC) *NIC {
 	return &NIC{asic: asic}
 }
 
+// Reset empties both rings and returns the ring pointers to slot 0, as SW_NIC_RST does.
+func (n *NIC) Reset() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.rxQueue = nil
+	clear(n.rxRing[:])
+	clear(n.txRing[:])
+	n.txSlot, n.txHead, n.rxSeq = 0, 0, 0
+}
+
 // AttachSFRs hooks SFR_NIC_CTRL (0xB7) and the NIC ring registers (0x7844..0x7890).
 func (n *NIC) AttachSFRs(cpu *mcs51.CPU) {
 	cpu.SetSFRHooks(SFR_NIC_CTRL, func(c *mcs51.CPU, addr byte) byte {
