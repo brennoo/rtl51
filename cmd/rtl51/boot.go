@@ -13,6 +13,22 @@ import (
 	"github.com/brennoo/rtl51/pkg/rtl837x"
 )
 
+const (
+	turboBoostChunk = 100_000
+	turboIdleChunk  = 25_000
+)
+
+// stepTurbo runs the CPU unpaced: flat out while an HTTP request is in flight, otherwise yielding
+// briefly between batches so an idle switch does not pin a host core.
+func stepTurbo(soc *rtl837x.SoC, busy bool) {
+	if busy {
+		soc.StepBatch(turboBoostChunk)
+		return
+	}
+	soc.StepBatch(turboIdleChunk)
+	time.Sleep(50 * time.Microsecond)
+}
+
 type bootOptions struct {
 	httpAddr       string
 	writeFlashPath string
@@ -21,6 +37,7 @@ type bootOptions struct {
 	portMap        string
 	mgmtFrontPort  int
 	portSpecs      []string
+	turbo          bool // run as fast as the host allows instead of holding the emulated clock to real time
 }
 
 func bootEmulator(soc *rtl837x.SoC, opts bootOptions) error {
@@ -134,21 +151,25 @@ func bootEmulator(soc *rtl837x.SoC, opts bootOptions) error {
 		}
 	}()
 
-	const stepChunk = 25_000
-	const fastBootCycles = 130_000_000
+	var pacer *realTimePacer
 	for ctx.Err() == nil {
-		boost := soc.CPU.Cycles < fastBootCycles || bridge.Busy()
-		if boost {
-			soc.StepBatch(100_000)
-		} else {
-			soc.StepBatch(stepChunk)
+		switch {
+		case soc.CPU.Cycles < fastBootCycles:
+			soc.StepBatch(turboBoostChunk)
+		case opts.turbo:
+			stepTurbo(soc, bridge.Busy())
+		default:
+			if pacer == nil {
+				pacer = newRealTimePacer(time.Now(), soc.CPU.Cycles)
+			}
+			if pacer.cyclesDue(time.Now(), soc.CPU.Cycles) > 0 {
+				soc.StepBatch(pacedStepChunk)
+			} else {
+				time.Sleep(pacingIdleSleep)
+			}
 		}
 		if opts.maxCycles > 0 && soc.CPU.Cycles >= opts.maxCycles {
 			break
-		}
-		if !boost {
-			// Yield briefly when idle after initial boot so CPU usage stays reasonable while maintaining fast HTTP/CLI response.
-			time.Sleep(50 * time.Microsecond)
 		}
 	}
 
