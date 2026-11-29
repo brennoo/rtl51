@@ -134,6 +134,10 @@ func TestBoardProfilesAndParsePortMap(t *testing.T) {
 	if got := DefaultBoard(firmware.ImageInfo{Header: &firmware.RuntimeHeader{PayloadSum: 0x04889A82}}); !slices.Equal(got.FrontToChip, Board4GT2XGT.FrontToChip) {
 		t.Fatalf("HRRF board = %v, want %v", got.FrontToChip, Board4GT2XGT.FrontToChip)
 	}
+	// ZX-SWTG124AS v1.9.2 lacks the RTL8372 chip-ID signature, so only its payload sum picks the board.
+	if got := DefaultBoard(firmware.ImageInfo{ExpectedChipID: chip8373, Header: &firmware.RuntimeHeader{PayloadSum: 0x0418D6B0}}); !slices.Equal(got.FrontToChip, Board4GT2SFP.FrontToChip) {
+		t.Fatalf("SWTG124AS board = %v, want %v", got.FrontToChip, Board4GT2SFP.FrontToChip)
+	}
 
 	b, err := ParsePortMap("4,5,6,7,8,3", chip8372)
 	if err != nil || !slices.Equal(b.FrontToChip, []uint8{4, 5, 6, 7, 8, 3}) {
