@@ -46,7 +46,7 @@ const (
 	RegI2CCtrl        uint16 = 0x0418
 	RegI2CRegAddr     uint16 = 0x0420
 	RegI2CData        uint16 = 0x0424
-	RegSecCounter     uint16 = 0x06F4
+	RegSecCounter     uint16 = 0x06F4 // MIB_0_DUMY_0 [SDK]: scratch register firmware counts seconds in
 	RegStatGet        uint16 = 0x0F60
 	RegStatVHigh      uint16 = 0x0F64
 	RegStatVLow       uint16 = 0x0F68

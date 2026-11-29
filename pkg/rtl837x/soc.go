@@ -47,6 +47,7 @@ type SoC struct {
 	ingressDrops [numChipPorts]uint64
 	egressDrops  [numChipPorts]uint64
 	pcap         *PcapSink
+	seconds      uint64 // whole emulated seconds elapsed, the clock behind L2 aging and RLDP
 	cpuMAC       atomic.Uint64 // 1<<48 | MAC of the last CPU-sent ARP/IPv4 frame; 0 until then
 }
 
@@ -127,7 +128,8 @@ func (s *SoC) reloadCommonCode() {
 	}
 }
 
-// resetSCON sets TI=1 so polling putchar (JNB TI, $; CLR TI; MOV SBUF, R7) never deadlocks.
+// resetSCON starts with TI=1 (transmitter idle) so a polling putchar (JNB TI, $; CLR TI; MOV SBUF, R7)
+// that never primes TI itself does not deadlock on its first character.
 func (s *SoC) resetSCON() {
 	s.CPU.SetRawSFR(mcs51.SFR_SCON, 0x52)
 }
@@ -159,12 +161,13 @@ func (s *SoC) attachUARTSFRs() {
 			s.rxCooldown = 2000
 			s.uartMu.Unlock()
 		}
-		c.SetRawSFR(mcs51.SFR_SCON, val|0x02)
+		// TI is the firmware's to clear: it stays clear until the next SBUF write completes.
+		c.SetRawSFR(mcs51.SFR_SCON, val)
 	})
 
 	s.CPU.SetSFRHooks(mcs51.SFR_SBUF, nil, func(c *mcs51.CPU, addr, val byte) {
 		c.SetRawSFR(mcs51.SFR_SBUF, val)
-		// Immediately transmit character and re-assert TI (SCON.1 = 1)
+		// The character is transmitted at once, so TI (SCON.1) is set again immediately.
 		if s.SerialOut != nil {
 			_, _ = s.SerialOut.Write([]byte{val})
 		}
@@ -200,11 +203,16 @@ func (s *SoC) pumpUARTRX() {
 	}
 }
 
-// secCounterShift sets the 1 Hz second counter period to 2^21 cycles.
-const secCounterShift = 21
+// SystemClockHz is the DW8051 clock. Every bundled image programs RCAP2 = 0xFFBD for its 57600 baud
+// console, which is 65536 - clk/(32*57600) for a 125 MHz clock.
+const SystemClockHz = 125_000_000
+
+// CyclesPerSecond is the number of instruction cycles (four clocks each) in one emulated second.
+const CyclesPerSecond = SystemClockHz / 4
 
 // StepBatch drains queued ingress through the forwarding engine, then executes up to n instructions,
-// incrementing the hardware 1-second counter and ticking the engine's aging and RLDP clocks on every boundary.
+// ticking the engine's aging and RLDP clocks on every emulated-second boundary. Register 0x06F4 is a
+// scratch register the firmware keeps its own seconds count in; the hardware never increments it.
 func (s *SoC) StepBatch(n int) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
@@ -214,13 +222,20 @@ func (s *SoC) StepBatch(n int) {
 		prev := s.CPU.Cycles
 		s.CPU.Step()
 		// Count boundaries crossed; multi-cycle instructions can skip an exact multiple.
-		delta := uint32(s.CPU.Cycles>>secCounterShift - prev>>secCounterShift)
-		s.ASIC.Regs[RegSecCounter] += delta
+		delta := s.CPU.Cycles/CyclesPerSecond - prev/CyclesPerSecond
+		s.seconds += delta
 		for range delta {
 			s.Switch.AgeTick()
 			s.routeEgressLocked(s.Switch.RLDPTick())
 		}
 	}
+}
+
+// EmulatedSeconds returns the whole seconds of emulated time elapsed since power-on.
+func (s *SoC) EmulatedSeconds() uint64 {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.seconds
 }
 
 // ReadConfigIP safely inspects the live 8051 XDATA configCache (or SPI flash user config prior to boot)

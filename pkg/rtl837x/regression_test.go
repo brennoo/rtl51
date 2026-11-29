@@ -22,14 +22,18 @@ func newLoopSoC(t *testing.T) *SoC {
 	return s
 }
 
-func TestSecCounterTicksOnEveryPeriodBoundary(t *testing.T) {
+// The emulated-seconds clock must tick on every period boundary, even when a multi-cycle instruction
+// steps over the exact multiple, and must leave the firmware's scratch register 0x06F4 alone.
+func TestEmulatedSecondsTickOnEveryPeriodBoundary(t *testing.T) {
 	s := newLoopSoC(t)
 	const periods = 3
-	for s.CPU.Cycles < periods<<secCounterShift {
+	for s.CPU.Cycles < periods*CyclesPerSecond {
 		s.StepBatch(100_000)
 	}
-	want := uint32(s.CPU.Cycles >> secCounterShift)
-	if got := s.ASIC.Regs[RegSecCounter]; got != want {
-		t.Fatalf("RegSecCounter = %d after %d cycles, want %d", got, s.CPU.Cycles, want)
+	if got, want := s.EmulatedSeconds(), s.CPU.Cycles/CyclesPerSecond; got != want {
+		t.Fatalf("EmulatedSeconds = %d after %d cycles, want %d", got, s.CPU.Cycles, want)
+	}
+	if got := s.ASIC.Regs[RegSecCounter]; got != 0 {
+		t.Fatalf("RegSecCounter = %d: the hardware must not count in the firmware's scratch register", got)
 	}
 }
