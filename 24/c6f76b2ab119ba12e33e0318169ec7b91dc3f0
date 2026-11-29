@@ -1,0 +1,20 @@
+pkg/netbridge/close_test.go
+  h_5f168b124b55ba 10,14-15
+pkg/netbridge/netbridge_test.go
+  h_5f168b124b55ba 17-37,42,47,54-55,57-60,62-63,65,68,71-76,80,82-83,93-98,101,108-111,115-116,119,126-130,132-135,137-138,141-144
+pkg/netbridge/protocol_test.go
+  h_5f168b124b55ba 12,56-58,69-71,81-92,114,116-119,122,125-126,130-155,157-173,175,178,182-189,191,196,201,232,272,297,317
+pkg/rtl837x/soc_test.go
+  h_5f168b124b55ba 11-48,58,66,69,73,76,80,83,87,90,96,98-103,106-107,109-110,112-113,150,157-159,161-162,165,172-173,187-188,190
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "24c6f76b2ab119ba12e33e0318169ec7b91dc3f0",
+  "prompts": {},
+  "humans": {
+    "h_5f168b124b55ba": {
+      "author": "Brenno Oliveira <brenno@bsd.com.br>"
+    }
+  }
+}
