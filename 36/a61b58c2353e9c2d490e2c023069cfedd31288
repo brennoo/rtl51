@@ -1,0 +1,38 @@
+cmd/rtl51/boot.go
+  h_5f168b124b55ba 16-26,30-84,90-105,107,109-110,149,156,164-166,168
+cmd/rtl51/boot_test.go
+  h_5f168b124b55ba 4-5,26,29-33,43-73
+cmd/rtl51/main.go
+  h_5f168b124b55ba 161-168,171-178,197
+pkg/netbridge/netbridge.go
+  h_5f168b124b55ba 32-34,38,40-47,56,58-66,96-97,150-152,158-169,199,210,227-262,264,506,511,772
+pkg/netbridge/netbridge_test.go
+  h_5f168b124b55ba 24-26,169-171,249-251,353-355,465-467
+pkg/netbridge/portlink.go
+  h_5f168b124b55ba 1-280
+pkg/netbridge/portlink_test.go
+  h_5f168b124b55ba 1-491
+pkg/rtl837x/attachment.go
+  h_5f168b124b55ba 5,12-13,26,72-128,136,146,153-163,165-182,189-191,201,204
+pkg/rtl837x/attachment_test.go
+  h_5f168b124b55ba 4-6,9-10,86,97,122-240
+pkg/rtl837x/boards.go
+  h_5f168b124b55ba 3-11,24-99
+pkg/rtl837x/pcap.go
+  h_5f168b124b55ba 1-219
+pkg/rtl837x/soc.go
+  h_5f168b124b55ba 8,30,49-51,67
+pkg/rtl837x/soc_test.go
+  h_5f168b124b55ba 12-14,112-114,153-155,187-189
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "36a61b58c2353e9c2d490e2c023069cfedd31288",
+  "prompts": {},
+  "humans": {
+    "h_5f168b124b55ba": {
+      "author": "Brenno Oliveira <brenno@bsd.com.br>"
+    }
+  }
+}
