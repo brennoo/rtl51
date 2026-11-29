@@ -150,6 +150,7 @@ func (s *SoC) drainIngressLocked() {
 	for p := range s.ingress {
 		for _, f := range s.ingress[p] {
 			s.pcap.Record(uint8(p), PcapInbound, f)
+			s.ASIC.CountRX(uint8(p), f)
 			s.routeEgressLocked(s.Switch.Ingress(uint8(p), f))
 		}
 		s.ingress[p] = s.ingress[p][:0]
@@ -181,6 +182,7 @@ func (s *SoC) handleNICTXFrame(eth []byte, tag CPUTag, hasTag bool) {
 			s.pcap.Record(CPUPort, PcapInbound, eth)
 		}
 	}
+	s.ASIC.CountRX(CPUPort, eth)
 	s.routeEgressLocked(s.Switch.CPUTX(eth, tag, hasTag))
 }
 
@@ -190,6 +192,7 @@ func (s *SoC) routeEgressLocked(out []Egress) {
 			if s.pcap != nil {
 				s.pcap.Record(CPUPort, PcapOutbound, formatCPUTaggedFrame(e.Frame, 0, uint16(e.SrcPort)))
 			}
+			s.ASIC.CountTX(CPUPort, e.Frame)
 			s.NIC.InjectRXFrame(e.Frame, e.SrcPort)
 			continue
 		}
@@ -200,6 +203,7 @@ func (s *SoC) routeEgressLocked(out []Egress) {
 		select {
 		case att.RX <- e.Frame:
 			s.pcap.Record(e.Port, PcapOutbound, e.Frame)
+			s.ASIC.CountTX(e.Port, e.Frame)
 		default:
 			att.RXDrops.Add(1)
 			s.egressDrops[e.Port]++

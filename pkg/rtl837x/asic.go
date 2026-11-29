@@ -1,6 +1,8 @@
 package rtl837x
 
 import (
+	"bytes"
+
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
 
@@ -47,7 +49,8 @@ const (
 	RegI2CRegAddr     uint16 = 0x0420
 	RegI2CData        uint16 = 0x0424
 	RegSecCounter     uint16 = 0x06F4
-	RegStatGet        uint16 = 0x0F60
+	RegStatPortReset  uint16 = 0x0F4C // bit 4: RST_PORT_FLAG, bits 3:0: port [SDK]
+	RegStatGet        uint16 = 0x0F60 // bits 10:5: MIB_ID, bits 4:1: PORT_ID, bit 0: ACC_CMD [SDK]
 	RegStatVHigh      uint16 = 0x0F64
 	RegStatVLow       uint16 = 0x0F68
 	RegL2LearnCnt     uint16 = 0x537C
@@ -80,6 +83,17 @@ const (
 	RegBondInfo       uint16 = 0x7F60
 )
 
+// Port MIB counters vendor firmware reads, by hardware MIB_ID; all are 64-bit [SDK rtk_stat_port_type_t / 2].
+const (
+	MIBIfInOctets        = 0
+	MIBIfOutOctets       = 1
+	MIBIfInUcastPkts     = 2
+	MIBIfInMulticastPkts = 3
+	MIBIfInBroadcastPkts = 4
+	MIBTxGoodCnt         = 46
+	MIBRxGoodCnt         = 47
+)
+
 // ASIC models the RTL8372/RTL8373 Switchcore registers, VLAN/L2 tables, SerDes pages, Clause 45 MDIO PHYs, and I2C PSE controller.
 type ASIC struct {
 	Regs      [65536]uint32
@@ -89,6 +103,9 @@ type ASIC struct {
 	PHYRegs   map[uint32]uint16 // key: (phyID<<24) | (dev<<16) | reg
 	PHYSRAM   map[uint32]uint16 // key: (phyID<<16) | sramAddr
 	PSERegs   [256]byte         // 4-port IEEE 802.3af/at/bt I2C PSE controller registers (slave 0x0D, Device ID 0x91)
+
+	// MIB holds per-port counters by hardware MIB_ID; only the MIB* ids above ever count.
+	MIB [CPUPort + 1][64]uint64
 
 	highestL2Idx int // highest valid L2Table index, bounds L2 scans; maintained by putL2
 
@@ -414,6 +431,33 @@ func (a *ASIC) writePHY(phyID, dev, reg uint32, val uint16) {
 	}
 }
 
+// CountRX records a frame received on chip port p. Octets include the 4-byte FCS the frame does not carry.
+func (a *ASIC) CountRX(p uint8, frame []byte) {
+	if p > CPUPort || len(frame) < 6 {
+		return
+	}
+	m := &a.MIB[p]
+	m[MIBIfInOctets] += uint64(len(frame)) + 4
+	m[MIBRxGoodCnt]++
+	switch {
+	case frame[0]&1 == 0:
+		m[MIBIfInUcastPkts]++
+	case bytes.Equal(frame[:6], bcastDA):
+		m[MIBIfInBroadcastPkts]++
+	default:
+		m[MIBIfInMulticastPkts]++
+	}
+}
+
+// CountTX records a frame transmitted on chip port p.
+func (a *ASIC) CountTX(p uint8, frame []byte) {
+	if p > CPUPort {
+		return
+	}
+	a.MIB[p][MIBIfOutOctets] += uint64(len(frame)) + 4
+	a.MIB[p][MIBTxGoodCnt]++
+}
+
 // ReadReg reads a 32-bit Switchcore register.
 func (a *ASIC) ReadReg(reg uint16) uint32 {
 	if a.OnRegRead != nil {
@@ -490,10 +534,19 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 		}
 
 	case RegStatGet:
-		// Clear busy/execute bit
+		// Clear busy/execute bit; a 64-bit counter returns its high word in 0x0F64 [SDK].
+		var cnt uint64
+		if port := (val >> 1) & 0x0F; port <= CPUPort {
+			cnt = a.MIB[port][(val>>5)&0x3F]
+		}
 		a.Regs[RegStatGet] = val &^ 1
-		a.Regs[RegStatVHigh] = 0
-		a.Regs[RegStatVLow] = 0
+		a.Regs[RegStatVHigh] = uint32(cnt >> 32)
+		a.Regs[RegStatVLow] = uint32(cnt)
+
+	case RegStatPortReset:
+		if port := val & 0x0F; (val&0x10) != 0 && port <= CPUPort {
+			a.MIB[port] = [64]uint64{}
+		}
 
 	case RegL2FlushCtrl:
 		// FLUSH_ACT (bit 16) self-clears; FLUSH_PMSK is bits 9:0 (vendor firmware flushes 0x1FF/0x1F8).
