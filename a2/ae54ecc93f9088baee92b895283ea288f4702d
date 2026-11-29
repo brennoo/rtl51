@@ -1,0 +1,28 @@
+cmd/rtl51/boot.go
+  h_5f168b124b55ba 109,111
+pkg/netbridge/netbridge.go
+  h_5f168b124b55ba 138-140,218-221
+pkg/netbridge/protocol_test.go
+  h_5f168b124b55ba 310-312
+pkg/rtl837x/attachment.go
+  h_5f168b124b55ba 117-123,173
+pkg/rtl837x/nic.go
+  h_5f168b124b55ba 5,26-28,31-38,153-158,174-185
+pkg/rtl837x/nic_test.go
+  h_5f168b124b55ba 93-114
+pkg/rtl837x/switch.go
+  h_5f168b124b55ba 374-376,379
+pkg/rtl837x/switch_test.go
+  h_5f168b124b55ba 273-287
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "a2ae54ecc93f9088baee92b895283ea288f4702d",
+  "prompts": {},
+  "humans": {
+    "h_5f168b124b55ba": {
+      "author": "Brenno Oliveira <brenno@bsd.com.br>"
+    }
+  }
+}
