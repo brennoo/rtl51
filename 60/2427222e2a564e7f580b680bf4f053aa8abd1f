@@ -1,0 +1,18 @@
+firmwares/README.md
+  h_5f168b124b55ba 23-25
+pkg/fwfetch/manifest.json
+  h_5f168b124b55ba 129-164
+pkg/rtl837x/soc_test.go
+  h_5f168b124b55ba 101-118
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "602427222e2a564e7f580b680bf4f053aa8abd1f",
+  "prompts": {},
+  "humans": {
+    "h_5f168b124b55ba": {
+      "author": "Brenno Oliveira <brenno@bsd.com.br>"
+    }
+  }
+}
