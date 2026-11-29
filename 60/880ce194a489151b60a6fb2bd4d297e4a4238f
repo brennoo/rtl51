@@ -1,0 +1,43 @@
+.gitignore
+  h_5f168b124b55ba 6
+pkg/firmware/firmware_test.go
+  h_5f168b124b55ba 152,189-191
+  h_5f168b124b55ba 9-10,126-136,142
+.github/workflows/ci.yml
+  h_5f168b124b55ba 27-34,38-49
+  h_5f168b124b55ba 35-37
+firmwares/firmwares.txt
+  h_5f168b124b55ba 1-15
+pkg/rtl837x/soc_test.go
+  h_5f168b124b55ba 30,68-79,101-118,126-137,173
+  h_5f168b124b55ba 8,222,240
+firmwares/README.md
+  h_5f168b124b55ba 1,3
+  h_5f168b124b55ba 11-15,17-19
+internal/testfw/testfw.go
+  h_5f168b124b55ba 1-22
+pkg/netbridge/protocol_test.go
+  h_5f168b124b55ba 50,377
+  h_5f168b124b55ba 19
+README.md
+  h_5f168b124b55ba 33,89,94,104
+pkg/netbridge/netbridge_test.go
+  h_5f168b124b55ba 205,267
+  h_5f168b124b55ba 12,116,121
+pkg/netbridge/portlink_test.go
+  h_5f168b124b55ba 265
+  h_5f168b124b55ba 17
+pkg/rtl837x/boards.go
+  h_5f168b124b55ba 43
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "60880ce194a489151b60a6fb2bd4d297e4a4238f",
+  "prompts": {},
+  "humans": {
+    "h_5f168b124b55ba": {
+      "author": "Brenno Oliveira <brenno@bsd.com.br>"
+    }
+  }
+}
