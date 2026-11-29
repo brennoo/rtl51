@@ -147,9 +147,14 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 		fc.StatusReg |= 0x02 // Set WEL bit
 
 	case tconf == 0x19 && cmdW == SPICmdWriteStatus:
-		fc.StatusReg = cpu.RawSFR(SFR_FLASH_DATA0) &^ 0x03
+		if fc.writeEnabled() {
+			fc.StatusReg = cpu.RawSFR(SFR_FLASH_DATA0) &^ 0x03
+		}
 
 	case tconf == 0x08:
+		if !fc.writeEnabled() {
+			break
+		}
 		switch cmdW {
 		case SPICmdSectorErase:
 			sectorBase := int(addr & 0xFFF000)
@@ -171,6 +176,9 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 		count := int(tconf & 0x07)
 		if count == 0 {
 			count = 4
+		}
+		if !fc.writeEnabled() {
+			break
 		}
 		in := fc.getDataBytes(cpu)
 		switch cmdW {
@@ -239,6 +247,12 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 			fc.setData32(cpu, out)
 		}
 	}
+}
+
+// writeEnabled reports whether a Write Enable command latched WEL (status bit 1). The flash ignores
+// program, erase and status writes without it, and each of them clears it again.
+func (fc *FlashController) writeEnabled() bool {
+	return fc.StatusReg&0x02 != 0
 }
 
 func (fc *FlashController) syncCommonCode(flashIdx int, val byte) {
