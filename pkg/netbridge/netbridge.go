@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -601,6 +602,13 @@ func (b *Bridge) StartTCPProxy(ctx context.Context, hostAddr string, switchPort 
 	return ln, nil
 }
 
+const (
+	maxHTTPRequestBytes = 64 << 10
+	http413Response     = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+)
+
+var errRequestTooLarge = errors.New("HTTP request exceeds maximum size")
+
 func (b *Bridge) handleProxyConn(ctx context.Context, clientConn net.Conn, switchPort uint16) {
 	defer clientConn.Close()
 	stopClient := context.AfterFunc(ctx, func() {
@@ -611,8 +619,15 @@ func (b *Bridge) handleProxyConn(ctx context.Context, clientConn net.Conn, switc
 	// Read the full HTTP request headers (and body if Content-Length is present) from the browser first,
 	// and normalize any multi-cookie header so the 8051 httpd sees "Cookie: admin=..." at offset 0.
 	_ = clientConn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	reqBytes, err := readAndNormalizeHTTPRequest(clientConn)
-	if err != nil || len(reqBytes) == 0 {
+	reqBytes, err := readAndNormalizeHTTPRequest(clientConn, b.SwitchIP())
+	if err != nil {
+		if errors.Is(err, errRequestTooLarge) {
+			_ = clientConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_, _ = clientConn.Write([]byte(http413Response))
+		}
+		return
+	}
+	if len(reqBytes) == 0 {
 		return
 	}
 
@@ -673,20 +688,30 @@ func (b *Bridge) handleProxyConn(ctx context.Context, clientConn net.Conn, switc
 	}
 }
 
-func readAndNormalizeHTTPRequest(r io.Reader) ([]byte, error) {
+func readAndNormalizeHTTPRequest(r io.Reader, switchIP netip.Addr) ([]byte, error) {
 	var raw []byte
 	buf := make([]byte, 4096)
 	headerEnd := -1
 	contentLen := 0
 
 	for headerEnd < 0 || len(raw)-headerEnd < contentLen {
-		n, err := r.Read(buf)
+		if len(raw) >= maxHTTPRequestBytes {
+			return nil, errRequestTooLarge
+		}
+		readCap := min(len(buf), maxHTTPRequestBytes+1-len(raw))
+		n, err := r.Read(buf[:readCap])
 		if n > 0 {
+			if len(raw)+n > maxHTTPRequestBytes {
+				return nil, errRequestTooLarge
+			}
 			raw = append(raw, buf[:n]...)
 			if headerEnd < 0 {
 				if idx := bytes.Index(raw, []byte("\r\n\r\n")); idx >= 0 {
 					headerEnd = idx + 4
 					contentLen = parseContentLength(raw[:headerEnd])
+					if contentLen > maxHTTPRequestBytes-headerEnd {
+						return nil, errRequestTooLarge
+					}
 				}
 			}
 		}
@@ -701,14 +726,14 @@ func readAndNormalizeHTTPRequest(r io.Reader) ([]byte, error) {
 	if headerEnd < 0 {
 		return raw, nil
 	}
-	return normalizeHTTPHeaders(raw[:headerEnd], raw[headerEnd:]), nil
+	return normalizeHTTPHeaders(raw[:headerEnd], raw[headerEnd:], switchIP), nil
 }
 
 func parseContentLength(hdr []byte) int {
 	for line := range bytes.SplitSeq(hdr, []byte("\r\n")) {
 		if len(line) >= 15 && strings.EqualFold(string(line[:15]), "content-length:") {
 			v, err := strconv.Atoi(strings.TrimSpace(string(line[15:])))
-			if err == nil && v > 0 {
+			if (err == nil || errors.Is(err, strconv.ErrRange)) && v > 0 {
 				return v
 			}
 		}
@@ -731,15 +756,17 @@ var keptHeaders = map[string]string{
 //     "Cookie: admin=<md5>" so the 8051 httpd's `for (i=0; i<3; i++) strncmp(cookie+i, "admin=", 6)` check succeeds.
 //  2. Non-essential browser headers (Sec-Fetch-*, Sec-Ch-Ua*, User-Agent, Accept-*) are trimmed so the entire
 //     HTTP request fits inside a single 8051 uIP packet buffer.
-func normalizeHTTPHeaders(hdr, body []byte) []byte {
+func normalizeHTTPHeaders(hdr, body []byte, switchIP netip.Addr) []byte {
 	var out bytes.Buffer
-	lines := bytes.Split(hdr, []byte("\r\n"))
+	first := true
 	hasReferer := false
-	for i, line := range lines {
+	for line := range bytes.SplitSeq(hdr, []byte("\r\n")) {
 		if len(line) == 0 {
+			first = false
 			continue
 		}
-		if i == 0 {
+		if first {
+			first = false
 			out.Write(line)
 			out.WriteString("\r\n")
 			continue
@@ -769,7 +796,11 @@ func normalizeHTTPHeaders(hdr, body []byte) []byte {
 	// a "Referer: " header is present (setting *(req + 0xC8) = 1). Inject a default Referer when
 	// absent so direct browser address-bar navigation (e.g. /menu_ft.cgi) and API clients work.
 	if !hasReferer {
-		out.WriteString("Referer: http://192.168.2.1/\r\n")
+		refHost := "192.168.2.1"
+		if ip := switchIP.Unmap(); ip.IsValid() && !ip.IsUnspecified() {
+			refHost = ip.String()
+		}
+		out.WriteString("Referer: http://" + refHost + "/\r\n")
 	}
 	out.WriteString("\r\n")
 	out.Write(body)
