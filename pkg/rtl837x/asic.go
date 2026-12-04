@@ -101,6 +101,9 @@ const (
 	MIBTxGoodCnt          = 46
 	MIBRxGoodCnt          = 47
 	MIBErrorCnt           = 48 // high: RxErrorCnt, low: TxErrorCnt; emulated links carry no bad frames
+
+	mibIDs    = 64 // MIB_ID is a 6-bit field
+	ethFCSLen = 4  // counted in octets, but not carried by emulated frames
 )
 
 // ASIC models the RTL8372/RTL8373 Switchcore registers, VLAN/L2 tables, SerDes pages, Clause 45 MDIO PHYs, and I2C PSE controller.
@@ -114,7 +117,7 @@ type ASIC struct {
 	PSERegs   [256]byte         // 4-port IEEE 802.3af/at/bt I2C PSE controller registers (slave 0x0D, Device ID 0x91)
 
 	// MIB holds per-port counters by hardware MIB_ID; ids without a MIB* constant above stay zero.
-	MIB [CPUPort + 1][64]uint64
+	MIB [CPUPort + 1][mibIDs]uint64
 
 	highestL2Idx int // highest valid L2Table index, bounds L2 scans; maintained by putL2
 
@@ -451,13 +454,13 @@ func mibClass(frame []byte) int {
 	return 1
 }
 
-// CountRX records a frame received on chip port p. Octets include the 4-byte FCS the frame does not carry.
+// CountRX records a frame received on chip port p.
 func (a *ASIC) CountRX(p uint8, frame []byte) {
 	if p > CPUPort || len(frame) < 6 {
 		return
 	}
 	m := &a.MIB[p]
-	m[MIBIfInOctets] += uint64(len(frame)) + 4
+	m[MIBIfInOctets] += uint64(len(frame)) + ethFCSLen
 	m[MIBIfInUcastPkts+mibClass(frame)]++
 	m[MIBRxGoodCnt]++
 }
@@ -468,7 +471,7 @@ func (a *ASIC) CountTX(p uint8, frame []byte) {
 		return
 	}
 	m := &a.MIB[p]
-	m[MIBIfOutOctets] += uint64(len(frame)) + 4
+	m[MIBIfOutOctets] += uint64(len(frame)) + ethFCSLen
 	m[MIBIfOutUcastPkts+mibClass(frame)]++
 	m[MIBTxGoodCnt]++
 }
@@ -574,12 +577,12 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 
 	case RegStatReset:
 		if (val & 1) != 0 {
-			a.MIB = [CPUPort + 1][64]uint64{}
+			a.MIB = [CPUPort + 1][mibIDs]uint64{}
 		}
 
 	case RegStatPortReset:
 		if port := val & 0x0F; (val&0x10) != 0 && port <= CPUPort {
-			a.MIB[port] = [64]uint64{}
+			a.MIB[port] = [mibIDs]uint64{}
 		}
 
 	case RegL2FlushCtrl:
