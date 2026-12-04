@@ -361,17 +361,60 @@ func TestPortMIBCountsForwardedFrames(t *testing.T) {
 	}
 }
 
-func TestPortMIBSkipsAdminDisabledPort(t *testing.T) {
+// Receive counters follow Switch.Ingress: nothing is counted for a frame it would not accept.
+func TestPortMIBSkipsFramesIngressRejects(t *testing.T) {
 	s := newAttachSoC(t)
 	a := s.ASIC
 	s.Attach(4)
-	a.writePHY(4, 31, 0xA610, 0x2858) // power the PHY down, as /port.cgi does to disable a port
+	s.Attach(5)
 	f := make([]byte, 60)
 	f[0], f[11] = 0x02, 1
-	s.IngressFrame(4, f)
+
+	s.IngressFrame(4, f[:13]) // runt: too short to parse
+	s.IngressFrame(CPUPort, f)
+	a.writePHY(5, 31, 0xA610, 0x2858) // power the PHY down, as /port.cgi does to disable a port
+	for range MaxPortQueueDepth + 2 {
+		s.IngressFrame(5, f)
+	}
 	s.StepBatch(1)
-	if got := readMIB(t, a, 4, MIBRxGoodCnt); got != 0 {
-		t.Fatalf("RxGoodCnt on an admin-disabled port = %d, want 0", got)
+
+	for _, tc := range []struct {
+		name     string
+		port, id uint32
+	}{
+		{"runt frame RxGoodCnt", 4, MIBRxGoodCnt},
+		{"runt frame ifInOctets", 4, MIBIfInOctets},
+		{"CPU port RxGoodCnt", CPUPort, MIBRxGoodCnt},
+		{"admin-disabled port RxGoodCnt", 5, MIBRxGoodCnt},
+		{"admin-disabled port etherStatsDropEvents", 5, MIBDropEvents},
+	} {
+		if got := readMIB(t, a, tc.port, tc.id); got != 0 {
+			t.Errorf("%s = %d, want 0", tc.name, got)
+		}
+	}
+}
+
+func TestStatTriggerBitsSelfClear(t *testing.T) {
+	a := NewASIC(0)
+	a.MIB[4][MIBRxGoodCnt] = 7
+	a.Regs[RegStatVLow] = 0xDEAD
+
+	// Without ACC_CMD nothing executes: the result registers keep their contents.
+	a.WriteReg(RegStatGet, MIBRxGoodCnt<<5|4<<1)
+	if a.Regs[RegStatVLow] != 0xDEAD {
+		t.Fatalf("RegStatGet without bit 0 ran a read: RegStatVLow = 0x%X", a.Regs[RegStatVLow])
+	}
+	if got := readMIB(t, a, 4, MIBRxGoodCnt); got != 7 {
+		t.Fatalf("RxGoodCnt = %d, want 7", got)
+	}
+
+	a.WriteReg(RegStatPortReset, 0x10|4)
+	if got := a.Regs[RegStatPortReset]; got != 4 {
+		t.Errorf("RegStatPortReset = 0x%X after reset, want 0x4 (RST_PORT_FLAG cleared)", got)
+	}
+	a.WriteReg(RegStatReset, 1)
+	if got := a.Regs[RegStatReset]; got != 0 {
+		t.Errorf("RegStatReset = 0x%X after reset, want 0", got)
 	}
 }
 

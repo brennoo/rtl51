@@ -566,23 +566,29 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 		}
 
 	case RegStatGet:
-		// Clear busy/execute bit; a 64-bit counter returns its high word in 0x0F64 [SDK].
-		var cnt uint64
-		if port := (val >> 1) & 0x0F; port <= CPUPort {
-			cnt = a.MIB[port][(val>>5)&0x3F]
+		// Bit 0 executes and self-clears; a 64-bit counter returns its high word in 0x0F64 [SDK].
+		if (val & 1) != 0 {
+			var cnt uint64
+			if port := (val >> 1) & 0x0F; port <= CPUPort {
+				cnt = a.MIB[port][(val>>5)&0x3F]
+			}
+			a.Regs[RegStatGet] = val &^ 1
+			a.Regs[RegStatVHigh] = uint32(cnt >> 32)
+			a.Regs[RegStatVLow] = uint32(cnt)
 		}
-		a.Regs[RegStatGet] = val &^ 1
-		a.Regs[RegStatVHigh] = uint32(cnt >> 32)
-		a.Regs[RegStatVLow] = uint32(cnt)
 
 	case RegStatReset:
 		if (val & 1) != 0 {
 			a.MIB = [CPUPort + 1][mibIDs]uint64{}
+			a.Regs[RegStatReset] = val &^ 1
 		}
 
 	case RegStatPortReset:
-		if port := val & 0x0F; (val&0x10) != 0 && port <= CPUPort {
-			a.MIB[port] = [mibIDs]uint64{}
+		if (val & 0x10) != 0 {
+			if port := val & 0x0F; port <= CPUPort {
+				a.MIB[port] = [mibIDs]uint64{}
+			}
+			a.Regs[RegStatPortReset] = val &^ 0x10
 		}
 
 	case RegL2FlushCtrl:
