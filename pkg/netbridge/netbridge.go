@@ -550,20 +550,26 @@ func (b *Bridge) rxLoop(ctx context.Context) {
 
 // DialSwitchTCP dials a TCP port (e.g., port 80) on the emulated switch through the gVisor stack.
 func (b *Bridge) DialSwitchTCP(ctx context.Context, port uint16) (net.Conn, error) {
+	conn, _, err := b.dialSwitchTCP(ctx, port)
+	return conn, err
+}
+
+func (b *Bridge) dialSwitchTCP(ctx context.Context, port uint16) (net.Conn, netip.Addr, error) {
 	// If the switch is in the middle of a DHCP handshake (configCache IP == 0.0.0.0),
 	// wait briefly for the built-in DHCP server to complete the lease.
 	for range 100 {
 		if _, dhcpPending, _ := b.soc.ReadConfigIP(); dhcpPending {
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, netip.Addr{}, ctx.Err()
 			case <-time.After(10 * time.Millisecond):
 				continue
 			}
 		}
 		break
 	}
-	swIP := b.SwitchIP().As4()
+	swAddr := b.SwitchIP()
+	swIP := swAddr.As4()
 	b.mu.Lock()
 	b.activeDialIP = swIP
 	b.mu.Unlock()
@@ -572,7 +578,11 @@ func (b *Bridge) DialSwitchTCP(ctx context.Context, port uint16) (net.Conn, erro
 		Addr: tcpip.AddrFrom4(swIP),
 		Port: port,
 	}
-	return gonet.DialContextTCP(ctx, b.stack, fullAddr, ipv4.ProtocolNumber)
+	conn, err := gonet.DialContextTCP(ctx, b.stack, fullAddr, ipv4.ProtocolNumber)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	return conn, swAddr, nil
 }
 
 // StartTCPProxy listens on hostAddr (e.g. "127.0.0.1:8080") and forwards TCP connections to port 80 on the switch.
@@ -604,10 +614,26 @@ func (b *Bridge) StartTCPProxy(ctx context.Context, hostAddr string, switchPort 
 
 const (
 	maxHTTPRequestBytes = 64 << 10
+	max413DrainBytes    = 256 << 10
+	drain413Timeout     = 100 * time.Millisecond
 	http413Response     = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 )
 
 var errRequestTooLarge = errors.New("HTTP request exceeds maximum size")
+
+func writeHTTP413AndDrain(conn net.Conn) {
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte(http413Response)); err != nil {
+		return
+	}
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	// Drain in-flight request bytes briefly after half-closing the write side so
+	// closing the socket does not trigger a TCP RST before the client reads 413.
+	_ = conn.SetReadDeadline(time.Now().Add(drain413Timeout))
+	_, _ = io.CopyN(io.Discard, conn, max413DrainBytes)
+}
 
 func (b *Bridge) handleProxyConn(ctx context.Context, clientConn net.Conn, switchPort uint16) {
 	defer clientConn.Close()
@@ -616,18 +642,16 @@ func (b *Bridge) handleProxyConn(ctx context.Context, clientConn net.Conn, switc
 	})
 	defer stopClient()
 
-	// Read the full HTTP request headers (and body if Content-Length is present) from the browser first,
-	// and normalize any multi-cookie header so the 8051 httpd sees "Cookie: admin=..." at offset 0.
+	// Read the full HTTP request headers (and body if Content-Length is present) from the browser first.
 	_ = clientConn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	reqBytes, err := readAndNormalizeHTTPRequest(clientConn, b.SwitchIP())
+	rawHdr, rawBody, hasHeaders, err := readHTTPRequest(clientConn)
 	if err != nil {
 		if errors.Is(err, errRequestTooLarge) {
-			_ = clientConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			_, _ = clientConn.Write([]byte(http413Response))
+			writeHTTP413AndDrain(clientConn)
 		}
 		return
 	}
-	if len(reqBytes) == 0 {
+	if len(rawHdr) == 0 {
 		return
 	}
 
@@ -646,7 +670,7 @@ func (b *Bridge) handleProxyConn(ctx context.Context, clientConn net.Conn, switc
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	swConn, err := b.DialSwitchTCP(dialCtx, switchPort)
+	swConn, swIP, err := b.dialSwitchTCP(dialCtx, switchPort)
 	if err != nil {
 		return
 	}
@@ -660,6 +684,13 @@ func (b *Bridge) handleProxyConn(ctx context.Context, clientConn net.Conn, switc
 		_ = swConn.Close()
 	})
 	defer stopSwitch()
+
+	// Normalize headers after dialing so the synthesized default Referer reuses the exact
+	// switch IP resolved by dialSwitchTCP (no redundant SwitchIP lookup or stale IP race).
+	reqBytes := rawHdr
+	if hasHeaders {
+		reqBytes = normalizeHTTPHeaders(rawHdr, rawBody, swIP)
+	}
 
 	// Enforce a strict transfer deadline across both legs while holding proxyMu so a stalled
 	// client or switch connection cannot block subsequent HTTP requests indefinitely.
@@ -688,7 +719,7 @@ func (b *Bridge) handleProxyConn(ctx context.Context, clientConn net.Conn, switc
 	}
 }
 
-func readAndNormalizeHTTPRequest(r io.Reader, switchIP netip.Addr) ([]byte, error) {
+func readHTTPRequest(r io.Reader) (hdr, body []byte, hasHeaders bool, err error) {
 	var raw []byte
 	buf := make([]byte, 4096)
 	headerEnd := -1
@@ -696,13 +727,13 @@ func readAndNormalizeHTTPRequest(r io.Reader, switchIP netip.Addr) ([]byte, erro
 
 	for headerEnd < 0 || len(raw)-headerEnd < contentLen {
 		if len(raw) >= maxHTTPRequestBytes {
-			return nil, errRequestTooLarge
+			return nil, nil, false, errRequestTooLarge
 		}
 		readCap := min(len(buf), maxHTTPRequestBytes+1-len(raw))
-		n, err := r.Read(buf[:readCap])
+		n, readErr := r.Read(buf[:readCap])
 		if n > 0 {
 			if len(raw)+n > maxHTTPRequestBytes {
-				return nil, errRequestTooLarge
+				return nil, nil, false, errRequestTooLarge
 			}
 			raw = append(raw, buf[:n]...)
 			if headerEnd < 0 {
@@ -710,23 +741,34 @@ func readAndNormalizeHTTPRequest(r io.Reader, switchIP netip.Addr) ([]byte, erro
 					headerEnd = idx + 4
 					contentLen = parseContentLength(raw[:headerEnd])
 					if contentLen > maxHTTPRequestBytes-headerEnd {
-						return nil, errRequestTooLarge
+						return nil, nil, false, errRequestTooLarge
 					}
 				}
 			}
 		}
-		if err != nil {
+		if readErr != nil {
 			if len(raw) == 0 {
-				return nil, err
+				return nil, nil, false, readErr
 			}
 			break
 		}
 	}
 
 	if headerEnd < 0 {
-		return raw, nil
+		return raw, nil, false, nil
 	}
-	return normalizeHTTPHeaders(raw[:headerEnd], raw[headerEnd:], switchIP), nil
+	return raw[:headerEnd], raw[headerEnd:], true, nil
+}
+
+func readAndNormalizeHTTPRequest(r io.Reader, switchIP netip.Addr) ([]byte, error) {
+	hdr, body, hasHeaders, err := readHTTPRequest(r)
+	if err != nil {
+		return nil, err
+	}
+	if !hasHeaders {
+		return hdr, nil
+	}
+	return normalizeHTTPHeaders(hdr, body, switchIP), nil
 }
 
 func parseContentLength(hdr []byte) int {
@@ -797,7 +839,7 @@ func normalizeHTTPHeaders(hdr, body []byte, switchIP netip.Addr) []byte {
 	// absent so direct browser address-bar navigation (e.g. /menu_ft.cgi) and API clients work.
 	if !hasReferer {
 		refHost := "192.168.2.1"
-		if ip := switchIP.Unmap(); ip.IsValid() && !ip.IsUnspecified() {
+		if ip := switchIP.Unmap(); ip.Is4() && !ip.IsUnspecified() {
 			refHost = ip.String()
 		}
 		out.WriteString("Referer: http://" + refHost + "/\r\n")

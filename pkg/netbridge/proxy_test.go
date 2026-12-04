@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -189,6 +188,20 @@ func TestNormalizeHTTPHeadersDynamicReferer(t *testing.T) {
 			wantCount: 1,
 		},
 		{
+			name:      "ipv6_falls_back_to_default",
+			hdr:       "GET /info.cgi HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n",
+			switchIP:  netip.MustParseAddr("2001:db8::1"),
+			wantRef:   "Referer: http://192.168.2.1/\r\n",
+			wantCount: 1,
+		},
+		{
+			name:      "ipv4_mapped_ipv6_unmaps_to_ipv4",
+			hdr:       "GET /info.cgi HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n",
+			switchIP:  netip.MustParseAddr("::ffff:10.10.1.34"),
+			wantRef:   "Referer: http://10.10.1.34/\r\n",
+			wantCount: 1,
+		},
+		{
 			name:      "preserves_explicit_client_referer",
 			hdr:       "GET /info.cgi HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nReferer: http://127.0.0.1:8080/menu.cgi\r\n\r\n",
 			switchIP:  netip.MustParseAddr("10.10.1.34"),
@@ -263,9 +276,9 @@ func TestProxyRejectsOversizeRequestsWith413(t *testing.T) {
 		if !resp.Close {
 			t.Fatalf("expected Connection: close, headers = %v", resp.Header)
 		}
-		// Ensure the proxy closes the client connection after sending 413 (EOF or RST if unread body remained).
-		if _, err := br.ReadByte(); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("expected closed connection after 413 response, got err=%v", err)
+		// Ensure the proxy cleanly closes the write side (FIN -> EOF) after sending 413.
+		if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF after 413 response, got err=%v", err)
 		}
 		<-writeDone
 	}
@@ -292,6 +305,40 @@ func TestProxyRejectsOversizeRequestsWith413(t *testing.T) {
 		check413(t, func(conn net.Conn) {
 			_, _ = io.WriteString(conn, payload)
 		})
+	})
+
+	t.Run("oversize_body_sequential_write_before_read", func(t *testing.T) {
+		// Write the entire oversize request before reading the response; half-close + drain
+		// must prevent a kernel TCP RST from clobbering the 413 response.
+		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+		body := strings.Repeat("C", maxHTTPRequestBytes+16*1024)
+		payload := fmt.Sprintf("POST /upload.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		if _, err := io.WriteString(conn, payload); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status code = %d, want %d", resp.StatusCode, http.StatusRequestEntityTooLarge)
+		}
+		if !resp.Close {
+			t.Fatalf("expected Connection: close, headers = %v", resp.Header)
+		}
+		if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF after 413 response, got err=%v", err)
+		}
 	})
 }
 
@@ -369,16 +416,21 @@ func startFakeSwitchHTTP(t *testing.T, soc *rtl837x.SoC, chipPort uint8, initial
 			if err != nil {
 				return
 			}
-			go func() {
+			f.wg.Go(func() {
 				defer conn.Close()
+				stopConn := context.AfterFunc(ctx, func() { _ = conn.Close() })
+				defer stopConn()
 				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 				buf := make([]byte, 4096)
 				n, _ := conn.Read(buf)
 				if n > 0 {
-					f.reqs <- string(buf[:n])
+					select {
+					case f.reqs <- string(buf[:n]):
+					case <-ctx.Done():
+					}
 				}
 				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok")
-			}()
+			})
 		}
 	})
 
@@ -425,31 +477,37 @@ func TestProxyDynamicDefaultReferer(t *testing.T) {
 		t.Fatalf("StartTCPProxy: %v", err)
 	}
 
-	send := func(rawReq string) string {
-		t.Helper()
+	sendReq := func(rawReq string) (string, error) {
 		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
 		if err != nil {
-			t.Fatalf("Dial: %v", err)
+			return "", fmt.Errorf("Dial: %w", err)
 		}
 		defer conn.Close()
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 		if _, err := io.WriteString(conn, rawReq); err != nil {
-			t.Fatalf("Write: %v", err)
+			return "", fmt.Errorf("Write: %w", err)
 		}
 		resp, err := io.ReadAll(conn)
 		if err != nil {
-			t.Fatalf("ReadAll: %v", err)
+			return "", fmt.Errorf("ReadAll: %w", err)
 		}
 		if !strings.Contains(string(resp), "200 OK") {
-			t.Fatalf("unexpected response: %q", resp)
+			return "", fmt.Errorf("unexpected response: %q", resp)
 		}
 		select {
 		case got := <-fakeSw.reqs:
-			return got
+			return got, nil
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for forwarded request")
-			return ""
+			return "", errors.New("timed out waiting for forwarded request")
 		}
+	}
+	send := func(rawReq string) string {
+		t.Helper()
+		got, err := sendReq(rawReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
 	}
 
 	// 1. Initial non-192.168.2.1 switch IP is used for synthesized default Referer.
@@ -474,5 +532,32 @@ func TestProxyDynamicDefaultReferer(t *testing.T) {
 	got = send("GET /info.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
 	if !strings.Contains(got, "Referer: http://192.168.1.100/\r\n") {
 		t.Fatalf("expected updated default Referer http://192.168.1.100/, got:\n%s", got)
+	}
+
+	// 4. A request queued behind proxyMu while the switch IP changes uses the post-change IP
+	//    rather than a stale SwitchIP snapshot taken when the connection was accepted.
+	b.proxyMu.Lock()
+	type queuedResult struct {
+		got string
+		err error
+	}
+	queuedDone := make(chan queuedResult, 1)
+	go func() {
+		got, err := sendReq("GET /info.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+		queuedDone <- queuedResult{got: got, err: err}
+	}()
+	// Give handleProxyConn a moment to accept, read the request, and block on proxyMu.
+	time.Sleep(50 * time.Millisecond)
+	queuedIP := [4]byte{10, 20, 30, 40}
+	fakeSw.addIP(t, queuedIP)
+	b.learnSwitchIP(queuedIP)
+	b.proxyMu.Unlock()
+
+	res := <-queuedDone
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	if !strings.Contains(res.got, "Referer: http://10.20.30.40/\r\n") {
+		t.Fatalf("expected queued request Referer http://10.20.30.40/, got:\n%s", res.got)
 	}
 }
