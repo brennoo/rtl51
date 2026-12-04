@@ -543,16 +543,23 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 	case RegI2CCtrl:
 		// Bit 0: I2C_TRIG execute, Bit 2: RWOP (0=read, 1=write), RegI2CRegAddr (0x0420) = register, RegI2CData (0x0424) = data.
 		if (val & 0x01) != 0 {
-			// DEV_ADDR is bits 9:3 [SDK]. Only the PSE controller (0x0D) is on the bus: any other slave,
-			// e.g. an empty SFP cage polled at 0x50, does not ACK, which reads 0xFF and sets I2C_FAIL (bit 1).
-			if (val>>3)&0x7F != 0x0D {
-				if (val & 0x04) == 0 {
-					a.Regs[RegI2CData] = 0xFF
+			// DEV_ADDR is bits 9:3 and SDA_OUT_SEL bits 12:10 [SDK]. The PSE controller answers at 0x0D and
+			// an SFP module at 0x50/0x51 on its cage's bus. Any other slave, e.g. an empty cage, does not
+			// ACK, which reads 0xFF and sets I2C_FAIL (bit 1).
+			regAddr := byte(a.Regs[RegI2CRegAddr])
+			if dev := byte(val>>3) & 0x7F; dev != 0x0D {
+				data, ok := a.readSFP(dev, (val>>10)&0x07, regAddr)
+				val &^= 0x03 // firmware writes back the I2C_FAIL of the previous transfer
+				if !ok {
+					data = 0xFF
+					val |= 0x02
 				}
-				a.Regs[RegI2CCtrl] = (val &^ 1) | 0x02
+				if (val & 0x04) == 0 {
+					a.Regs[RegI2CData] = uint32(data)
+				}
+				a.Regs[RegI2CCtrl] = val
 				break
 			}
-			regAddr := byte(a.Regs[RegI2CRegAddr])
 			if (val & 0x04) != 0 {
 				data := byte(a.Regs[RegI2CData])
 				switch regAddr {

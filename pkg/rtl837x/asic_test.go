@@ -184,3 +184,68 @@ func TestI2CAnswersOnlyAtPSEAddress(t *testing.T) {
 		t.Fatal("I2C_FAIL not cleared by the next good transfer")
 	}
 }
+
+// i2cReadBus is i2cRead on the bus selected by SDA line sda (I2C_MST1_CTRL1 bits 12:10).
+func i2cReadBus(a *ASIC, dev, sda, reg uint32) (data uint32, failed bool) {
+	a.Regs[RegI2CRegAddr] = reg
+	// Firmware writes back the control register as it last read it, stale I2C_FAIL included.
+	a.WriteReg(RegI2CCtrl, a.Regs[RegI2CCtrl]&0x02|sda<<10|dev<<3|1)
+	return a.Regs[RegI2CData], a.Regs[RegI2CCtrl]&0x02 != 0
+}
+
+func TestSFPModuleAnswersWhileItsPortIsAttached(t *testing.T) {
+	a := NewASIC(0)
+	const port8Bus, port3Bus = 4, 3 // SDA4 serves SerDes 1 (chip port 8), SDA3 SerDes 0 (chip port 3)
+
+	if _, failed := i2cReadBus(a, 0x50, port8Bus, 0); !failed {
+		t.Fatal("empty cage answered at 0x50")
+	}
+	a.SetPortAttached(8, true)
+	for _, tc := range []struct {
+		name     string
+		dev, reg uint32
+		want     uint32
+	}{
+		{"identifier (SFP/SFP+)", 0x50, 0, 0x03},
+		{"connector (LC)", 0x50, 2, 0x07},
+		{"10GBASE-SR", 0x50, 3, 0x10},
+		{"nominal bit rate", 0x50, 12, 0x67},
+		{"diagnostic monitoring type", 0x50, 92, 0x68},
+		{"temperature MSB (35 C)", 0x51, 96, 35},
+	} {
+		if got, failed := i2cReadBus(a, tc.dev, port8Bus, tc.reg); failed || got != tc.want {
+			t.Errorf("%s: 0x%02X[%d] = 0x%02X (failed=%v), want 0x%02X", tc.name, tc.dev, tc.reg, got, failed, tc.want)
+		}
+	}
+	// On RTL8373 chip port 3 is a copper PHY, so its bus has no cage; other slaves stay silent.
+	a.SetPortAttached(3, true)
+	if _, failed := i2cReadBus(a, 0x50, port3Bus, 0); !failed {
+		t.Error("copper port 3 answered as an SFP cage")
+	}
+	if _, failed := i2cReadBus(a, 0x52, port8Bus, 0); !failed {
+		t.Error("slave 0x52 answered in the SFP cage")
+	}
+	if got, failed := i2cReadBus(a, 0x50, port8Bus, 0); failed || got != 0x03 {
+		t.Errorf("read after a failed transfer = 0x%02X (failed=%v), want 0x03 with I2C_FAIL cleared", got, failed)
+	}
+	a.SetPortAttached(8, false)
+	if got, failed := i2cReadBus(a, 0x50, port8Bus, 0); !failed || got != 0xFF {
+		t.Errorf("read after detach = 0x%02X (failed=%v), want 0xFF with I2C_FAIL", got, failed)
+	}
+}
+
+func TestSFPPageChecksums(t *testing.T) {
+	sum := func(b []byte) (s byte) {
+		for _, v := range b {
+			s += v
+		}
+		return s
+	}
+	if sfpID[63] != sum(sfpID[:63]) || sfpID[95] != sum(sfpID[64:95]) {
+		t.Errorf("A0h checksums: CC_BASE = 0x%02X (want 0x%02X), CC_EXT = 0x%02X (want 0x%02X)",
+			sfpID[63], sum(sfpID[:63]), sfpID[95], sum(sfpID[64:95]))
+	}
+	if sfpDiag[95] != sum(sfpDiag[:95]) {
+		t.Errorf("A2h checksum = 0x%02X, want 0x%02X", sfpDiag[95], sum(sfpDiag[:95]))
+	}
+}
