@@ -141,6 +141,7 @@ func (s *SoC) IngressFrame(port uint8, frame []byte) {
 	}
 	if len(s.ingress[port]) >= MaxPortQueueDepth {
 		s.ingressDrops[port]++
+		s.ASIC.CountRXDrop(port)
 		return
 	}
 	s.ingress[port] = append(s.ingress[port], bytes.Clone(frame))
@@ -207,6 +208,7 @@ func (s *SoC) routeEgressLocked(out []Egress) {
 		default:
 			att.RXDrops.Add(1)
 			s.egressDrops[e.Port]++
+			s.ASIC.CountTXDrop(e.Port)
 		}
 	}
 }

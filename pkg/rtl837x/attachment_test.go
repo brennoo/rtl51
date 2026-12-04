@@ -327,11 +327,21 @@ func TestPortMIBCountsForwardedFrames(t *testing.T) {
 		}
 	}
 	// All three flood to port 5.
-	if got := readMIB(t, a, 5, MIBTxGoodCnt); got != 3 {
-		t.Errorf("port 5 TxGoodCnt = %d, want 3", got)
-	}
-	if got := readMIB(t, a, 5, MIBIfOutOctets); got != 64+100+200 {
-		t.Errorf("port 5 ifOutOctets = %d, want 364", got)
+	for _, tc := range []struct {
+		name string
+		id   uint32
+		want uint64
+	}{
+		{"TxGoodCnt", MIBTxGoodCnt, 3},
+		{"ifOutOctets", MIBIfOutOctets, 64 + 100 + 200},
+		{"ifOutUcastPkts", MIBIfOutUcastPkts, 1},
+		{"ifOutMulticastPkts", MIBIfOutMulticastPkts, 1},
+		{"ifOutBroadcastPkts", MIBIfOutBroadcastPkts, 1},
+		{"RxErrorCnt/TxErrorCnt", MIBErrorCnt, 0},
+	} {
+		if got := readMIB(t, a, 5, tc.id); got != tc.want {
+			t.Errorf("port 5 %s = %d, want %d", tc.name, got, tc.want)
+		}
 	}
 
 	a.MIB[4][MIBIfInOctets] = 0x1_0000_0005
@@ -344,5 +354,31 @@ func TestPortMIBCountsForwardedFrames(t *testing.T) {
 	}
 	if got := readMIB(t, a, 5, MIBTxGoodCnt); got != 3 {
 		t.Errorf("port 4 reset cleared port 5: TxGoodCnt = %d", got)
+	}
+	a.WriteReg(RegStatReset, 1)
+	if got := readMIB(t, a, 5, MIBTxGoodCnt); got != 0 {
+		t.Errorf("port 5 TxGoodCnt after global reset = %d", got)
+	}
+}
+
+func TestPortMIBCountsQueueDrops(t *testing.T) {
+	s := newAttachSoC(t)
+	a := s.ASIC
+	s.Attach(5)
+	f := make([]byte, 60)
+	f[0], f[11] = 0x02, 1
+	for range MaxPortQueueDepth + 2 {
+		s.IngressFrame(4, f)
+	}
+	// etherStatsDropEvents is the low word of its pair: read from RegStatVLow.
+	if got := readMIB(t, a, 4, MIBDropEvents); got != 2 {
+		t.Errorf("port 4 etherStatsDropEvents = %d, want 2", got)
+	}
+	for range MaxPortQueueDepth + 3 {
+		s.routeEgressLocked([]Egress{{Port: 5, SrcPort: 4, Frame: f}})
+	}
+	// ifOutDiscards is the high word of its pair: read from RegStatVHigh.
+	if got := readMIB(t, a, 5, MIBOutDiscards); got != 3<<32 {
+		t.Errorf("port 5 ifOutDiscards pair = 0x%X, want 3 in the high word", got)
 	}
 }

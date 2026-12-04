@@ -49,6 +49,7 @@ const (
 	RegI2CRegAddr     uint16 = 0x0420
 	RegI2CData        uint16 = 0x0424
 	RegSecCounter     uint16 = 0x06F4
+	RegStatReset      uint16 = 0x0F48 // bit 0: RST_GLB_MIB [SDK]
 	RegStatPortReset  uint16 = 0x0F4C // bit 4: RST_PORT_FLAG, bits 3:0: port [SDK]
 	RegStatGet        uint16 = 0x0F60 // bits 10:5: MIB_ID, bits 4:1: PORT_ID, bit 0: ACC_CMD [SDK]
 	RegStatVHigh      uint16 = 0x0F64
@@ -83,15 +84,23 @@ const (
 	RegBondInfo       uint16 = 0x7F60
 )
 
-// Port MIB counters vendor firmware reads, by hardware MIB_ID; all are 64-bit [SDK rtk_stat_port_type_t / 2].
+// Port MIB counters by hardware MIB_ID [SDK rtk_stat_port_type_t / 2]. Ids 0..7, 46 and 47 are 64-bit.
+// The others are two 32-bit counters: the even SDK id in the high word (read from 0x0F64) and the odd
+// one in the low word (0x0F68).
 const (
-	MIBIfInOctets        = 0
-	MIBIfOutOctets       = 1
-	MIBIfInUcastPkts     = 2
-	MIBIfInMulticastPkts = 3
-	MIBIfInBroadcastPkts = 4
-	MIBTxGoodCnt         = 46
-	MIBRxGoodCnt         = 47
+	MIBIfInOctets         = 0
+	MIBIfOutOctets        = 1
+	MIBIfInUcastPkts      = 2
+	MIBIfInMulticastPkts  = 3
+	MIBIfInBroadcastPkts  = 4
+	MIBIfOutUcastPkts     = 5
+	MIBIfOutMulticastPkts = 6
+	MIBIfOutBroadcastPkts = 7
+	MIBOutDiscards        = 8  // high: ifOutDiscards, low: dot1dTpPortInDiscards
+	MIBDropEvents         = 13 // high: dot3OutPauseFrames, low: etherStatsDropEvents
+	MIBTxGoodCnt          = 46
+	MIBRxGoodCnt          = 47
+	MIBErrorCnt           = 48 // high: RxErrorCnt, low: TxErrorCnt; emulated links carry no bad frames
 )
 
 // ASIC models the RTL8372/RTL8373 Switchcore registers, VLAN/L2 tables, SerDes pages, Clause 45 MDIO PHYs, and I2C PSE controller.
@@ -104,7 +113,7 @@ type ASIC struct {
 	PHYSRAM   map[uint32]uint16 // key: (phyID<<16) | sramAddr
 	PSERegs   [256]byte         // 4-port IEEE 802.3af/at/bt I2C PSE controller registers (slave 0x0D, Device ID 0x91)
 
-	// MIB holds per-port counters by hardware MIB_ID; only the MIB* ids above ever count.
+	// MIB holds per-port counters by hardware MIB_ID; ids without a MIB* constant above stay zero.
 	MIB [CPUPort + 1][64]uint64
 
 	highestL2Idx int // highest valid L2Table index, bounds L2 scans; maintained by putL2
@@ -431,6 +440,17 @@ func (a *ASIC) writePHY(phyID, dev, reg uint32, val uint16) {
 	}
 }
 
+// mibClass is the offset of a frame's counter within the unicast, multicast, broadcast triples.
+func mibClass(frame []byte) int {
+	switch {
+	case frame[0]&1 == 0:
+		return 0
+	case bytes.Equal(frame[:6], bcastDA):
+		return 2
+	}
+	return 1
+}
+
 // CountRX records a frame received on chip port p. Octets include the 4-byte FCS the frame does not carry.
 func (a *ASIC) CountRX(p uint8, frame []byte) {
 	if p > CPUPort || len(frame) < 6 {
@@ -438,24 +458,33 @@ func (a *ASIC) CountRX(p uint8, frame []byte) {
 	}
 	m := &a.MIB[p]
 	m[MIBIfInOctets] += uint64(len(frame)) + 4
+	m[MIBIfInUcastPkts+mibClass(frame)]++
 	m[MIBRxGoodCnt]++
-	switch {
-	case frame[0]&1 == 0:
-		m[MIBIfInUcastPkts]++
-	case bytes.Equal(frame[:6], bcastDA):
-		m[MIBIfInBroadcastPkts]++
-	default:
-		m[MIBIfInMulticastPkts]++
-	}
 }
 
 // CountTX records a frame transmitted on chip port p.
 func (a *ASIC) CountTX(p uint8, frame []byte) {
-	if p > CPUPort {
+	if p > CPUPort || len(frame) < 6 {
 		return
 	}
-	a.MIB[p][MIBIfOutOctets] += uint64(len(frame)) + 4
-	a.MIB[p][MIBTxGoodCnt]++
+	m := &a.MIB[p]
+	m[MIBIfOutOctets] += uint64(len(frame)) + 4
+	m[MIBIfOutUcastPkts+mibClass(frame)]++
+	m[MIBTxGoodCnt]++
+}
+
+// CountTXDrop records a frame dropped leaving chip port p because its egress queue was full (ifOutDiscards).
+func (a *ASIC) CountTXDrop(p uint8) {
+	if p <= CPUPort {
+		a.MIB[p][MIBOutDiscards] += 1 << 32
+	}
+}
+
+// CountRXDrop records a frame dropped arriving on chip port p for lack of queue space (etherStatsDropEvents).
+func (a *ASIC) CountRXDrop(p uint8) {
+	if p <= CPUPort {
+		a.MIB[p][MIBDropEvents]++
+	}
 }
 
 // ReadReg reads a 32-bit Switchcore register.
@@ -542,6 +571,11 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 		a.Regs[RegStatGet] = val &^ 1
 		a.Regs[RegStatVHigh] = uint32(cnt >> 32)
 		a.Regs[RegStatVLow] = uint32(cnt)
+
+	case RegStatReset:
+		if (val & 1) != 0 {
+			a.MIB = [CPUPort + 1][64]uint64{}
+		}
 
 	case RegStatPortReset:
 		if port := val & 0x0F; (val&0x10) != 0 && port <= CPUPort {
