@@ -8,6 +8,68 @@ const (
 	sfpAddrDiag = 0x51 // A2h: diagnostic monitoring (DDM)
 )
 
+// Serial ID (A0h) field offsets [SFF-8472 table 4-1].
+const (
+	sfpIdentifier   = 0
+	sfpExtID        = 1
+	sfpConnector    = 2
+	sfp10GCodes     = 3
+	sfpFCMedia      = 9
+	sfpEncoding     = 11
+	sfpBitRate      = 12 // units of 100 Mb/s
+	sfpLengthOM2    = 16 // units of 10 m
+	sfpLengthOM1    = 17
+	sfpLengthOM3    = 19
+	sfpVendorName   = 20 // 16 ASCII bytes, space padded
+	sfpVendorPN     = 40 // 16
+	sfpVendorRev    = 56 // 4
+	sfpWavelength   = 60 // nm, big-endian
+	sfpCCBase       = 63 // sum of bytes 0..62
+	sfpOptions      = 65
+	sfpVendorSN     = 68 // 16
+	sfpDateCode     = 84 // YYMMDD and a 2-byte lot code
+	sfpDiagType     = 92
+	sfpEnhancedOpts = 93
+	sfpCompliance   = 94
+	sfpCCExt        = 95 // sum of bytes 64..94
+)
+
+// Serial ID codes of the mock module [SFF-8472, SFF-8024].
+const (
+	sfpIdentifierSFP     = 0x03 // SFP or SFP+
+	sfpExtIDSerialOnly   = 0x04 // function defined by the serial ID alone
+	sfpConnectorLC       = 0x07
+	sfp10GBaseSR         = 0x10
+	sfpMediaMultimode    = 0x0C // 50 um (M5) and 62.5 um (M6)
+	sfpEncoding64B66B    = 0x06
+	sfpOptionsSignals    = 0x1A // TX_DISABLE, TX_FAULT and RX_LOS implemented
+	sfpDiagInternalCal   = 0x68 // DDM implemented, internally calibrated, average RX power
+	sfpEnhancedOptsAll   = 0xF0 // alarm/warning flags and soft TX_DISABLE, TX_FAULT, RX_LOS
+	sfpComplianceRev11_0 = 0x05
+)
+
+// Diagnostics (A2h) offsets [SFF-8472 table 9-5]. Each threshold block is four big-endian words:
+// high alarm, low alarm, high warning, low warning.
+const (
+	sfpTempThresholds    = 0  // 1/256 C, signed
+	sfpVoltageThresholds = 8  // 100 uV
+	sfpBiasThresholds    = 16 // 2 uA
+	sfpTXPowerThresholds = 24 // 0.1 uW
+	sfpRXPowerThresholds = 32 // 0.1 uW
+	sfpCCDMI             = 95 // sum of bytes 0..94
+	sfpReadings          = 96 // temperature, voltage, bias, TX power, RX power
+)
+
+// sfpNameLen is the length of the space-padded vendor name, part number and serial number fields.
+const sfpNameLen = 16
+
+// Units of the diagnostic words, as counts per degree, volt and milliamp.
+const (
+	sfpPerCelsius  = 256
+	sfpPerVolt     = 10000
+	sfpPerMilliamp = 500
+)
+
 // sfpID and sfpDiag are the pages of the mock module: a 10GBASE-SR SFP+ (850 nm, LC, 300 m on OM3)
 // with internally calibrated diagnostics. Every cage holds the same module, serial number included.
 var sfpID, sfpDiag = newSFPPages()
@@ -25,42 +87,43 @@ func newSFPPages() (id, diag [256]byte) {
 		}
 	}
 
-	id[0] = 0x03  // identifier: SFP/SFP+
-	id[1] = 0x04  // extended identifier: defined by the serial ID alone
-	id[2] = 0x07  // connector: LC
-	id[3] = 0x10  // 10G Ethernet compliance: 10GBASE-SR
-	id[9] = 0x0C  // transmission media: 50 um and 62.5 um multimode
-	id[11] = 0x06 // encoding: 64B/66B
-	id[12] = 0x67 // nominal bit rate: 10.3 Gb/s in units of 100 Mb/s
-	id[16] = 8    // OM2 reach: 80 m in units of 10 m
-	id[17] = 3    // OM1 reach: 30 m
-	id[19] = 30   // OM3 reach: 300 m
-	copy(id[20:36], "RTL51           ")
-	copy(id[40:56], "SFP-10G-SR      ")
-	copy(id[56:60], "A   ")
-	be16(id[:], 60, 850) // wavelength, nm
-	id[63] = checksum(id[:63])
-	id[65] = 0x1A // options: TX_DISABLE, TX_FAULT and RX_LOS implemented
-	copy(id[68:84], "EMU0000000000001")
-	copy(id[84:92], "261205  ") // date code: YYMMDD and lot
-	id[92] = 0x68               // diagnostics implemented, internally calibrated, average RX power
-	id[93] = 0xF0               // alarm/warning flags and soft TX_DISABLE, TX_FAULT, RX_LOS implemented
-	id[94] = 0x05               // SFF-8472 rev 11.0
-	id[95] = checksum(id[64:95])
+	id[sfpIdentifier] = sfpIdentifierSFP
+	id[sfpExtID] = sfpExtIDSerialOnly
+	id[sfpConnector] = sfpConnectorLC
+	id[sfp10GCodes] = sfp10GBaseSR
+	id[sfpFCMedia] = sfpMediaMultimode
+	id[sfpEncoding] = sfpEncoding64B66B
+	id[sfpBitRate] = 103  // 10.3 Gb/s
+	id[sfpLengthOM2] = 8  // 80 m
+	id[sfpLengthOM1] = 3  // 30 m
+	id[sfpLengthOM3] = 30 // 300 m
+	copy(id[sfpVendorName:sfpVendorName+sfpNameLen], "RTL51           ")
+	copy(id[sfpVendorPN:sfpVendorPN+sfpNameLen], "SFP-10G-SR      ")
+	copy(id[sfpVendorRev:sfpWavelength], "A   ")
+	be16(id[:], sfpWavelength, 850)
+	id[sfpCCBase] = checksum(id[:sfpCCBase])
+	id[sfpOptions] = sfpOptionsSignals
+	copy(id[sfpVendorSN:sfpVendorSN+sfpNameLen], "EMU0000000000001")
+	copy(id[sfpDateCode:sfpDiagType], "261205  ")
+	id[sfpDiagType] = sfpDiagInternalCal
+	id[sfpEnhancedOpts] = sfpEnhancedOptsAll
+	id[sfpCompliance] = sfpComplianceRev11_0
+	id[sfpCCExt] = checksum(id[sfpCCBase+1 : sfpCCExt])
 
-	// Thresholds as high alarm, low alarm, high warning, low warning, then the live readings.
-	be16(diag[:], 0, 75<<8, 0xFB00, 70<<8, 0)    // temperature: 75, -5, 70, 0 C in 1/256 C
-	be16(diag[:], 8, 36300, 29700, 34650, 31350) // supply: 3.63, 2.97, 3.465, 3.135 V in 100 uV
-	be16(diag[:], 16, 6500, 1000, 6000, 1500)    // TX bias: 13, 2, 12, 3 mA in 2 uA
-	be16(diag[:], 24, 12589, 1479, 10000, 1862)  // TX power: +1, -8.3, 0, -7.3 dBm in 0.1 uW
-	be16(diag[:], 32, 12589, 407, 10000, 646)    // RX power: +1, -13.9, 0, -11.9 dBm
-	diag[95] = checksum(diag[:95])
-	be16(diag[:], 96, 35<<8, 33000, 3250, 6310, 5012) // 35 C, 3.30 V, 6.5 mA, -2.0 dBm TX, -3.0 dBm RX
+	const minus5Celsius = 0x10000 - 5*sfpPerCelsius // two's complement
+	be16(diag[:], sfpTempThresholds, 75*sfpPerCelsius, minus5Celsius, 70*sfpPerCelsius, 0)
+	be16(diag[:], sfpVoltageThresholds, 3.63*sfpPerVolt, 2.97*sfpPerVolt, 3.465*sfpPerVolt, 3.135*sfpPerVolt)
+	be16(diag[:], sfpBiasThresholds, 13*sfpPerMilliamp, 2*sfpPerMilliamp, 12*sfpPerMilliamp, 3*sfpPerMilliamp)
+	be16(diag[:], sfpTXPowerThresholds, 12589, 1479, 10000, 1862) // +1, -8.3, 0, -7.3 dBm
+	be16(diag[:], sfpRXPowerThresholds, 12589, 407, 10000, 646)   // +1, -13.9, 0, -11.9 dBm
+	diag[sfpCCDMI] = checksum(diag[:sfpCCDMI])
+	// 35 C, 3.30 V, 6.5 mA, -2.0 dBm transmitted, -3.0 dBm received.
+	be16(diag[:], sfpReadings, 35*sfpPerCelsius, 3.3*sfpPerVolt, 6.5*sfpPerMilliamp, 6310, 5012)
 	return id, diag
 }
 
-// sfpBusPort maps the SDA line a transfer selects (I2C_MST1_CTRL1 bits 12:10) to the front chip port
-// whose SFP cage sits on that bus: SDA0 and SDA3 serve SerDes 0, SDA1 and SDA4 SerDes 1 [RP machine/pcb].
+// sfpBusPort maps the SDA line a transfer selects to the front chip port whose SFP cage sits on that
+// bus: SDA0 and SDA3 serve SerDes 0, SDA1 and SDA4 SerDes 1 [RP machine/pcb].
 func sfpBusPort(sda uint32) (uint8, bool) {
 	switch sda {
 	case 0, 3:
