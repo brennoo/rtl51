@@ -151,7 +151,9 @@ func (s *SoC) drainIngressLocked() {
 	for p := range s.ingress {
 		for _, f := range s.ingress[p] {
 			s.pcap.Record(uint8(p), PcapInbound, f)
-			s.ASIC.CountRX(uint8(p), f)
+			if s.Switch.activePorts()>>p&1 != 0 { // an absent or admin-disabled port receives nothing
+				s.ASIC.CountRX(uint8(p), f)
+			}
 			s.routeEgressLocked(s.Switch.Ingress(uint8(p), f))
 		}
 		s.ingress[p] = s.ingress[p][:0]

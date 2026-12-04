@@ -361,6 +361,20 @@ func TestPortMIBCountsForwardedFrames(t *testing.T) {
 	}
 }
 
+func TestPortMIBSkipsAdminDisabledPort(t *testing.T) {
+	s := newAttachSoC(t)
+	a := s.ASIC
+	s.Attach(4)
+	a.writePHY(4, 31, 0xA610, 0x2858) // power the PHY down, as /port.cgi does to disable a port
+	f := make([]byte, 60)
+	f[0], f[11] = 0x02, 1
+	s.IngressFrame(4, f)
+	s.StepBatch(1)
+	if got := readMIB(t, a, 4, MIBRxGoodCnt); got != 0 {
+		t.Fatalf("RxGoodCnt on an admin-disabled port = %d, want 0", got)
+	}
+}
+
 func TestPortMIBCountsQueueDrops(t *testing.T) {
 	s := newAttachSoC(t)
 	a := s.ASIC
