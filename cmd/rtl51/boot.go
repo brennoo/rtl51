@@ -166,7 +166,7 @@ func bootEmulator(soc *rtl837x.SoC, opts bootOptions) error {
 			// Sleep off the emulated time the batch covered, waking at once for new input.
 			due := start.Add(batchDuration(soc.CPU.Cycles - before))
 			for time.Now().Before(due) && ctx.Err() == nil && !bridge.Busy() && !soc.InputPending() {
-				time.Sleep(100*time.Microsecond)
+				time.Sleep(100 * time.Microsecond)
 			}
 		}
 	}
