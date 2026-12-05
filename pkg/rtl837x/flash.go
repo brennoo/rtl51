@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"log"
 
 	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/mcs51"
@@ -42,8 +43,12 @@ const (
 	SPICmdEraseSecReg  byte = 0x44
 	SPICmdReadSecReg   byte = 0x48
 	SPICmdReadUniqueID byte = 0x4B
+	SPICmdBlockErase32 byte = 0x52
+	SPICmdChipErase    byte = 0x60
 	SPICmdReadJEDECID  byte = 0x9F
 	SPICmdFastReadDIO  byte = 0xBB
+	SPICmdChipErase2   byte = 0xC7
+	SPICmdBlockErase64 byte = 0xD8
 )
 
 // FlashController emulates the RTL837x SPI NOR flash controller + 64-bit Unique ID + 1KB OTP Security Sector.
@@ -54,6 +59,7 @@ type FlashController struct {
 	OTP        [1024]byte
 	StatusReg  byte
 	CommonCode *[0x4000]byte
+	unhandled  map[[3]byte]bool // unmodelled commands already logged
 }
 
 // NewFlashController creates an in-memory copy-on-write FlashController and pre-populates the UID and OTP Security Sector.
@@ -136,6 +142,7 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 	cmdR := cpu.RawSFR(SFR_FLASH_CMD_R)
 	cmdW := cpu.RawSFR(SFR_FLASH_CMD)
 	addr := fc.flashAddr(cpu)
+	wel := (fc.StatusReg & 0x02) != 0 // Program, erase and status writes are ignored without Write Enable
 
 	// In RTL837x flash controller:
 	// - TCONF == 0x11: Read Status Register via CMD_R (0x05)
@@ -152,27 +159,36 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 		fc.StatusReg |= 0x02 // Set WEL bit
 
 	case tconf == 0x19 && cmdW == SPICmdWriteStatus:
-		fc.StatusReg = cpu.RawSFR(SFR_FLASH_DATA0) &^ 0x03
+		if wel {
+			fc.StatusReg = cpu.RawSFR(SFR_FLASH_DATA0) &^ 0x03
+		}
 
 	case tconf == 0x08:
+		if !wel {
+			break
+		}
 		switch cmdW {
-		case SPICmdSectorErase:
-			sectorBase := int(addr & 0xFFF000)
-			for i := range 0x1000 {
-				idx := sectorBase + i
-				if idx >= 0 && idx < len(fc.Data) {
-					fc.Data[idx] = 0xFF
-					fc.syncCommonCode(idx, 0xFF)
-				}
-			}
+		case SPICmdSectorErase: // 4 KB
+			fc.erase(int(addr&0xFFF000), 0x1000)
+		case SPICmdBlockErase32: // 32 KB
+			fc.erase(int(addr&0xFF8000), 0x8000)
+		case SPICmdBlockErase64: // 64 KB
+			fc.erase(int(addr&0xFF0000), 0x10000)
+		case SPICmdChipErase, SPICmdChipErase2:
+			fc.erase(0, len(fc.Data))
 		case SPICmdEraseSecReg:
 			for i := range fc.OTP {
 				fc.OTP[i] = 0xFF
 			}
+		default:
+			fc.logUnhandled(tconf, cmdW, cmdR)
 		}
 		fc.StatusReg &^= 0x03
 
 	case (tconf >= 0x09 && tconf <= 0x0C) || (tconf >= 0x48 && tconf <= 0x4C):
+		if !wel {
+			break
+		}
 		count := int(tconf & 0x07)
 		if count == 0 {
 			count = 4
@@ -194,6 +210,8 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 					fc.OTP[idx] &= in[i]
 				}
 			}
+		default:
+			fc.logUnhandled(tconf, cmdW, cmdR)
 		}
 		fc.StatusReg &^= 0x03
 
@@ -244,6 +262,27 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 			fc.setData32(cpu, out)
 		}
 	}
+}
+
+// erase sets n bytes from base to 0xFF, clipped to the flash size.
+func (fc *FlashController) erase(base, n int) {
+	for idx := base; idx < base+n && idx < len(fc.Data); idx++ {
+		fc.Data[idx] = 0xFF
+		fc.syncCommonCode(idx, 0xFF)
+	}
+}
+
+// logUnhandled reports an erase or program opcode the controller does not model, once per unique command.
+func (fc *FlashController) logUnhandled(tconf, cmdW, cmdR byte) {
+	key := [3]byte{tconf, cmdW, cmdR}
+	if fc.unhandled[key] {
+		return
+	}
+	if fc.unhandled == nil {
+		fc.unhandled = make(map[[3]byte]bool)
+	}
+	fc.unhandled[key] = true
+	log.Printf("[rtl51] unhandled flash command: TCONF=0x%02X CMD=0x%02X CMD_R=0x%02X", tconf, cmdW, cmdR)
 }
 
 func (fc *FlashController) syncCommonCode(flashIdx int, val byte) {
