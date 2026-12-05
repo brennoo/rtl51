@@ -390,6 +390,24 @@ func ExpandUpdateToFull(update []byte) ([]byte, ImageInfo, error) {
 		return nil, info, errors.New("image is not a standalone update image")
 	}
 
+	block1End := UpdatePayloadBlock1Offset + PayloadBlock1Length
+	if len(update) < block1End {
+		return nil, info, fmt.Errorf("update image too short for payload block 1: need 0x%x bytes, have 0x%x", block1End, len(update))
+	}
+	block2End := UpdatePayloadBlock2Offset + PayloadBlock2Length
+	if len(update) < block2End {
+		return nil, info, fmt.Errorf("update image too short for payload block 2: need 0x%x bytes, have 0x%x", block2End, len(update))
+	}
+	block3Offset := UpdatePayloadBlock3Offset
+	if len(update) < block3Offset+HeaderLength {
+		return nil, info, fmt.Errorf("update image too short for payload block 3 header at 0x%x", block3Offset)
+	}
+	b3Len := len(update) - block3Offset
+	maxB3Len := ConfigMACOffset - FullPayloadBlock3Offset
+	if b3Len > maxB3Len {
+		return nil, info, fmt.Errorf("payload block 3 length 0x%x exceeds 0x%x available before the config region", b3Len, maxB3Len)
+	}
+
 	full := bytes.Repeat([]byte{0xFF}, 0x200000)
 	binary.LittleEndian.PutUint16(full[0:2], 0x4000)
 

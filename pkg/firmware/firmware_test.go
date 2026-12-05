@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/brennoo/rtl51/internal/testfw"
@@ -216,5 +217,29 @@ func TestPatchMAC(t *testing.T) {
 		if err := PatchMAC(img, m); err == nil {
 			t.Errorf("PatchMAC(%s) succeeded, want error", bad)
 		}
+	}
+}
+
+func TestExpandUpdateToFullRejectsOversizedBlock3(t *testing.T) {
+	maxB3Len := ConfigMACOffset - FullPayloadBlock3Offset
+	updateLen := UpdatePayloadBlock3Offset + maxB3Len + 1
+	update := make([]byte, updateLen)
+	header := RuntimeHeader{
+		Magic:    HeaderMagic,
+		Length:   uint32(updateLen - HeaderLength),
+		Reserved: HeaderReserved,
+	}
+	encodedHeader := header.Encode()
+	copy(update[:HeaderLength], encodedHeader[:])
+
+	full, _, err := ExpandUpdateToFull(update)
+	if err == nil {
+		if full != nil {
+			t.Error("ExpandUpdateToFull returned an image with an error")
+		}
+		t.Fatal("ExpandUpdateToFull accepted a block 3 that reaches the config region")
+	}
+	if !strings.Contains(err.Error(), "payload block 3 length") || !strings.Contains(err.Error(), "before the config region") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
