@@ -2,21 +2,19 @@ package rtl837x
 
 import (
 	"bytes"
-	"sync/atomic"
+
+	"github.com/brennoo/rtl51/pkg/firmware"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 // numChipPorts covers every chip port, CPU included (0..CPUPort).
 const numChipPorts = CPUPort + 1
 
 // MaxPortQueueDepth bounds the per-port ingress and egress queues; frames past it are dropped.
-const MaxPortQueueDepth = 256
+const MaxPortQueueDepth = soc.MaxPortQueueDepth
 
 // Attachment is an external endpoint on a front chip port. RX delivers frames leaving Port without blocking.
-type Attachment struct {
-	Port    uint8
-	RX      chan []byte
-	RXDrops atomic.Uint64
-}
+type Attachment = soc.Attachment
 
 // Attach registers an external endpoint on chip port p and brings its link up (when valid and admin-enabled).
 func (s *SoC) Attach(port uint8) *Attachment {
@@ -52,6 +50,35 @@ func (s *SoC) SetBoard(b BoardProfile) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.Board = b
+}
+
+// BoardProfile returns the SoC's current front-panel to chip-port mapping.
+func (s *SoC) BoardProfile() BoardProfile {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.Board
+}
+
+// ImageInfo returns metadata extracted from the loaded firmware image.
+func (s *SoC) ImageInfo() firmware.ImageInfo {
+	return s.Info
+}
+
+// NumChipPorts returns the total number of chip ports including the CPU port.
+func (s *SoC) NumChipPorts() uint8 {
+	return numChipPorts
+}
+
+// CPUPort returns the switchcore chip port wired to the 8051 NIC.
+func (s *SoC) CPUPort() uint8 {
+	return CPUPort
+}
+
+// ValidFrontPortMask returns the bitmask of physical front-panel chip ports present on this silicon.
+func (s *SoC) ValidFrontPortMask() uint16 {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return FrontPortMask(s.ASIC.Regs[RegModelNameInfo])
 }
 
 // SetPcap attaches or detaches a pcapng capture sink across all chip ports.
@@ -185,7 +212,7 @@ func (s *SoC) handleNICTXFrame(eth []byte, tag CPUTag, hasTag bool) {
 			if tag.Allow {
 				pw |= 0x8000
 			}
-			s.pcap.Record(CPUPort, PcapInbound, formatCPUTaggedFrame(eth, tag.Flags, pw))
+			s.pcap.Record(CPUPort, PcapInbound, soc.FormatCPUTaggedFrame(eth, tag.Flags, pw))
 		} else {
 			s.pcap.Record(CPUPort, PcapInbound, eth)
 		}
@@ -197,7 +224,7 @@ func (s *SoC) routeEgressLocked(out []Egress) {
 	for _, e := range out {
 		if e.Port == CPUPort {
 			if s.pcap != nil {
-				s.pcap.Record(CPUPort, PcapOutbound, formatCPUTaggedFrame(e.Frame, 0, uint16(e.SrcPort)))
+				s.pcap.Record(CPUPort, PcapOutbound, soc.FormatCPUTaggedFrame(e.Frame, 0, uint16(e.SrcPort)))
 			}
 			s.ASIC.CountTX(CPUPort, e.Frame)
 			s.NIC.InjectRXFrame(e.Frame, e.SrcPort)

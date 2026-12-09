@@ -5,13 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/brennoo/rtl51/pkg/rtl837x"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 const (
@@ -24,7 +25,7 @@ type PortSpec struct {
 	FrontPort int
 	BindAddr  string
 	PeerAddr  string
-	Speed     rtl837x.PortSpeed
+	Speed     soc.PortSpeed
 }
 
 // ParsePortSpec parses "<front>=<bind [host]:port>[,peer=<[host]:port>][,speed=<rate>]". An empty bind host defaults to
@@ -53,7 +54,7 @@ func ParsePortSpec(spec string) (PortSpec, error) {
 	}
 
 	var peerAddr string
-	var speed rtl837x.PortSpeed
+	var speed soc.PortSpeed
 	var hasSpeed bool
 	for _, opt := range parts[1:] {
 		k, v, ok := strings.Cut(strings.TrimSpace(opt), "=")
@@ -73,7 +74,7 @@ func ParsePortSpec(spec string) (PortSpec, error) {
 			if hasSpeed {
 				return PortSpec{}, fmt.Errorf("duplicate speed option in %q", spec)
 			}
-			speed, err = rtl837x.ParsePortSpeed(v)
+			speed, err = soc.ParsePortSpeed(v)
 			if err != nil {
 				return PortSpec{}, fmt.Errorf("invalid speed in %q: %w", spec, err)
 			}
@@ -108,9 +109,9 @@ func normalizeHostPort(addr, defaultHost string, allowZero bool) (string, error)
 // When fixedPeer is nil, the peer address is learned from the last valid incoming datagram.
 // Caveat: without a fixed peer, any sender that can reach the bound socket can redirect egress traffic to itself.
 type PortLink struct {
-	soc       *rtl837x.SoC
+	soc       soc.PortIO
 	chipPort  uint8
-	attach    *rtl837x.Attachment
+	attach    *soc.Attachment
 	conn      net.PacketConn
 	fixedPeer bool
 	peerMu    sync.RWMutex
@@ -123,7 +124,7 @@ type PortLink struct {
 }
 
 // StartUDPLink binds a UDP socket at bindAddr (and optional fixed peerAddr) and attaches it to chipPort on soc.
-func StartUDPLink(ctx context.Context, soc *rtl837x.SoC, chipPort uint8, bindAddr, peerAddr string) (*PortLink, error) {
+func StartUDPLink(ctx context.Context, s soc.PortIO, chipPort uint8, bindAddr, peerAddr string) (*PortLink, error) {
 	laddr, err := net.ResolveUDPAddr("udp", bindAddr)
 	if err != nil {
 		return nil, err
@@ -140,16 +141,16 @@ func StartUDPLink(ctx context.Context, soc *rtl837x.SoC, chipPort uint8, bindAdd
 	if err != nil {
 		return nil, err
 	}
-	return StartPacketLink(ctx, soc, chipPort, conn, raddr), nil
+	return StartPacketLink(ctx, s, chipPort, conn, raddr), nil
 }
 
-// StartPacketLink attaches a PacketConn (e.g. *net.UDPConn) to chipPort on soc.
-func StartPacketLink(ctx context.Context, soc *rtl837x.SoC, chipPort uint8, conn net.PacketConn, fixedPeer net.Addr) *PortLink {
+// StartPacketLink attaches a PacketConn (e.g. *net.UDPConn) to chipPort on s.
+func StartPacketLink(ctx context.Context, s soc.PortIO, chipPort uint8, conn net.PacketConn, fixedPeer net.Addr) *PortLink {
 	ctx, cancel := context.WithCancel(ctx)
 	l := &PortLink{
-		soc:       soc,
+		soc:       s,
 		chipPort:  chipPort,
-		attach:    soc.Attach(chipPort),
+		attach:    s.Attach(chipPort),
 		conn:      conn,
 		fixedPeer: fixedPeer != nil,
 		peer:      fixedPeer,
@@ -227,12 +228,17 @@ func (l *PortLink) txLoop(ctx context.Context) {
 	}
 }
 
+func samePortIO(a, b soc.PortIO) bool {
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	return ta != nil && ta == tb && ta.Comparable() && a == b
+}
+
 // ConnectPorts wires chip portA on socA to chip portB on socB in-process (or loops a port to itself when
 // socA == socB and portA == portB) and returns a function that detaches the cable.
-func ConnectPorts(ctx context.Context, socA *rtl837x.SoC, portA uint8, socB *rtl837x.SoC, portB uint8) func() {
+func ConnectPorts(ctx context.Context, socA soc.PortIO, portA uint8, socB soc.PortIO, portB uint8) func() {
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	pump := func(rx <-chan []byte, dst *rtl837x.SoC, port uint8) {
+	pump := func(rx <-chan []byte, dst soc.PortIO, port uint8) {
 		wg.Go(func() {
 			for {
 				select {
@@ -244,7 +250,7 @@ func ConnectPorts(ctx context.Context, socA *rtl837x.SoC, portA uint8, socB *rtl
 			}
 		})
 	}
-	loop := socA == socB && portA == portB
+	loop := samePortIO(socA, socB) && portA == portB
 	attA := socA.Attach(portA)
 	if loop {
 		pump(attA.RX, socA, portA)

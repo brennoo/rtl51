@@ -102,11 +102,14 @@ func TestBootEmulatorReturnsAtMaxCycles(t *testing.T) {
 }
 
 func TestBatchDurationIsEmulatedTime(t *testing.T) {
-	if got := batchDuration(rtl837x.CyclesPerSecond); got != time.Second {
+	if got := batchDuration(rtl837x.CyclesPerSecond, rtl837x.CyclesPerSecond); got != time.Second {
 		t.Fatalf("one emulated second of cycles = %v, want 1s", got)
 	}
-	if got := batchDuration(rtl837x.CyclesPerSecond / 4); got != 250*time.Millisecond {
+	if got := batchDuration(rtl837x.CyclesPerSecond/4, rtl837x.CyclesPerSecond); got != 250*time.Millisecond {
 		t.Fatalf("a quarter second of cycles = %v, want 250ms", got)
+	}
+	if got := batchDuration(15_625_000, 15_625_000); got != time.Second {
+		t.Fatalf("one emulated second at 62.5MHz = %v, want 1s", got)
 	}
 }
 
