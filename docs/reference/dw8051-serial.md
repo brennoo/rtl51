@@ -1,6 +1,6 @@
 # DW8051 Serial Interfaces (UART)
 
-This note documents the Synopsys DW8051 serial port modules (`DW8051_serial`), serial operating modes, `SCON`/`SBUF` flags, baud-rate equations, and the UART console emulation in [`pkg/rtl837x`](../../pkg/rtl837x) and [`pkg/mcs51`](../../pkg/mcs51).
+This note documents the Synopsys DW8051 serial port modules (`DW8051_serial`), serial operating modes, `SCON`/`SBUF` flags, baud-rate equations, and the UART console emulation in [`pkg/soc`](../../pkg/soc), [`pkg/rtl837x`](../../pkg/rtl837x), and [`pkg/mcs51`](../../pkg/mcs51).
 
 ---
 
@@ -38,24 +38,24 @@ Unlike the DS80C320, the DW8051 does **not** implement framing-error detection o
 
 ### Implementation
 
-- Source: [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go) (`SoC.resetSCON`, `SoC.attachUARTSFRs`, `SoC.SendSerial`, `SoC.pumpUARTRX`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_SCON`, `SFR_SBUF`, `CPU.SetSerialTIPending`, `CPU.tryDispatchPriorityLevel`), [`pkg/firmware/image.go`](../../pkg/firmware/image.go) (`ImageInfo.SerialBaud`, `ImageInfo.SerialIRQDrivenTX`)
+- Source: [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.AttachCPU`, `UARTConsole.Send`, `UARTConsole.PumpRX`, `UARTConsole.Reset`), [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go) (`SoC.SendSerial`, `SoC.StepBatch`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_SCON`, `SFR_SBUF`, `CPU.SetSerialTIPending`, `CPU.tryDispatchPriorityLevel`), [`pkg/firmware/image.go`](../../pkg/firmware/image.go) (`ImageInfo.SerialBaud`, `ImageInfo.SerialIRQDrivenTX`)
 - Relevant registers/constants: `SFR_SCON` (`0x98`), `SFR_SBUF` (`0x99`), `VecSerial` (`0x0023`)
 
-How `SoC` models `Serial Port 0`:
+How `UARTConsole` models `Serial Port 0`:
 
-1. **Instant TX:** Writing `SBUF` (`0x99`) synchronously writes the byte to `SoC.SerialOut` and sets `TI` (`SCON.1 = 1`).
+1. **Instant TX:** Writing `SBUF` (`0x99`) synchronously writes the byte to `UARTConsole.Out` and sets `TI` (`SCON.1 = 1`).
 2. **Polling vs. IRQ-driven TX:**
    - For polling-TX firmwares (`SerialIRQDrivenTX == false`), `SCON` writes preserve `TI = 1` (`val | 0x02`) and `serialTIPending` stays `false`, so `JNB TI, $` never blocks and `ES0 = 1` never triggers spurious TX interrupts.
-   - When the emulator flag `SerialIRQDrivenTX == true` (set on `ImageKindFullRTLPlayground` to support TX-ISR code paths as tested in `TestSoCInterruptDrivenUARTTX`, even though the `v0_1_alpha` `RTLPlayground` binaries in `firmwares/` poll TX via `JBC TI, $`), `SCON` writes honor `CLR TI` (`0xC2 0x99`) and `SBUF` writes arm `CPU.SetSerialTIPending(true)` so `tryDispatchPriorityLevel()` dispatches `VecSerial` once per transmitted byte without re-entering infinitely if an RX-only ISR leaves `TI = 1`.
-3. **RX buffering and echo cooldown (`rxCooldown`):** Whereas real DW8051 hardware drops an incoming frame if `RI == 1`, `pumpUARTRX()` holds queued host bytes in `SoC.rxBuf` and pops the next byte into `SBUF` (setting `RI` `SCON.0 = 1`) only once firmware clears `RI == 0` (`CLR RI`, `0xC2 0x98`). When firmware clears `RI` (`1 -> 0`), `SoC` imposes a `2,000`-step `rxCooldown` before latching the next queued host byte so echo `putchar` XON/XOFF checks (`JNB RI, ...`) do not prematurely swallow the next input character.
+   - When the emulator flag `SerialIRQDrivenTX == true` (set on `ProfileRTLPlayground` to support TX-ISR code paths as tested in `TestUARTConsolePolledAndIRQDrivenTX` and `TestSoCInterruptDrivenUARTTX`, even though the `v0_1_alpha` `RTLPlayground` binaries in `firmwares/` poll TX via `JBC TI, $`), `SCON` writes honor `CLR TI` (`0xC2 0x99`) and `SBUF` writes arm `CPU.SetSerialTIPending(true)` so `tryDispatchPriorityLevel()` dispatches `VecSerial` once per transmitted byte without re-entering infinitely if an RX-only ISR leaves `TI = 1`.
+3. **RX buffering and echo cooldown (`rxCooldown`):** Whereas real DW8051 hardware drops an incoming frame if `RI == 1`, `PumpRX()` holds queued host bytes in `rxBuf` and pops the next byte into `SBUF` (setting `RI` `SCON.0 = 1`) only once firmware clears `RI == 0` (`CLR RI`, `0xC2 0x98`). When firmware clears `RI` (`1 -> 0`), `UARTConsole` imposes a `2,000`-step `rxCooldown` before latching the next queued host byte so echo `putchar` XON/XOFF checks (`JNB RI, ...`) do not prematurely swallow the next input character.
 
 ### Tests
 
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestInterruptLatency` (persistent `RI` re-entry after `RETI + 1`), `TestSerialTXInterruptOneShot`
+  - [`pkg/soc/uart_test.go`](../../pkg/soc/uart_test.go): `TestUARTConsolePolledAndIRQDrivenTX`, `TestUARTConsoleRXCooldownAndReset`
   - [`pkg/rtl837x/soc_test.go`](../../pkg/rtl837x/soc_test.go): `TestSoCInterruptDrivenUARTTX`, plus non-`-short` boot tests `TestBootSWTG118ASV2` and `TestBootRTLPlayground`
-- Needed:
-  - Unit test directly exercising `rxCooldown` behavior across back-to-back `SendSerial` bytes when firmware polls `RI` during echo.
+- Needed: None.
 
 ### References
 
@@ -64,8 +64,8 @@ How `SoC` models `Serial Port 0`:
 
 ### Caveats
 
-- **`SCON` reset value (`0x52` vs. `0x00`):** `SoC.resetSCON()` initializes `SCON` to `0x52` (`SM1 = 1`, `REN = 1`, `TI = 1`) rather than the DW8051 hardware reset value `0x00` so polling `putchar` routines never deadlock before UART init.
-- **Lossless host RX buffering:** `pumpUARTRX()` retains unread host bytes in `SoC.rxBuf` while `RI == 1` instead of dropping overrun frames as hardware does.
+- **`SCON` reset value (`0x52` vs. `0x00`):** `UARTConsole.AttachCPU` and `UARTConsole.Reset` initialize `SCON` to `0x52` (`SM1 = 1`, `REN = 1`, `TI = 1`) rather than the DW8051 hardware reset value `0x00` so polling `putchar` routines never deadlock before UART init.
+- **Lossless host RX buffering:** `PumpRX()` retains unread host bytes in `rxBuf` while `RI == 1` instead of dropping overrun frames as hardware does.
 - **Unmodeled bit-level framing:** Bit-level serial shift timing, baud-rate clock dividers into `SBUF`, Mode 0 synchronous shifting, and 9th-bit (`TB8`/`RB8`/`SM2`) framing are not simulated; `rtl51` transfers host console bytes directly via `SBUF`/`SCON` hooks independent of the programmed baud divisor.
 
 ---
@@ -134,4 +134,4 @@ All four baud-rate equations below are directly specified by the Synopsys databo
 
 ### Caveats
 
-- Changing `TH1` or `RCAP2H:RCAP2L` at runtime affects timer register values and overflow timing in `pkg/mcs51`, but does not alter console character throughput or framing on `SoC.SerialOut` / `SoC.SendSerial`.
+- Changing `TH1` or `RCAP2H:RCAP2L` at runtime affects timer register values and overflow timing in `pkg/mcs51`, but does not alter console character throughput or framing on `UARTConsole.Out` / `SoC.SendSerial`.

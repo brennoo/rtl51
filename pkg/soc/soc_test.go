@@ -216,3 +216,45 @@ func TestNewPcapSinkGenericTopology(t *testing.T) {
 		}
 	})
 }
+
+func TestParseEthernet(t *testing.T) {
+	dst := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	src := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+
+	t.Run("untagged", func(t *testing.T) {
+		raw := testEthFrame(dst, src, -1, 0x0806)
+		etype, tci, tagged, body, ok := ParseEthernet(raw)
+		if !ok || tagged || tci != 0 || etype != 0x0806 || len(body) != len(raw)-12 {
+			t.Fatalf("untagged = (0x%04X, 0x%04X, %v, len=%d, %v)", etype, tci, tagged, len(body), ok)
+		}
+	})
+
+	t.Run("vlan_and_priority_tagged", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			tci  uint16
+		}{
+			{"vid_10", 0x000A},
+			{"priority_only_vid_0", 0xA000},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := testEthFrame(dst, src, int(tc.tci), 0x0800)
+				etype, tci, tagged, body, ok := ParseEthernet(raw)
+				if !ok || !tagged || tci != tc.tci || etype != 0x0800 || len(body) != len(raw)-16 {
+					t.Fatalf("tagged = (0x%04X, 0x%04X, %v, len=%d, %v)", etype, tci, tagged, len(body), ok)
+				}
+			})
+		}
+	})
+
+	t.Run("truncated", func(t *testing.T) {
+		if _, _, _, _, ok := ParseEthernet(make([]byte, 13)); ok {
+			t.Fatal("13-byte frame parsed cleanly, want ok=false")
+		}
+		tagged16 := make([]byte, 17)
+		tagged16[12], tagged16[13] = 0x81, 0x00
+		if _, _, _, _, ok := ParseEthernet(tagged16); ok {
+			t.Fatal("17-byte 802.1Q frame parsed cleanly, want ok=false")
+		}
+	})
+}

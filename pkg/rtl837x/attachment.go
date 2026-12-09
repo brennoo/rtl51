@@ -1,8 +1,6 @@
 package rtl837x
 
 import (
-	"bytes"
-
 	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
@@ -20,10 +18,7 @@ type Attachment = soc.Attachment
 func (s *SoC) Attach(port uint8) *Attachment {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	att := &Attachment{Port: port, RX: make(chan []byte, MaxPortQueueDepth)}
-	if int(port) < len(s.attachments) {
-		s.attachments[port] = att
-	}
+	att := s.Ports.Attach(port)
 	s.ASIC.SetPortAttached(port, true)
 	return att
 }
@@ -32,9 +27,7 @@ func (s *SoC) Attach(port uint8) *Attachment {
 func (s *SoC) Detach(port uint8) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	if int(port) < len(s.attachments) {
-		s.attachments[port] = nil
-	}
+	s.Ports.Detach(port)
 	s.ASIC.SetPortAttached(port, false)
 }
 
@@ -66,12 +59,12 @@ func (s *SoC) ImageInfo() firmware.ImageInfo {
 
 // NumChipPorts returns the total number of chip ports including the CPU port.
 func (s *SoC) NumChipPorts() uint8 {
-	return numChipPorts
+	return s.Ports.NumChipPorts()
 }
 
 // CPUPort returns the switchcore chip port wired to the 8051 NIC.
 func (s *SoC) CPUPort() uint8 {
-	return CPUPort
+	return s.Ports.CPUPort()
 }
 
 // ValidFrontPortMask returns the bitmask of physical front-panel chip ports present on this silicon.
@@ -85,51 +78,35 @@ func (s *SoC) ValidFrontPortMask() uint16 {
 func (s *SoC) SetPcap(p *PcapSink) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	s.pcap = p
+	s.Ports.SetPcap(p)
 }
 
 // IngressDrops returns the number of ingress frames dropped on chip port p due to a full queue.
 func (s *SoC) IngressDrops(port uint8) uint64 {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	if int(port) >= len(s.ingressDrops) {
-		return 0
-	}
-	return s.ingressDrops[port]
+	return s.Ports.IngressDrops(port)
 }
 
 // EgressDrops returns the number of frames dropped leaving chip port p because its attachment's RX was full.
 func (s *SoC) EgressDrops(port uint8) uint64 {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	if int(port) >= len(s.egressDrops) {
-		return 0
-	}
-	return s.egressDrops[port]
+	return s.Ports.EgressDrops(port)
 }
 
 // IngressQueueLen returns the number of frames waiting on chip port p for the next StepBatch.
 func (s *SoC) IngressQueueLen(port uint8) int {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	if int(port) >= len(s.ingress) {
-		return 0
-	}
-	return len(s.ingress[port])
+	return s.Ports.IngressQueueLen(port)
 }
 
 // InputPending reports whether serial input or ingress frames are waiting for the next StepBatch.
 func (s *SoC) InputPending() bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	for p := range s.ingress {
-		if len(s.ingress[p]) > 0 {
-			return true
-		}
-	}
-	s.uartMu.Lock()
-	defer s.uartMu.Unlock()
-	return len(s.rxBuf) > 0
+	return s.Ports.IngressPending() || s.UART.Pending()
 }
 
 // Reg reads an ASIC register, serialised with StepBatch.
@@ -148,32 +125,16 @@ func (s *SoC) SwitchMAC() [6]byte {
 
 // CPUMAC returns the source MAC of the most recent ARP or IPv4 frame the switch CPU transmitted.
 func (s *SoC) CPUMAC() ([6]byte, bool) {
-	v := s.cpuMAC.Load()
-	if v == 0 {
-		return [6]byte{}, false
-	}
-	var mac [6]byte
-	for i := range mac {
-		mac[i] = byte(v >> (8 * (5 - i)))
-	}
-	return mac, true
+	return s.Ports.CPUMAC()
 }
 
 // IngressFrame queues frame as arriving on chip port p for the next StepBatch.
 func (s *SoC) IngressFrame(port uint8, frame []byte) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	if int(port) >= len(s.ingress) {
-		return
+	if _, dropped := s.Ports.EnqueueIngress(port, frame); dropped && s.ingressActive(port) {
+		s.ASIC.CountRXDrop(port)
 	}
-	if len(s.ingress[port]) >= MaxPortQueueDepth {
-		s.ingressDrops[port]++
-		if s.ingressActive(port) {
-			s.ASIC.CountRXDrop(port)
-		}
-		return
-	}
-	s.ingress[port] = append(s.ingress[port], bytes.Clone(frame))
 }
 
 // ingressActive reports whether Switch.Ingress accepts frames on port: a front port the chip has
@@ -183,39 +144,14 @@ func (s *SoC) ingressActive(port uint8) bool {
 }
 
 func (s *SoC) drainIngressLocked() {
-	for p := range s.ingress {
-		for _, f := range s.ingress[p] {
-			s.pcap.Record(uint8(p), PcapInbound, f)
-			s.routeEgressLocked(s.Switch.Ingress(uint8(p), f))
-		}
-		s.ingress[p] = s.ingress[p][:0]
-	}
-}
-
-func isARPOrIPv4(eth []byte) bool {
-	f, ok := parseFrame(eth)
-	return ok && (f.etype == 0x0806 || f.etype == 0x0800)
+	s.Ports.DrainIngress(func(port uint8, frame []byte) {
+		s.routeEgressLocked(s.Switch.Ingress(port, frame))
+	})
 }
 
 func (s *SoC) handleNICTXFrame(eth []byte, tag CPUTag, hasTag bool) {
-	if isARPOrIPv4(eth) {
-		var v uint64
-		for _, b := range eth[6:12] {
-			v = v<<8 | uint64(b)
-		}
-		s.cpuMAC.Store(1<<48 | v) // valid bit, so an all-zero MAC still reads as known
-		s.Switch.MAC = [6]byte(eth[6:12])
-	}
-	if s.pcap != nil {
-		if hasTag {
-			pw := tag.PortMask
-			if tag.Allow {
-				pw |= 0x8000
-			}
-			s.pcap.Record(CPUPort, PcapInbound, soc.FormatCPUTaggedFrame(eth, tag.Flags, pw))
-		} else {
-			s.pcap.Record(CPUPort, PcapInbound, eth)
-		}
+	if mac, ok := s.Ports.ObserveCPUTX(eth, tag, hasTag); ok {
+		s.Switch.MAC = mac
 	}
 	s.routeEgressLocked(s.Switch.CPUTX(eth, tag, hasTag))
 }
@@ -223,24 +159,14 @@ func (s *SoC) handleNICTXFrame(eth []byte, tag CPUTag, hasTag bool) {
 func (s *SoC) routeEgressLocked(out []Egress) {
 	for _, e := range out {
 		if e.Port == CPUPort {
-			if s.pcap != nil {
-				s.pcap.Record(CPUPort, PcapOutbound, soc.FormatCPUTaggedFrame(e.Frame, 0, uint16(e.SrcPort)))
-			}
+			s.Ports.RecordCPURX(e.Frame, e.SrcPort)
 			s.ASIC.CountTX(CPUPort, e.Frame)
 			s.NIC.InjectRXFrame(e.Frame, e.SrcPort)
 			continue
 		}
-		att := s.attachments[e.Port]
-		if att == nil {
-			continue
-		}
-		select {
-		case att.RX <- e.Frame:
-			s.pcap.Record(e.Port, PcapOutbound, e.Frame)
+		if sent, dropped := s.Ports.DeliverPort(e.Port, e.Frame); sent {
 			s.ASIC.CountTX(e.Port, e.Frame)
-		default:
-			att.RXDrops.Add(1)
-			s.egressDrops[e.Port]++
+		} else if dropped {
 			s.ASIC.CountTXDrop(e.Port)
 		}
 	}

@@ -47,7 +47,7 @@ func TestNICResetBitResetsOnlyNIC(t *testing.T) {
 	// Dirty CPU, Flash, ASIC, Switch, and NIC state before executing the NIC reset write.
 	soc.CPU.XDATA[0x1234] = 0xAB
 	soc.CPU.SetRawSFR(mcs51.SFR_PSBANK, 3)
-	soc.bankStack = append(soc.bankStack, 2)
+	soc.CPU.WriteDirect(SFR_BANK_RET, 2)
 	soc.Flash.StatusReg = 0x02
 	soc.ASIC.VLANTable[10] = 0x0003FF
 	soc.ASIC.putL2(5, EncodeL2Unicast([6]byte{0x02, 0, 0, 0, 0, 1}, 1, 1, false, 7))
@@ -104,8 +104,8 @@ func TestNICResetBitResetsOnlyNIC(t *testing.T) {
 	if soc.CPU.XDATA[0x1234] != 0xAB {
 		t.Fatalf("CPU.XDATA[0x1234] = 0x%02X, want 0xAB", soc.CPU.XDATA[0x1234])
 	}
-	if soc.CPU.RawSFR(mcs51.SFR_PSBANK) != 3 || len(soc.bankStack) != 1 {
-		t.Fatalf("banking state disturbed: PSBANK=%d bankStack=%v", soc.CPU.RawSFR(mcs51.SFR_PSBANK), soc.bankStack)
+	if soc.CPU.RawSFR(mcs51.SFR_PSBANK) != 3 || soc.Banker.StackDepth() != 1 {
+		t.Fatalf("banking state disturbed: PSBANK=%d bankStack=%d", soc.CPU.RawSFR(mcs51.SFR_PSBANK), soc.Banker.StackDepth())
 	}
 	if soc.Flash.StatusReg != 0x02 {
 		t.Fatalf("Flash.StatusReg = 0x%02X, want 0x02", soc.Flash.StatusReg)
@@ -157,7 +157,8 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			soc.CPU.XDATA[0x0000] = 0x23
 			soc.CPU.XDATA[0x4321] = 0xEE
 			soc.CPU.SetRawSFR(mcs51.SFR_PSBANK, 5)
-			soc.bankStack = append(soc.bankStack, 4, 5)
+			soc.CPU.WriteDirect(SFR_BANK_RET, 4)
+			soc.CPU.WriteDirect(SFR_BANK_RET, 5)
 			soc.Flash.StatusReg = 0x02
 
 			soc.ASIC.VLANTable[1] = 0x0207FFFF
@@ -183,10 +184,9 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			soc.Switch.rldpTicks = 9
 			soc.Switch.rldpSeen = 0x0F
 
-			soc.SendSerial([]byte("stale"))
-			soc.uartMu.Lock()
-			soc.rxCooldown = 500
-			soc.uartMu.Unlock()
+			soc.SendSerial([]byte("xstale"))
+			soc.UART.PumpRX(soc.CPU)
+			soc.CPU.WriteDirect(mcs51.SFR_SCON, 0x52) // CLR RI + TI=1 arms rxCooldown
 
 			// Execute the 7 instructions at 0x0010 that write RegReset = ResetChipBit.
 			soc.StepBatch(7)
@@ -202,8 +202,8 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			if soc.CPU.IRAM[0x40] != 0 || soc.CPU.XDATA[0x0000] != 0 || soc.CPU.XDATA[0x4321] != 0 {
 				t.Fatal("CPU IRAM or XDATA not cleared on chip reset")
 			}
-			if len(soc.bankStack) != 0 {
-				t.Fatalf("bankStack = %v, want empty", soc.bankStack)
+			if soc.Banker.StackDepth() != 0 {
+				t.Fatalf("bankStack depth = %d, want 0", soc.Banker.StackDepth())
 			}
 			if soc.CPU.Cycles <= cyclesBefore {
 				t.Fatalf("CPU.Cycles went backward or stalled: before=%d after=%d", cyclesBefore, soc.CPU.Cycles)
@@ -277,6 +277,11 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			if soc.InputPending() {
 				t.Fatal("UART rxBuf or ingress queue not cleared on chip reset")
 			}
+			soc.SendSerial([]byte{'A'})
+			soc.UART.PumpRX(soc.CPU)
+			if soc.CPU.RawSFR(mcs51.SFR_SCON)&0x01 == 0 {
+				t.Fatal("UART rxCooldown was not cleared on chip reset")
+			}
 		})
 	}
 }
@@ -338,21 +343,21 @@ func TestSFRBankRetLIFOStack(t *testing.T) {
 	if got := soc.CPU.IRAM[5]; got != 0x02 {
 		t.Fatalf("empty stack fallback = 0x%02X, want 0x02", got)
 	}
-	if len(soc.bankStack) != 0 {
-		t.Fatalf("expected empty bankStack, got %d entries", len(soc.bankStack))
+	if soc.Banker.StackDepth() != 0 {
+		t.Fatalf("expected empty bankStack, got %d entries", soc.Banker.StackDepth())
 	}
 
 	// Verify stack depth (>256 verified on silicon; capped at maxBankStackDepth = 512)
 	for i := range maxBankStackDepth + 10 {
 		soc.CPU.WriteDirect(SFR_BANK_RET, byte(i+1))
 	}
-	if got := len(soc.bankStack); got != maxBankStackDepth {
+	if got := soc.Banker.StackDepth(); got != maxBankStackDepth {
 		t.Fatalf("bankStack depth = %d, want capped at %d", got, maxBankStackDepth)
 	}
 
 	// Verify chip soft reset clears the bankStack
 	soc.softReset()
-	if got := len(soc.bankStack); got != 0 {
+	if got := soc.Banker.StackDepth(); got != 0 {
 		t.Fatalf("bankStack depth after softReset = %d, want 0", got)
 	}
 
@@ -362,16 +367,16 @@ func TestSFRBankRetLIFOStack(t *testing.T) {
 	// MOV 0x96, 0xBB (restores caller bank on return)
 	soc.CPU.WriteDirect(mcs51.SFR_PSBANK, 0x01)
 	soc.CPU.WriteDirect(SFR_BANK_RET, soc.CPU.ReadDirect(mcs51.SFR_PSBANK)) // push 1
-	if got := len(soc.bankStack); got != 1 || soc.bankStack[0] != 0x01 {
-		t.Fatalf("expected bankStack [1], got %v", soc.bankStack)
+	if got := soc.Banker.StackDepth(); got != 1 {
+		t.Fatalf("expected bankStack depth 1, got %d", got)
 	}
 	soc.CPU.WriteDirect(mcs51.SFR_PSBANK, 0x04)                             // call into bank 4
 	soc.CPU.WriteDirect(mcs51.SFR_PSBANK, soc.CPU.ReadDirect(SFR_BANK_RET)) // restore from 0xBB
 	if got := soc.CPU.ReadDirect(mcs51.SFR_PSBANK); got != 0x01 {
 		t.Fatalf("restored PSBANK = 0x%02X, want 0x01", got)
 	}
-	if len(soc.bankStack) != 0 {
-		t.Fatalf("bankStack after trampoline return = %d, want 0", len(soc.bankStack))
+	if soc.Banker.StackDepth() != 0 {
+		t.Fatalf("bankStack after trampoline return = %d, want 0", soc.Banker.StackDepth())
 	}
 }
 

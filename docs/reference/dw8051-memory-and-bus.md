@@ -1,6 +1,6 @@
 # DW8051 Memory Spaces, SFR Bus, and RTL837x Code Banking
 
-This note documents the DW8051 program, internal RAM, Special Function Register (`SFR`), bit-addressable, and external data (`XDATA`) spaces, `MOVX` stretch cycles, and how [`pkg/mcs51`](../../pkg/mcs51) and [`pkg/rtl837x`](../../pkg/rtl837x) connect them to RTL837x peripherals and SPI flash banking.
+This note documents the DW8051 program, internal RAM, Special Function Register (`SFR`), bit-addressable, and external data (`XDATA`) spaces, `MOVX` stretch cycles, and how [`pkg/mcs51`](../../pkg/mcs51), [`pkg/soc`](../../pkg/soc), and [`pkg/rtl837x`](../../pkg/rtl837x) connect them to switch peripherals and SPI flash banking.
 
 ---
 
@@ -97,13 +97,17 @@ Like the standard 8051, the DW8051 separates memory into distinct address spaces
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.SetSFRHooks`, `CPU.ReadDirect`, `CPU.WriteDirect`, `CPU.ReadBit`, `CPU.WriteBit`, `CPU.RawSFR`, `CPU.SetRawSFR`)
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.SetSFRHooks`, `CPU.ReadDirect`, `CPU.WriteDirect`, `CPU.ReadBit`, `CPU.WriteBit`, `CPU.RawSFR`, `CPU.SetRawSFR`), [`pkg/soc/regbus.go`](../../pkg/soc/regbus.go) (`AttachRegBus32`, `AttachSplitRegBus16`), [`pkg/soc/flash.go`](../../pkg/soc/flash.go) (`FlashController.AttachSFRs`), and [`pkg/soc/banking.go`](../../pkg/soc/banking.go) (`CodeBanker.AttachCPU`)
 
 `WriteBit` on an SFR (`bitAddr >= 0x80`) reads `sfrAddr = bitAddr & 0xF8` via `ReadDirect`, modifies `1 << (bitAddr & 7)`, and writes back via `WriteDirect`, invoking registered peripheral `SFRWriteHook` callbacks identically to byte writes.
 
+On RTL837x, `AttachRegBus32` dispatches 32-bit switchcore registers (`0xA4..0xA7`), indirect SerDes (`0x93`–`0x94`), and SMI/MDIO (`0xC2`–`0xC5`); split-staged 16-bit targets use `AttachSplitRegBus16`, where `ExecReadReg` (`0x01`) writes `0xA6:0xA7` without altering `0xA4:0xA5` and `ExecWriteReg` (`0x03`) reads `0xA4:0xA5` without altering `0xA6:0xA7`.
+
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestBitOperationsAndSFRHook`, `TestOpcodeTable` (`JB_taken`, `JNB_taken`, `JBC_clears_bit` on `IRAM` bit `0x00`), `TestJBCAndCPLBitWithSFRHooks` (verifies `JBC` `0x10` and `CPL bit` `0xB2` on SFRs with both read and write hooks attached).
+- Existing:
+  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestBitOperationsAndSFRHook`, `TestOpcodeTable` (`JB_taken`, `JNB_taken`, `JBC_clears_bit` on `IRAM` bit `0x00`), `TestJBCAndCPLBitWithSFRHooks` (verifies `JBC` `0x10` and `CPL bit` `0xB2` on SFRs with both read and write hooks attached).
+  - [`pkg/soc/regbus_test.go`](../../pkg/soc/regbus_test.go) — `TestAttachRegBus32` and `TestAttachSplitRegBus16` (32-bit R/W, SDS/SMI staging preservation, and split 16-bit read/write isolation including `SETB 0xA0`).
 - Needed: None.
 
 ### References
@@ -115,7 +119,7 @@ Like the standard 8051, the DW8051 separates memory into distinct address spaces
 
 ### Caveats
 
-- **Read hooks fire during read-modify-write operations:** In `pkg/mcs51`, byte read-modify-write instructions (`INC direct`, `DEC direct`, `ANL`/`ORL`/`XRL direct`, `DJNZ direct`) and `WriteBit` on an SFR (`SETB`, `CLR`, `CPL`, `JBC`, `MOV bit, C`) call `ReadDirect()` before `WriteDirect()`, which invokes any attached `SFRReadHook` (for example, an RMW instruction targeting `SFR_BANK_RET` `0xBB` would pop `SoC.bankStack` on the read phase before pushing on the write phase).
+- **Read hooks fire during read-modify-write operations:** In `pkg/mcs51`, byte read-modify-write instructions (`INC direct`, `DEC direct`, `ANL`/`ORL`/`XRL direct`, `DJNZ direct`) and `WriteBit` on an SFR (`SETB`, `CLR`, `CPL`, `JBC`, `MOV bit, C`) call `ReadDirect()` before `WriteDirect()`, which invokes any attached `SFRReadHook` (for example, an RMW instruction targeting `SFR_BANK_RET` `0xBB` would pop `CodeBanker.bankStack` on the read phase before pushing on the write phase).
 
 ---
 
@@ -130,7 +134,7 @@ Standard `DW8051_core` addresses at most 64 KB of program memory (`0x0000`–`0x
   - `PSBANK == 0x00`: returns `0x00` (unmapped).
   - `1 <= PSBANK <= 0x55` (`85` banks, spanning `0x004000`–`0x3FFFFF` = exact `4 MB` code ceiling):
     $$\text{Flash Offset} = \big(\text{0x004000} + (\text{PSBANK} - 1) \times \text{0xC000} + (\text{PC} - \text{0x4000})\big) \ \& \ (\text{ChipSize} - 1)$$
-    where $\text{ChipSize} = 2^{\lceil \log_2(\text{len(Flash.Data)}) \rceil}$ is the power-of-two SPI NOR chip capacity (`s.flashAddrMask` cached at `SoC` init; if a truncated non-power-of-two image is loaded, unpopulated bytes in $[\text{len(Flash.Data)}, \text{ChipSize})$ read as erased `0xFF`).
+    where $\text{ChipSize} = 2^{\lceil \log_2(\text{len(Flash.Data)}) \rceil}$ is the power-of-two SPI NOR chip capacity (`flashAddrMask` cached at `NewCodeBanker` init; if a truncated non-power-of-two image is loaded, unpopulated bytes in $[\text{len(Flash.Data)}, \text{ChipSize})$ read as erased `0xFF`).
   - `PSBANK >= 0x56` (`0x56`–`0xFF`): clamps back to Bank 1 (`0x004000 + (PC - 0x4000)`).
   *(Note: Keil's software helper `?C?CLDOPTR` at `PC = 0x0326` additionally masks its tag byte with `ANL A, #0x3F`.)*
 - **Bank-return register (`SFR_BANK_RET` – `0xBB`):** Vendor Keil C51 banked call trampolines save the caller's bank with `MOV 0xBB, 0x96` (`85 96 BB`, 4–31 trampolines per vendor image) and restore it on return with `MOV 0x96, 0xBB` (`85 BB 96`). Silicon probe testing **Confirms** an on-chip LIFO holding **`> 256` consecutive pushes** without loss (implemented in hardware as a pointer-indexed ring without empty-stack clamping; `RTLPlayground` pushes `0x96` onto `IRAM` instead).
@@ -141,12 +145,13 @@ Standard `DW8051_core` addresses at most 64 KB of program memory (`0x0000`–`0x
 
 ### Implementation
 
-- Source: [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go) (`SFR_BANK_RET`, `maxBankStackDepth = 512`, `maxCodeBank = 0x55`, `NewSoC` bank-stack SFR hooks, `SoC.reloadCommonCode`, `SoC.readCode`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_PSBANK = 0x96`, `CPU.Reset`)
+- Source: [`pkg/soc/banking.go`](../../pkg/soc/banking.go) (`SFR_BANK_RET`, `MaxBankStackDepth = 512`, `MaxCodeBank = 0x55`, `CodeBanker.AttachCPU`, `CodeBanker.Reload`, `CodeBanker.ReadCode`), [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go) (`NewSoC`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_PSBANK = 0x96`, `CPU.Reset`)
 
 ### Tests
 
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestMOVDirectSrcDstAndBankTrampoline` (verifies `0x85` `MOV direct, direct` operand order on a flat `CPU` without `SoC` hooks)
+  - [`pkg/soc/banking_test.go`](../../pkg/soc/banking_test.go): `TestCodeBankerCommonCodeIsolationAndReset`, `TestCodeBankerPSBANKBounds`, `TestCodeBankerLIFOStack`
   - [`pkg/rtl837x/reset_test.go`](../../pkg/rtl837x/reset_test.go): `TestNICResetBitResetsOnlyNIC`, `TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments`, `TestSFRBankRetLIFOStack`, `TestPSBANKCodeBankingBounds`
   - [`pkg/rtl837x/soc_test.go`](../../pkg/rtl837x/soc_test.go): `TestBootSWTG118ASV2`, `TestBootStandaloneUpdateImage`, `TestBootRTLPlayground` (all three skip under `-short`)
 - Needed: None.
@@ -154,8 +159,8 @@ Standard `DW8051_core` addresses at most 64 KB of program memory (`0x0000`–`0x
 ### References
 
 - Synopsys DW8051 Databook v3.2a, Ch. 2 "Program Memory", pp. 2-12–2-13, & Ch. 4 Table 4-8 "Available SFR Addresses for External Peripherals" (`0x96` in `93h–97h`, `0xBB` in `B9h–BFh`), pp. 4-60–4-61
-- RTL837x silicon probe verification, firmware disassembly, & `rtl51` SoC implementation ([`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go))
+- RTL837x silicon probe verification, firmware disassembly, & `rtl51` SoC implementation ([`pkg/soc/banking.go`](../../pkg/soc/banking.go), [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go))
 
 ### Caveats
 
-- `maxBankStackDepth = 512` caps the emulated `SFR_BANK_RET` LIFO slice in `SoC` (silicon verified `> 256` entries), and empty-stack reads in `SoC` return the last `RawSFR(0xBB)` byte rather than wrapping into prior ring buffer entries.
+- `MaxBankStackDepth = 512` caps the emulated `SFR_BANK_RET` LIFO slice in `CodeBanker` (silicon verified `> 256` entries), and empty-stack reads return the last `RawSFR(0xBB)` byte rather than wrapping into prior ring buffer entries.
