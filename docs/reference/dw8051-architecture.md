@@ -129,7 +129,7 @@ The DW8051 provides two 16-bit data pointers to accelerate memory block copies w
 `PCON` (`0x87`, reset `0x30`, `bits 5:4` hardwired to `1`) controls low-power execution via bit 0 (`IDLE`) and bit 1 (`STOP`), alongside general-purpose software flags `GF0`/`GF1` (`PCON.2:3`) and Serial Port 0 baud doubler `SMOD0` (`PCON.7`):
 
 - **Idle Mode (`PCON.0 = 1`):** Enters Idle Mode upon completion of the instruction that sets `PCON.0`. Instruction fetching and CPU execution suspend while internal registers retain their values and `idle_mode_n` asserts low. Because `clk` is not gated internally inside `DW8051_core`, on-chip timers and serial ports continue running. Idle Mode exits when:
-  1. **Any enabled interrupt** is asserted: hardware clears `PCON.0`, vectors to the ISR, and `RETI` returns to the instruction immediately following the instruction that set `PCON.0`.
+  1. **Any enabled interrupt able to vector/preempt** is asserted: hardware clears `PCON.0`, vectors to the ISR, and `RETI` returns to the instruction immediately following the instruction that set `PCON.0`. *(Verified on RTL8372 silicon: if Idle Mode is entered **inside a low-priority ISR**, pending enabled low-priority interrupts do **not** clear `PCON.0`; only a high-priority interrupt wakes and preempts the CPU.)*
   2. **Reset (`por_n` or `rst_in_n`)** is asserted: hardware resets SFRs and restarts execution at `0x0000`.
 - **Stop Mode (`PCON.1 = 1`):** Suspends CPU processing, resets the internal cycle counter so internal flip-flops stop toggling, and asserts `stop_mode_n` low (expecting external logic to gate `clk`). Note an internal databook discrepancy on exit: `p. 3-57` states Stop Mode can *only* be exited via power-on reset (`por_n`, not `rst_in_n` or external interrupts), whereas `Table 2-1, p. 2-3` and `Appendix B, p. B-3` refer generically to "reset".
 
@@ -145,7 +145,7 @@ The DW8051 provides two 16-bit data pointers to accelerate memory block copies w
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestIdleModePCONWakesOnInterrupt`
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestIdleModePCONWakesOnInterrupt`, `TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`
 - Needed: Verify that a pending *disabled* interrupt flag (with `EA = 0` or individual `IE` bit `= 0`) does not clear `PCON.0` or wake the CPU from Idle Mode.
 
 ### References

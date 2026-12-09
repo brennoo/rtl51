@@ -19,7 +19,7 @@ Like the standard 8051, the DW8051 separates memory into distinct address spaces
 
 ### Applicability to RTL837x
 
-- **Confirmed / Inferred:** RTL837x provides the full **256-byte `IRAM`** (`ram_256 = 1`, **Confirmed** by `MOV SP, #0x7F` in managed firmware), a portless 16-bit **`XDATA`** bus (**Confirmed** `> 32 KB` SRAM via `0x8000+` globals; full `64 KB` **Inferred**), hookable `SFR` bus peripherals (`0x80`–`0xFF`), and a **custom banked SPI NOR code MMU** (`PSBANK & 0x3F`, up to 63 48 KB banks modeled) behind the 64 KB program space.
+- **Confirmed:** RTL837x provides the full **256-byte `IRAM`** (`ram_256 = 1`, **Confirmed** by `MOV SP, #0x7F` in managed firmware), a portless 16-bit **`XDATA`** bus backed by **`48 KB` of physical SRAM (`0x0000`–`0xBFFF`)** with `0xC000`–`0xFFFF` unmapped (**Confirmed** by per-4KB silicon probe; `64 KB` modeled in `CPU.XDATA`), hookable `SFR` bus peripherals (`0x80`–`0xFF`), and a **custom banked SPI NOR code MMU** (`PSBANK` `1`–`0x55` = `85` 48 KB banks up to `4 MB`, **Confirmed** on silicon) behind the 64 KB program space.
 
 ### Implementation
 
@@ -27,9 +27,8 @@ Like the standard 8051, the DW8051 separates memory into distinct address spaces
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestOpcodeTable` (`MOV_direct_imm`, `MOV_indirect_imm`, `ADD_A_indirect` in lower `IRAM`), `TestMOVDirectSrcDstAndBankTrampoline`
-- Needed:
-  - Explicit unit tests for register-bank switching (`PSW.4:3`), `PUSH`/`POP` stack operations into upper `IRAM` (`0x80`–`0xFF`), and direct `SFR` (`0x80`–`0xFF`) vs. indirect `@R0` upper-`IRAM` (`0x80`–`0xFF`) disambiguation (`sfr_iram_test` equivalent).
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestOpcodeTable` (`MOV_direct_imm`, `MOV_indirect_imm`, `ADD_A_indirect` in lower `IRAM`), `TestMOVDirectSrcDstAndBankTrampoline`, `TestUpperIRAMDirectSFRDisambiguationAndStack` (verifies register-bank switching via `PSW.4:3`, `PUSH`/`POP` stack operations into upper `IRAM` `0x80`–`0xFF`, and direct `SFR` `0x90` vs. indirect `@R0`/`@R1` upper-`IRAM` disambiguation).
+- Needed: None.
 
 ### References
 
@@ -66,8 +65,8 @@ Like the standard 8051, the DW8051 separates memory into distinct address spaces
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestDW8051InstructionCycles` (`stretch = 0, 1, 7` cycle counts), `TestAutoReloadTimersReloadOnEveryOverflow`
-- Needed: Unit tests verifying `MOVX` data-path reads/writes in `CPU.XDATA` for both `@DPTR` (`0xE0`/`0xF0`, `DPS.0 = 0/1`) and `@R0`/`@R1` (`0xE2`, `0xE3`, `0xF2`, `0xF3`) across non-zero `MPAGE` pages.
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestDW8051InstructionCycles` (`stretch = 0, 1, 7` cycle counts), `TestAutoReloadTimersReloadOnEveryOverflow`, `TestMOVXDataPointersAndMPAGE` (verifies `MOVX` `@DPTR` across dual data pointers `DPS.0 = 0/1` and `@R0`/`@R1` across non-zero `MPAGE` pages).
+- Needed: None.
 
 ### References
 
@@ -104,8 +103,8 @@ Like the standard 8051, the DW8051 separates memory into distinct address spaces
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestBitOperationsAndSFRHook`, `TestOpcodeTable` (`JB_taken`, `JNB_taken`, `JBC_clears_bit` on `IRAM` bit `0x00`)
-- Needed: Verify `JBC` (`0x10`) and `CPL bit` (`0xB2`) on an SFR with both read and write hooks attached.
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestBitOperationsAndSFRHook`, `TestOpcodeTable` (`JB_taken`, `JNB_taken`, `JBC_clears_bit` on `IRAM` bit `0x00`), `TestJBCAndCPLBitWithSFRHooks` (verifies `JBC` `0x10` and `CPL bit` `0xB2` on SFRs with both read and write hooks attached).
+- Needed: None.
 
 ### References
 
@@ -127,33 +126,36 @@ Like the standard 8051, the DW8051 separates memory into distinct address spaces
 Standard `DW8051_core` addresses at most 64 KB of program memory (`0x0000`–`0xFFFF`). To execute ~512 KB–4 MB switch flash images (`512 KB`–`2 MB` active code/data), RTL837x places a **banked code MMU** behind the 64 KB program space controlled by two custom SFRs (outside generic Synopsys `DW8051_core`):
 
 - **Common (unbanked) region (`PC` `0x0000`–`0x3FFF`, 16 KB):** Backed by 16 KB of on-die RAM (**Confirmed** by `RTLPlayground`'s OTA self-updater erasing and rewriting SPI flash `0x000000` while executing from `0x22F5`–`0x2435`; whether wired to `DW8051_core` `irom_bus` with `rom_addr_size = 14` or external `mem_bus` with `rom_addr_size = 0` is **Inferred**), populated at boot/reset from SPI flash byte offset `0x0002`–`0x4001` (following the 2-byte `0x4000` LE header on full flash dumps). Holds interrupt vectors, startup code, and cross-bank call trampolines.
-- **Banked window (`PC` `0x4000`–`0xFFFF`, 48 KB per bank):** Selected by `SFR_PSBANK` (`0x96`, **Confirmed**). In `rtl51`'s `SoC.readCode` model (`PSBANK` reset `0x01`, 6-bit mask `0x3F`, and `PSBANK == 0` aliasing Bank 1 are **emulator conventions / Inferred**):
-  $$\text{Flash Offset} = \text{0x004000} + (\max(\text{PSBANK} \ \& \ \text{0x3F}, 1) - 1) \times \text{0xC000} + (\text{PC} - \text{0x4000})$$
-  Bank $B \in [1, 63]$ maps to `0x004000 + (B - 1) * 0xC000` (up to ~3 MB addressable across 63 banks; inspected images use ~10–42 banks).
-- **Bank-return register (`SFR_BANK_RET` – `0xBB`):** Vendor Keil C51 banked call trampolines save the caller's bank with `MOV 0xBB, 0x96` (`85 96 BB`, 4–31 trampolines per vendor image) and restore it on return with `MOV 0x96, 0xBB` (`85 BB 96`), providing **Strong evidence** for an on-chip LIFO stack (`RTLPlayground` never touches `0xBB`, pushing `0x96` onto `IRAM` instead).
+- **Banked window (`PC` `0x4000`–`0xFFFF`, 48 KB per bank):** Selected by `SFR_PSBANK` (`0x96`, reset `0x01`, **Confirmed** on RTL8372 silicon):
+  - `PSBANK == 0x00`: returns `0x00` (unmapped).
+  - `1 <= PSBANK <= 0x55` (`85` banks, spanning `0x004000`–`0x3FFFFF` = exact `4 MB` code ceiling):
+    $$\text{Flash Offset} = \big(\text{0x004000} + (\text{PSBANK} - 1) \times \text{0xC000} + (\text{PC} - \text{0x4000})\big) \ \& \ (\text{ChipSize} - 1)$$
+    where $\text{ChipSize} = 2^{\lceil \log_2(\text{len(Flash.Data)}) \rceil}$ is the power-of-two SPI NOR chip capacity (`s.flashAddrMask` cached at `SoC` init; if a truncated non-power-of-two image is loaded, unpopulated bytes in $[\text{len(Flash.Data)}, \text{ChipSize})$ read as erased `0xFF`).
+  - `PSBANK >= 0x56` (`0x56`–`0xFF`): clamps back to Bank 1 (`0x004000 + (PC - 0x4000)`).
+  *(Note: Keil's software helper `?C?CLDOPTR` at `PC = 0x0326` additionally masks its tag byte with `ANL A, #0x3F`.)*
+- **Bank-return register (`SFR_BANK_RET` – `0xBB`):** Vendor Keil C51 banked call trampolines save the caller's bank with `MOV 0xBB, 0x96` (`85 96 BB`, 4–31 trampolines per vendor image) and restore it on return with `MOV 0x96, 0xBB` (`85 BB 96`). Silicon probe testing **Confirms** an on-chip LIFO holding **`> 256` consecutive pushes** without loss (implemented in hardware as a pointer-indexed ring without empty-stack clamping; `RTLPlayground` pushes `0x96` onto `IRAM` instead).
 
 ### Applicability to RTL837x
 
-- **Confirmed (banking) / Strong evidence (`0xBB` LIFO):** Required to boot multi-bank Keil C51 vendor images and multi-bank SDCC `RTLPlayground` images.
+- **Confirmed:** Required to boot multi-bank Keil C51 vendor images and multi-bank SDCC `RTLPlayground` images.
 
 ### Implementation
 
-- Source: [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go) (`SFR_BANK_RET`, `maxBankStackDepth = 64`, `NewSoC` bank-stack SFR hooks, `SoC.reloadCommonCode`, `SoC.readCode`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_PSBANK = 0x96`, `CPU.Reset`)
+- Source: [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go) (`SFR_BANK_RET`, `maxBankStackDepth = 512`, `maxCodeBank = 0x55`, `NewSoC` bank-stack SFR hooks, `SoC.reloadCommonCode`, `SoC.readCode`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_PSBANK = 0x96`, `CPU.Reset`)
 
 ### Tests
 
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestMOVDirectSrcDstAndBankTrampoline` (verifies `0x85` `MOV direct, direct` operand order on a flat `CPU` without `SoC` hooks)
-  - [`pkg/rtl837x/reset_test.go`](../../pkg/rtl837x/reset_test.go): `TestNICResetBitResetsOnlyNIC`, `TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments`
+  - [`pkg/rtl837x/reset_test.go`](../../pkg/rtl837x/reset_test.go): `TestNICResetBitResetsOnlyNIC`, `TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments`, `TestSFRBankRetLIFOStack`, `TestPSBANKCodeBankingBounds`
   - [`pkg/rtl837x/soc_test.go`](../../pkg/rtl837x/soc_test.go): `TestBootSWTG118ASV2`, `TestBootStandaloneUpdateImage`, `TestBootRTLPlayground` (all three skip under `-short`)
-- Needed:
-  - Short-mode unit test in `pkg/rtl837x` directly exercising nested multi-level `SFR_BANK_RET` pushes/pops and empty-stack fallback on `SoC`.
+- Needed: None.
 
 ### References
 
 - Synopsys DW8051 Databook v3.2a, Ch. 2 "Program Memory", pp. 2-12–2-13, & Ch. 4 Table 4-8 "Available SFR Addresses for External Peripherals" (`0x96` in `93h–97h`, `0xBB` in `B9h–BFh`), pp. 4-60–4-61
-- RTL837x firmware disassembly & `rtl51` SoC implementation ([`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go))
+- RTL837x silicon probe verification, firmware disassembly, & `rtl51` SoC implementation ([`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go))
 
 ### Caveats
 
-- `maxBankStackDepth = 64` caps the emulated `SFR_BANK_RET` LIFO depth in `SoC`; exact hardware LIFO depth and overflow/underflow behavior on RTL837x silicon are unknown (see [`rtl837x-core-configuration.md`](rtl837x-core-configuration.md#open-hardware-questions)).
+- `maxBankStackDepth = 512` caps the emulated `SFR_BANK_RET` LIFO slice in `SoC` (silicon verified `> 256` entries), and empty-stack reads in `SoC` return the last `RawSFR(0xBB)` byte rather than wrapping into prior ring buffer entries.

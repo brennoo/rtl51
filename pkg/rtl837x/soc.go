@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/bits"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -18,8 +19,14 @@ const (
 	SFR_BANK_RET byte = 0xBB
 )
 
-// maxBankStackDepth bounds the SFR_BANK_RET LIFO stack so a push/pop mismatch can't grow it unbounded.
-const maxBankStackDepth = 64
+// Code banking limits verified on RTL8372 silicon:
+// - SFR_BANK_RET (0xBB) held >256 consecutive pushes without loss; maxBankStackDepth = 512 bounds memory growth.
+// - PSBANK (0x96) decodes banks 1..0x55 (85 * 48 KB + 16 KB = 0x400000, the 4 MB code ceiling);
+//   PSBANK == 0 returns 0x00, and PSBANK >= 0x56 clamps back to Bank 1 (0x004000).
+const (
+	maxBankStackDepth = 512
+	maxCodeBank       = 0x55
+)
 
 // SoC ties together the DW8051 CPU core, 32-bank Keil C51 code MMU, SPI Flash/OTP controller,
 // Switchcore ASIC/PHY registers, NIC DMA ring, forwarding engine, and UART console.
@@ -35,12 +42,13 @@ type SoC struct {
 
 	// stateMu is held for an entire StepBatch call (not re-entrant): code reachable from
 	// CPU.Step or NIC.OnTXFrame must never call back into a method that takes stateMu.
-	stateMu    sync.Mutex
-	uartMu     sync.Mutex
-	rxBuf      []byte
-	rxCooldown int
-	SerialOut  io.Writer
-	bankStack  []byte
+	stateMu       sync.Mutex
+	uartMu        sync.Mutex
+	rxBuf         []byte
+	rxCooldown    int
+	SerialOut     io.Writer
+	bankStack     []byte
+	flashAddrMask int // enclosing power-of-two SPI NOR address mask (chipSize - 1), cached at init
 
 	attachments    [numChipPorts]*Attachment
 	ingress        [numChipPorts][][]byte
@@ -74,6 +82,9 @@ func NewSoC(rawImage []byte, info firmware.ImageInfo, serialOut io.Writer) (*SoC
 		return nil, err
 	}
 	s.Flash = flashCtrl
+	if n := len(flashCtrl.Data); n > 1 {
+		s.flashAddrMask = (1 << bits.Len(uint(n-1))) - 1
+	}
 	s.reloadCommonCode()
 
 	// Choose chip ID detected from the firmware image (0x83730000 or 0x83720000).
@@ -172,11 +183,22 @@ func (s *SoC) readCode(pc uint16) byte {
 		return s.CommonCode[pc]
 	}
 	// 48 KB bank window (0x4000..0xFFFF) selected by PSBANK (SFR 0x96).
-	// PSBANK == 0 or 1 -> Bank 1 at Flash 0x004000
-	// PSBANK == B (B >= 1) -> Flash 0x004000 + (B-1)*0xC000 + (pc - 0x4000)
-	bank := max(int(s.CPU.RawSFR(mcs51.SFR_PSBANK)&0x3F), 1)
-	offset := 0x004000 + (bank-1)*0xC000 + int(pc-0x4000)
-	if offset >= 0 && offset < len(s.Flash.Data) {
+	// Verified on RTL8372 silicon:
+	// - PSBANK == 0 returns 0x00 (unmapped)
+	// - 1 <= PSBANK <= 0x55 -> Flash 0x004000 + (PSBANK-1)*0xC000 + (pc - 0x4000), masked by the
+	//   power-of-two SPI NOR chip capacity (s.flashAddrMask = nextPow2(len(Flash.Data)) - 1;
+	//   bytes beyond a truncated non-power-of-two slice read as erased 0xFF)
+	// - PSBANK >= 0x56 (>= 4 MB ceiling) defaults back to Bank 1 at Flash 0x004000
+	psbank := s.CPU.RawSFR(mcs51.SFR_PSBANK)
+	if psbank == 0 {
+		return 0x00
+	}
+	bank := int(psbank)
+	if bank > maxCodeBank {
+		bank = 1
+	}
+	offset := (0x004000 + (bank-1)*0xC000 + int(pc-0x4000)) & s.flashAddrMask
+	if offset < len(s.Flash.Data) {
 		return s.Flash.Data[offset]
 	}
 	return 0xFF
