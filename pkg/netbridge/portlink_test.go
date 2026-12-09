@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -266,13 +267,15 @@ func TestTwoSwitchesTunnelARPAndHTTP(t *testing.T) {
 		t.Fatalf("Host A received unexpected ARP reply: %X", arpReply[:14])
 	}
 
-	if testing.Short() || !testfw.Available("../../firmwares/SWTG118AS-v2.0.bin") {
+	const fwPath = "../../firmwares/SWTG118AS-v2.0.bin"
+	if testing.Short() || (os.Getenv("CI") != "true" && !testfw.Available(fwPath)) {
 		return
 	}
+	testfw.Require(t, fwPath)
 
 	// Full firmware HTTP check across two switches: gVisor attaches to peer Switch B port 1,
 	// while Switch B port 2 is cabled to firmware Switch C port 2.
-	raw, info, err := firmware.LoadReadOnly("../../firmwares/SWTG118AS-v2.0.bin")
+	raw, info, err := firmware.LoadReadOnly(fwPath)
 	if err != nil {
 		t.Fatalf("LoadReadOnly: %v", err)
 	}
