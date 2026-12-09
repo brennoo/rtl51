@@ -113,8 +113,8 @@ func TestAttachIngressLearnsAndEgresses(t *testing.T) {
 	for range MaxPortQueueDepth + 5 {
 		s.IngressFrame(4, eth(bcast, src, -1, 0x0806))
 	}
-	if s.ingressDrops[4] != 5 {
-		t.Fatalf("ingressDrops[4] = %d, want 5", s.ingressDrops[4])
+	if s.IngressDrops(4) != 5 {
+		t.Fatalf("IngressDrops(4) = %d, want 5", s.IngressDrops(4))
 	}
 	s.StepBatch(10)
 	for range 5 {

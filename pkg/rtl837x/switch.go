@@ -112,18 +112,11 @@ type frame struct {
 }
 
 func parseFrame(raw []byte) (frame, bool) {
-	if len(raw) < 14 {
+	etype, tci, tagged, body, ok := soc.ParseEthernet(raw)
+	if !ok {
 		return frame{}, false
 	}
-	f := frame{raw: raw, body: raw[12:]}
-	if binary.BigEndian.Uint16(raw[12:14]) == 0x8100 {
-		if len(raw) < 18 {
-			return frame{}, false
-		}
-		f.tagged, f.tci, f.body = true, binary.BigEndian.Uint16(raw[14:16]), raw[16:]
-	}
-	f.etype = binary.BigEndian.Uint16(f.body)
-	return f, true
+	return frame{raw: raw, tagged: tagged, tci: tci, etype: etype, body: body}, true
 }
 
 func (f *frame) dst() []byte { return f.raw[0:6] }

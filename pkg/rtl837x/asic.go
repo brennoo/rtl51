@@ -4,34 +4,35 @@ import (
 	"bytes"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 // Switchcore / SDS / PHY SFR addresses (from rtl837x_sfr.h).
 const (
-	SFR_SDS_REG     byte = 0x93
-	SFR_SDS_PAGE    byte = 0x94
-	SFR_EXEC_GO     byte = 0xA0
-	SFR_EXEC_STATUS byte = 0xA1
-	SFR_REG_ADDRH   byte = 0xA2
-	SFR_REG_ADDRL   byte = 0xA3
-	SFR_DATA_24     byte = 0xA4
-	SFR_DATA_16     byte = 0xA5
-	SFR_DATA_8      byte = 0xA6
-	SFR_DATA_0      byte = 0xA7
-	SFR_SMI_REG_H   byte = 0xC2
-	SFR_SMI_REG_L   byte = 0xC3
-	SFR_SMI_DEV     byte = 0xC4
-	SFR_SMI_PHYMASK byte = 0xC5
+	SFR_SDS_REG     = soc.SFR_SDS_REG
+	SFR_SDS_PAGE    = soc.SFR_SDS_PAGE
+	SFR_EXEC_GO     = soc.SFR_EXEC_GO
+	SFR_EXEC_STATUS = soc.SFR_EXEC_STATUS
+	SFR_REG_ADDRH   = soc.SFR_REG_ADDRH
+	SFR_REG_ADDRL   = soc.SFR_REG_ADDRL
+	SFR_DATA_24     = soc.SFR_DATA_24
+	SFR_DATA_16     = soc.SFR_DATA_16
+	SFR_DATA_8      = soc.SFR_DATA_8
+	SFR_DATA_0      = soc.SFR_DATA_0
+	SFR_SMI_REG_H   = soc.SFR_SMI_REG_H
+	SFR_SMI_REG_L   = soc.SFR_SMI_REG_L
+	SFR_SMI_DEV     = soc.SFR_SMI_DEV
+	SFR_SMI_PHYMASK = soc.SFR_SMI_PHYMASK
 )
 
 // SFR_EXEC_GO command values.
 const (
-	ExecReadReg  byte = 1
-	ExecWriteReg byte = 3
-	ExecReadSDS  byte = 5
-	ExecWriteSDS byte = 7
-	ExecReadSMI  byte = 9
-	ExecWriteSMI byte = 11
+	ExecReadReg  = soc.ExecReadReg
+	ExecWriteReg = soc.ExecWriteReg
+	ExecReadSDS  = soc.ExecReadSDS
+	ExecWriteSDS = soc.ExecWriteSDS
+	ExecReadSMI  = soc.ExecReadSMI
+	ExecWriteSMI = soc.ExecWriteSMI
 )
 
 // Key RTL8372/RTL8373 Switchcore register addresses (from rtl8373_reg_definition.h & rtl837x_regs.h).
@@ -420,57 +421,36 @@ func (a *ASIC) flushL2(pmask uint32) {
 	}
 }
 
+// ReadSDS reads a 16-bit SerDes register addressed by raw SFR_SDS_PAGE and SFR_SDS_REG values.
+func (a *ASIC) ReadSDS(sdsPage, sdsReg byte) uint16 {
+	sdsKey := (uint32(sdsPage)&1)<<16 | (uint32(sdsPage)>>1)<<8 | uint32(sdsReg)
+	return a.SDSRegs[sdsKey]
+}
+
+// WriteSDS writes a 16-bit SerDes register and refreshes the corresponding lane link status.
+func (a *ASIC) WriteSDS(sdsPage, sdsReg byte, val uint16) {
+	sdsKey := (uint32(sdsPage)&1)<<16 | (uint32(sdsPage)>>1)<<8 | uint32(sdsReg)
+	a.SDSRegs[sdsKey] = val
+	a.refreshSDSLane(uint32(sdsPage))
+}
+
+// ReadSMI reads a 16-bit Clause 45 / MDIO PHY register via the SMI backend contract.
+func (a *ASIC) ReadSMI(phyID, dev uint8, reg uint16) uint16 {
+	return a.readPHY(uint32(phyID), uint32(dev), uint32(reg))
+}
+
+// WriteSMI writes a 16-bit Clause 45 / MDIO PHY register across all ports enabled in phyMask.
+func (a *ASIC) WriteSMI(phyMask uint16, dev uint8, reg uint16, val uint16) {
+	for p := range uint32(10) {
+		if phyMask>>p&1 != 0 {
+			a.writePHY(p, uint32(dev), uint32(reg), val)
+		}
+	}
+}
+
 // AttachSFRs hooks SFR_EXEC_GO (0xA0) and SFR_EXEC_STATUS (0xA1) onto the DW8051 CPU.
 func (a *ASIC) AttachSFRs(cpu *mcs51.CPU) {
-	cpu.SetSFRHooks(SFR_EXEC_STATUS, func(c *mcs51.CPU, addr byte) byte {
-		return 0 // Always ready
-	}, nil)
-
-	cpu.SetSFRHooks(SFR_EXEC_GO, nil, func(c *mcs51.CPU, addr, cmd byte) {
-		c.SetRawSFR(SFR_EXEC_GO, 0)
-		c.SetRawSFR(SFR_EXEC_STATUS, 0)
-
-		regAddr := uint16(c.RawSFR(SFR_REG_ADDRH))<<8 | uint16(c.RawSFR(SFR_REG_ADDRL))
-		sdsPage := uint32(c.RawSFR(SFR_SDS_PAGE))
-		sdsKey := (sdsPage&1)<<16 | (sdsPage>>1)<<8 | uint32(c.RawSFR(SFR_SDS_REG)) // sdsID | page | reg
-		dev := uint32(c.RawSFR(SFR_SMI_DEV)) >> 3
-		smiReg := uint32(c.RawSFR(SFR_SMI_REG_H))<<8 | uint32(c.RawSFR(SFR_SMI_REG_L))
-		val16 := uint16(c.RawSFR(SFR_DATA_8))<<8 | uint16(c.RawSFR(SFR_DATA_0))
-		set16 := func(v uint16) {
-			c.SetRawSFR(SFR_DATA_8, byte(v>>8))
-			c.SetRawSFR(SFR_DATA_0, byte(v))
-		}
-
-		switch cmd {
-		case ExecReadReg:
-			val := a.ReadReg(regAddr)
-			c.SetRawSFR(SFR_DATA_24, byte(val>>24))
-			c.SetRawSFR(SFR_DATA_16, byte(val>>16))
-			set16(uint16(val))
-
-		case ExecWriteReg:
-			a.WriteReg(regAddr, uint32(c.RawSFR(SFR_DATA_24))<<24|uint32(c.RawSFR(SFR_DATA_16))<<16|uint32(val16))
-
-		case ExecReadSDS:
-			set16(a.SDSRegs[sdsKey])
-
-		case ExecWriteSDS:
-			a.SDSRegs[sdsKey] = val16
-			a.refreshSDSLane(sdsPage)
-
-		case ExecReadSMI:
-			set16(a.readPHY(uint32(c.RawSFR(SFR_DATA_16))&0x1F, dev, smiReg))
-
-		case ExecWriteSMI:
-			// SFR_SMI_DEV (0xC4) encodes MMD in bits 7:3, Clause 45 enable in bit 1, and phyMask bit 8 (port 8) in bit 0 [SDK/RP].
-			phyMask := uint16(c.RawSFR(SFR_SMI_PHYMASK)) | uint16(c.RawSFR(SFR_SMI_DEV)&1)<<8
-			for p := range uint32(10) {
-				if phyMask>>p&1 != 0 {
-					a.writePHY(p, dev, smiReg, val16)
-				}
-			}
-		}
-	})
+	soc.AttachRegBus32(cpu, a)
 }
 
 func (a *ASIC) readPHY(phyID, dev, reg uint32) uint16 {

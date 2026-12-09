@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"math/bits"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -19,47 +18,33 @@ var _ soc.SoC = (*SoC)(nil)
 
 // Additional RTL837x DW8051 SFRs.
 const (
-	SFR_BANK_RET byte = 0xBB
+	SFR_BANK_RET = soc.SFR_BANK_RET
 )
 
-// Code banking limits verified on RTL8372 silicon:
-//   - SFR_BANK_RET (0xBB) held >256 consecutive pushes without loss; maxBankStackDepth = 512 bounds memory growth.
-//   - PSBANK (0x96) decodes banks 1..0x55 (85 * 48 KB + 16 KB = 0x400000, the 4 MB code ceiling);
-//     PSBANK == 0 returns 0x00, and PSBANK >= 0x56 clamps back to Bank 1 (0x004000).
+// Code banking limits verified on RTL8372 silicon.
 const (
-	maxBankStackDepth = 512
-	maxCodeBank       = 0x55
+	maxBankStackDepth = soc.MaxBankStackDepth
+	maxCodeBank       = soc.MaxCodeBank
 )
 
 // SoC ties together the DW8051 CPU core, 32-bank Keil C51 code MMU, SPI Flash/OTP controller,
 // Switchcore ASIC/PHY registers, NIC DMA ring, forwarding engine, and UART console.
 type SoC struct {
-	CPU        *mcs51.CPU
-	Info       firmware.ImageInfo
-	Board      BoardProfile
-	Flash      *FlashController
-	ASIC       *ASIC
-	NIC        *NIC
-	Switch     *Switch
-	CommonCode [0x4000]byte
+	CPU    *mcs51.CPU
+	Info   firmware.ImageInfo
+	Board  BoardProfile
+	Flash  *FlashController
+	ASIC   *ASIC
+	NIC    *NIC
+	Switch *Switch
+	Banker *soc.CodeBanker
+	UART   *soc.UARTConsole
+	Ports  *soc.PortMux
 
 	// stateMu is held for an entire StepBatch call (not re-entrant): code reachable from
 	// CPU.Step or NIC.OnTXFrame must never call back into a method that takes stateMu.
-	stateMu       sync.Mutex
-	uartMu        sync.Mutex
-	rxBuf         []byte
-	rxCooldown    int
-	SerialOut     io.Writer
-	bankStack     []byte
-	flashAddrMask int // enclosing power-of-two SPI NOR address mask (chipSize - 1), cached at init
-
-	attachments    [numChipPorts]*Attachment
-	ingress        [numChipPorts][][]byte
-	ingressDrops   [numChipPorts]uint64
-	egressDrops    [numChipPorts]uint64
-	pcap           *PcapSink
-	cpuMAC         atomic.Uint64 // 1<<48 | MAC of the last CPU-sent ARP/IPv4 frame; 0 until then
-	lastResetCycle uint64        // CPU.Cycles at the most recent chip soft reset (0 at power-on)
+	stateMu        sync.Mutex
+	lastResetCycle uint64 // CPU.Cycles at the most recent chip soft reset (0 at power-on)
 	resetCount     atomic.Uint64
 }
 
@@ -74,92 +59,63 @@ func NewSoC(rawImage []byte, info firmware.ImageInfo, serialOut io.Writer) (*SoC
 		rawImage = expanded
 		info = expandedInfo
 	}
-	s := &SoC{
-		Info:      info,
-		Board:     DefaultBoard(info),
-		SerialOut: serialOut,
-	}
 
 	flashCtrl, err := NewFlashController(rawImage, info)
 	if err != nil {
 		return nil, err
 	}
-	s.Flash = flashCtrl
-	if n := len(flashCtrl.Data); n > 1 {
-		s.flashAddrMask = (1 << bits.Len(uint(n-1))) - 1
-	}
-	s.reloadCommonCode()
 
 	// Choose chip ID detected from the firmware image (0x83730000 or 0x83720000).
-	chipID := info.ExpectedChipID
-	s.ASIC = NewASIC(chipID)
-	s.NIC = NewNIC(s.ASIC)
-	s.Switch = NewSwitch(s.ASIC)
+	asic := NewASIC(info.ExpectedChipID)
+	nic := NewNIC(asic)
+	sw := NewSwitch(asic)
 	if len(info.MAC) == 6 {
-		s.Switch.MAC = [6]byte(info.MAC)
+		sw.MAC = [6]byte(info.MAC)
+	}
+
+	s := &SoC{
+		Info:   info,
+		Board:  DefaultBoard(info),
+		Flash:  flashCtrl,
+		ASIC:   asic,
+		NIC:    nic,
+		Switch: sw,
+		Banker: soc.NewCodeBanker(flashCtrl),
+		UART:   soc.NewUARTConsole(serialOut, info.SerialIRQDrivenTX),
+		Ports:  soc.NewPortMux(numChipPorts, CPUPort),
 	}
 
 	s.ASIC.OnRegRead = s.NIC.HandleASICRead
 	s.ASIC.OnRegWrite = s.NIC.HandleASICWrite
 	s.NIC.OnTXFrame = s.handleNICTXFrame
 
-	s.CPU = mcs51.NewCPU(s.readCode)
+	s.CPU = mcs51.NewCPU(s.Banker.ReadCode)
 	s.ASIC.OnNICReset = s.NIC.Reset
 	s.ASIC.OnSoftReset = s.softReset
 
-	// Hook SFR_BANK_RET (0xBB) as a hardware LIFO stack for nested Keil C51 banked calls
-	// (85 96 bb = MOV 0xBB, PSBANK pushes; 85 bb 96 = MOV PSBANK, 0xBB pops).
-	s.CPU.SetSFRHooks(SFR_BANK_RET, func(c *mcs51.CPU, addr byte) byte {
-		if n := len(s.bankStack); n > 0 {
-			v := s.bankStack[n-1]
-			s.bankStack = s.bankStack[:n-1]
-			c.SetRawSFR(SFR_BANK_RET, v)
-			return v
-		}
-		return c.RawSFR(SFR_BANK_RET)
-	}, func(c *mcs51.CPU, addr, val byte) {
-		if len(s.bankStack) < maxBankStackDepth {
-			s.bankStack = append(s.bankStack, val)
-		}
-		c.SetRawSFR(SFR_BANK_RET, val)
-	})
-
+	s.Banker.AttachCPU(s.CPU)
 	s.Flash.AttachSFRs(s.CPU)
 	s.ASIC.AttachSFRs(s.CPU)
 	s.NIC.AttachSFRs(s.CPU)
-	s.attachUARTSFRs()
+	s.UART.AttachCPU(s.CPU)
 
 	return s, nil
-}
-
-// reloadCommonCode copies the 16 KB Common Code from flash offset 0x0002..0x4001.
-func (s *SoC) reloadCommonCode() {
-	if len(s.Flash.Data) >= 2+len(s.CommonCode) {
-		copy(s.CommonCode[:], s.Flash.Data[2:2+len(s.CommonCode)])
-	}
 }
 
 // softReset performs a full chip/SoC soft reset while preserving Flash.Data (NVRAM edits),
 // active port attachments, simulated link speeds, and monotonic CPU.Cycles.
 // Caller must hold stateMu (invoked synchronously from CPU.Step inside StepBatch).
 func (s *SoC) softReset() {
-	s.reloadCommonCode()
-	s.bankStack = s.bankStack[:0]
+	s.Banker.Reset()
 	s.Flash.Reset()
 	s.ASIC.Reset()
 	s.NIC.Reset()
 	s.Switch.Reset()
-	for p := range s.ingress {
-		s.ingress[p] = s.ingress[p][:0]
-	}
-	s.uartMu.Lock()
-	s.rxBuf = s.rxBuf[:0]
-	s.rxCooldown = 0
-	s.uartMu.Unlock()
+	s.Ports.Reset()
 	clear(s.CPU.IRAM[:])
 	clear(s.CPU.XDATA[:])
 	s.CPU.Reset()
-	s.resetSCON()
+	s.UART.Reset(s.CPU)
 	s.lastResetCycle = s.CPU.Cycles
 	s.resetCount.Add(1)
 }
@@ -195,99 +151,13 @@ func (s *SoC) ResetCount() uint64 {
 	return s.resetCount.Load()
 }
 
-// resetSCON sets TI=1 so polling putchar (JNB TI, $; CLR TI; MOV SBUF, R7) never deadlocks.
-func (s *SoC) resetSCON() {
-	s.CPU.SetRawSFR(mcs51.SFR_SCON, 0x52)
-}
-
 func (s *SoC) readCode(pc uint16) byte {
-	if pc < 0x4000 {
-		return s.CommonCode[pc]
-	}
-	// 48 KB bank window (0x4000..0xFFFF) selected by PSBANK (SFR 0x96).
-	// Verified on RTL8372 silicon:
-	// - PSBANK == 0 returns 0x00 (unmapped)
-	// - 1 <= PSBANK <= 0x55 -> Flash 0x004000 + (PSBANK-1)*0xC000 + (pc - 0x4000), masked by the
-	//   power-of-two SPI NOR chip capacity (s.flashAddrMask = nextPow2(len(Flash.Data)) - 1;
-	//   bytes beyond a truncated non-power-of-two slice read as erased 0xFF)
-	// - PSBANK >= 0x56 (>= 4 MB ceiling) defaults back to Bank 1 at Flash 0x004000
-	psbank := s.CPU.RawSFR(mcs51.SFR_PSBANK)
-	if psbank == 0 {
-		return 0x00
-	}
-	bank := int(psbank)
-	if bank > maxCodeBank {
-		bank = 1
-	}
-	offset := (0x004000 + (bank-1)*0xC000 + int(pc-0x4000)) & s.flashAddrMask
-	if offset < len(s.Flash.Data) {
-		return s.Flash.Data[offset]
-	}
-	return 0xFF
-}
-
-func (s *SoC) attachUARTSFRs() {
-	s.resetSCON()
-	irqDrivenTX := s.Info.SerialIRQDrivenTX
-
-	s.CPU.SetSFRHooks(mcs51.SFR_SCON, nil, func(c *mcs51.CPU, addr, val byte) {
-		old := c.RawSFR(mcs51.SFR_SCON)
-		// If RI (bit 0) was cleared by CLR RI (c2 98), impose a realistic baud cooldown before latching the next RX byte
-		// so that echo putchar's XON/XOFF check (JNB RI, ...) does not consume the next input character.
-		if (old&0x01) != 0 && (val&0x01) == 0 {
-			s.uartMu.Lock()
-			s.rxCooldown = 2000
-			s.uartMu.Unlock()
-		}
-		if irqDrivenTX {
-			if (val & 0x02) == 0 {
-				c.SetSerialTIPending(false)
-			}
-			c.SetRawSFR(mcs51.SFR_SCON, val)
-			return
-		}
-		c.SetRawSFR(mcs51.SFR_SCON, val|0x02)
-	})
-
-	s.CPU.SetSFRHooks(mcs51.SFR_SBUF, nil, func(c *mcs51.CPU, addr, val byte) {
-		c.SetRawSFR(mcs51.SFR_SBUF, val)
-		// Immediately transmit character and re-assert TI (SCON.1 = 1).
-		if s.SerialOut != nil {
-			_, _ = s.SerialOut.Write([]byte{val})
-		}
-		c.SetRawSFR(mcs51.SFR_SCON, c.RawSFR(mcs51.SFR_SCON)|0x02)
-		if irqDrivenTX {
-			c.SetSerialTIPending(true)
-		}
-	})
+	return s.Banker.ReadCode(pc)
 }
 
 // SendSerial queues input bytes for the 8051 UART receiver (SBUF / RI).
 func (s *SoC) SendSerial(data []byte) {
-	if len(data) == 0 {
-		return
-	}
-	s.uartMu.Lock()
-	s.rxBuf = append(s.rxBuf, data...)
-	s.uartMu.Unlock()
-}
-
-func (s *SoC) pumpUARTRX() {
-	if (s.CPU.RawSFR(mcs51.SFR_SCON) & 0x01) != 0 {
-		return // Previous byte still waiting in SBUF (RI == 1)
-	}
-	s.uartMu.Lock()
-	defer s.uartMu.Unlock()
-	if s.rxCooldown > 0 {
-		s.rxCooldown--
-		return
-	}
-	if len(s.rxBuf) > 0 {
-		b := s.rxBuf[0]
-		s.rxBuf = s.rxBuf[1:]
-		s.CPU.SetRawSFR(mcs51.SFR_SBUF, b)
-		s.CPU.SetRawSFR(mcs51.SFR_SCON, s.CPU.RawSFR(mcs51.SFR_SCON)|0x01)
-	}
+	s.UART.Send(data)
 }
 
 // SystemClockHz is the DW8051 clock vendor firmware assumes: it programs RCAP2 = 0xFFBD for 57600 baud
@@ -308,7 +178,7 @@ func (s *SoC) StepBatch(n int) {
 	defer s.stateMu.Unlock()
 	s.drainIngressLocked()
 	for range n {
-		s.pumpUARTRX()
+		s.UART.PumpRX(s.CPU)
 		s.NIC.PumpIRQ(s.CPU)
 		prev := s.CPU.Cycles
 		s.CPU.Step()

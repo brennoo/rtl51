@@ -46,22 +46,32 @@ type Egress struct {
 	Frame   []byte // as on the wire: 802.1Q-tagged or not
 }
 
+// ParseEthernet extracts the inner EtherType, optional 802.1Q TCI, and L2-payload slice starting
+// at the inner EtherType (matching raw[12:] when untagged or raw[16:] after an 0x8100 VLAN tag).
+func ParseEthernet(raw []byte) (etype, tci uint16, tagged bool, body []byte, ok bool) {
+	if len(raw) < 14 {
+		return 0, 0, false, nil, false
+	}
+	body = raw[12:]
+	if binary.BigEndian.Uint16(raw[12:14]) == 0x8100 {
+		if len(raw) < 18 {
+			return 0, 0, false, nil, false
+		}
+		tagged = true
+		tci = binary.BigEndian.Uint16(raw[14:16])
+		body = raw[16:]
+	}
+	return binary.BigEndian.Uint16(body), tci, tagged, body, true
+}
+
 // ComputeChecksums recomputes IPv4 header and TCP/UDP payload checksums on eth in place,
 // supporting both untagged and single 802.1Q VLAN-tagged frames.
 func ComputeChecksums(eth []byte) {
-	l3Off := 14
-	if len(eth) < l3Off+20 {
+	etherType, _, _, body, ok := ParseEthernet(eth)
+	if !ok || etherType != 0x0800 || len(body) < 2+20 { // IPv4 header needs 2-byte EtherType + 20-byte IP header
 		return
 	}
-	etherType := binary.BigEndian.Uint16(eth[12:14])
-	if etherType == 0x8100 && len(eth) >= 18+20 { // 802.1Q VLAN tag
-		etherType = binary.BigEndian.Uint16(eth[16:18])
-		l3Off = 18
-	}
-	if etherType != 0x0800 { // IPv4
-		return
-	}
-	ip := eth[l3Off:]
+	ip := body[2:]
 	ihl := int(ip[0]&0x0F) * 4
 	if ihl < 20 || len(ip) < ihl {
 		return
