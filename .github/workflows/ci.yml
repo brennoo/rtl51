@@ -37,15 +37,26 @@ jobs:
           trap 'rm -f "$tmp"' EXIT
           while IFS=, read -r url name sha; do
             case "$url" in "#"*|"") continue;; esac
-            [ -f "firmwares/$name" ] && continue
-            # sirivision.com omits its intermediate cert; the sha256 below is the integrity check.
-            curl -fsSL --retry 3 "$url" -o "$tmp" || curl -fsSLk "$url" -o "$tmp"
-            if unzip -tq "$tmp" >/dev/null 2>&1; then
-              unzip -p "$tmp" "*$name" > "firmwares/$name"
-            else
-              cp "$tmp" "firmwares/$name"
+            if [ ! -f "firmwares/$name" ]; then
+              # Some vendor hosts have had intermittent/misconfigured TLS chains in the past;
+              # the sha256 check below is the real integrity guarantee either way.
+              curl -fsSL --retry 3 "$url" -o "$tmp" || curl -fsSLk "$url" -o "$tmp"
+              if unzip -tq "$tmp" >/dev/null 2>&1; then
+                python3 -c 'import pathlib, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              names = zf.namelist()
+              matches = [m for m in names if m == sys.argv[2] or m.endswith("/" + sys.argv[2])]
+              if len(matches) != 1 and len(names) == 1:
+                  matches = names
+              if len(matches) != 1:
+                  sys.exit(f"expected 1 zip member matching {sys.argv[2]!r}, got {matches!r}")
+              pathlib.Path(sys.argv[3]).write_bytes(zf.read(matches[0]))
+          ' "$tmp" "$name" "firmwares/$name"
+              else
+                cp "$tmp" "firmwares/$name"
+              fi
             fi
-            echo "$sha  firmwares/$name" | sha256sum -c - || { rm -f "firmwares/$name"; exit 1; }
+            printf '%s  firmwares/%s\n' "$sha" "$name" | sha256sum -c - || { rm -f "firmwares/$name"; exit 1; }
           done < firmwares/firmwares.txt
 
       - name: Check formatting
