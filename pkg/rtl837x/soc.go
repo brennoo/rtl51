@@ -20,9 +20,9 @@ const (
 )
 
 // Code banking limits verified on RTL8372 silicon:
-// - SFR_BANK_RET (0xBB) held >256 consecutive pushes without loss; maxBankStackDepth = 512 bounds memory growth.
-// - PSBANK (0x96) decodes banks 1..0x55 (85 * 48 KB + 16 KB = 0x400000, the 4 MB code ceiling);
-//   PSBANK == 0 returns 0x00, and PSBANK >= 0x56 clamps back to Bank 1 (0x004000).
+//   - SFR_BANK_RET (0xBB) held >256 consecutive pushes without loss; maxBankStackDepth = 512 bounds memory growth.
+//   - PSBANK (0x96) decodes banks 1..0x55 (85 * 48 KB + 16 KB = 0x400000, the 4 MB code ceiling);
+//     PSBANK == 0 returns 0x00, and PSBANK >= 0x56 clamps back to Bank 1 (0x004000).
 const (
 	maxBankStackDepth = 512
 	maxCodeBank       = 0x55

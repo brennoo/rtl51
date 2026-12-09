@@ -884,8 +884,8 @@ func TestMOVXDataPointersAndMPAGE(t *testing.T) {
 		0xF0, // MOVX @DPTR, A
 		// 3. Switch back to DPTR0 (DPS=0), read into A, and save in B
 		0x75, SFR_DPS, 0x00, // MOV DPS, #0x00
-		0xE0,            // MOVX A, @DPTR (A = 0xAB)
-		0xF5, SFR_B,     // MOV B, A (preserve 0xAB before step 4 overwrites A)
+		0xE0,        // MOVX A, @DPTR (A = 0xAB)
+		0xF5, SFR_B, // MOV B, A (preserve 0xAB before step 4 overwrites A)
 		// 4. Test MPAGE with MOVX @Ri:
 		// Set MPAGE = 0xB2, R0 = 0x69
 		0x75, SFR_MPAGE, 0xB2, // MOV MPAGE, #0xB2
@@ -980,7 +980,7 @@ func TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority(t *testing.T) {
 	rom[0x00], rom[0x01], rom[0x02] = 0x02, 0x00, 0x30
 	// 0x0003 (EX0, low priority): should NOT run while ET0 (low priority) is active
 	rom[0x03], rom[0x04], rom[0x05] = 0x75, 0x20, 0xEE // MOV 0x20, #0xEE
-	rom[0x06] = 0x32                                    // RETI
+	rom[0x06] = 0x32                                   // RETI
 	// 0x000B (ET0, low priority): enter PCON.IDL, then set 0x21 = 0xAA after waking
 	copy(rom[0x0B:], []byte{
 		0x43, SFR_PCON, 0x01, // ORL PCON, #0x01 (Idle Mode)

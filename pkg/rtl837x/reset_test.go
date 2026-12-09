@@ -365,7 +365,7 @@ func TestSFRBankRetLIFOStack(t *testing.T) {
 	if got := len(soc.bankStack); got != 1 || soc.bankStack[0] != 0x01 {
 		t.Fatalf("expected bankStack [1], got %v", soc.bankStack)
 	}
-	soc.CPU.WriteDirect(mcs51.SFR_PSBANK, 0x04) // call into bank 4
+	soc.CPU.WriteDirect(mcs51.SFR_PSBANK, 0x04)                             // call into bank 4
 	soc.CPU.WriteDirect(mcs51.SFR_PSBANK, soc.CPU.ReadDirect(SFR_BANK_RET)) // restore from 0xBB
 	if got := soc.CPU.ReadDirect(mcs51.SFR_PSBANK); got != 0x01 {
 		t.Fatalf("restored PSBANK = 0x%02X, want 0x01", got)
