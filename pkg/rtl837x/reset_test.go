@@ -299,3 +299,148 @@ func TestStandaloneASICResetBits(t *testing.T) {
 			nicResets, a.VLANTable[2], a.MIB[3][MIBTxGoodCnt], a.Regs[RegModelNameInfo])
 	}
 }
+
+func TestSFRBankRetLIFOStack(t *testing.T) {
+	// Exercise hardware LIFO bank stack behavior on SFR_BANK_RET (0xBB):
+	// Sequence:
+	// 1. MOV 0xBB, #2  (push 2)
+	// 2. MOV 0xBB, #3  (push 3)
+	// 3. MOV 0xBB, #5  (push 5)
+	// 4. MOV R1, 0xBB  (pop -> 5)
+	// 5. MOV R2, 0xBB  (pop -> 3)
+	// 6. MOV R3, 0xBB  (pop -> 2)
+	// 7. MOV R4, 0xBB  (empty pop -> returns raw SFR_BANK_RET fallback 2)
+	// 8. SJMP $ (0x80 0xFE)
+	code := []byte{
+		0x75, SFR_BANK_RET, 0x02,
+		0x75, SFR_BANK_RET, 0x03,
+		0x75, SFR_BANK_RET, 0x05,
+		0xAA, SFR_BANK_RET, // MOV R2 (bank 0 index 2) -> R2 holds 5
+		0xAB, SFR_BANK_RET, // MOV R3 -> R3 holds 3
+		0xAC, SFR_BANK_RET, // MOV R4 -> R4 holds 2
+		0xAD, SFR_BANK_RET, // MOV R5 -> R5 holds 2 (fallback)
+		0x80, 0xFE,
+	}
+	soc := newSyntheticSoC(t, chip8372, code)
+
+	// Step instructions until SJMP
+	soc.StepBatch(20)
+
+	if got := soc.CPU.IRAM[2]; got != 0x05 {
+		t.Fatalf("pop 1 = 0x%02X, want 0x05", got)
+	}
+	if got := soc.CPU.IRAM[3]; got != 0x03 {
+		t.Fatalf("pop 2 = 0x%02X, want 0x03", got)
+	}
+	if got := soc.CPU.IRAM[4]; got != 0x02 {
+		t.Fatalf("pop 3 = 0x%02X, want 0x02", got)
+	}
+	if got := soc.CPU.IRAM[5]; got != 0x02 {
+		t.Fatalf("empty stack fallback = 0x%02X, want 0x02", got)
+	}
+	if len(soc.bankStack) != 0 {
+		t.Fatalf("expected empty bankStack, got %d entries", len(soc.bankStack))
+	}
+
+	// Verify stack depth (>256 verified on silicon; capped at maxBankStackDepth = 512)
+	for i := range maxBankStackDepth + 10 {
+		soc.CPU.WriteDirect(SFR_BANK_RET, byte(i+1))
+	}
+	if got := len(soc.bankStack); got != maxBankStackDepth {
+		t.Fatalf("bankStack depth = %d, want capped at %d", got, maxBankStackDepth)
+	}
+
+	// Verify chip soft reset clears the bankStack
+	soc.softReset()
+	if got := len(soc.bankStack); got != 0 {
+		t.Fatalf("bankStack depth after softReset = %d, want 0", got)
+	}
+
+	// Test Keil C51 bank trampoline sequence:
+	// MOV 0xBB, 0x96 (pushes caller bank)
+	// MOV 0x96, #0x04 (switches to callee bank)
+	// MOV 0x96, 0xBB (restores caller bank on return)
+	soc.CPU.WriteDirect(mcs51.SFR_PSBANK, 0x01)
+	soc.CPU.WriteDirect(SFR_BANK_RET, soc.CPU.ReadDirect(mcs51.SFR_PSBANK)) // push 1
+	if got := len(soc.bankStack); got != 1 || soc.bankStack[0] != 0x01 {
+		t.Fatalf("expected bankStack [1], got %v", soc.bankStack)
+	}
+	soc.CPU.WriteDirect(mcs51.SFR_PSBANK, 0x04)                             // call into bank 4
+	soc.CPU.WriteDirect(mcs51.SFR_PSBANK, soc.CPU.ReadDirect(SFR_BANK_RET)) // restore from 0xBB
+	if got := soc.CPU.ReadDirect(mcs51.SFR_PSBANK); got != 0x01 {
+		t.Fatalf("restored PSBANK = 0x%02X, want 0x01", got)
+	}
+	if len(soc.bankStack) != 0 {
+		t.Fatalf("bankStack after trampoline return = %d, want 0", len(soc.bankStack))
+	}
+}
+
+func TestPSBANKCodeBankingBounds(t *testing.T) {
+	// 1. 2 MB power-of-two flash image matching physical RTL8372 silicon:
+	// - PSBANK == 0 -> 0x00
+	// - PSBANK == 1 -> Flash 0x004000
+	// - PSBANK == 0x40 -> Flash 0x2F8000 & 0x1FFFFF = 0x0F8000
+	// - PSBANK == 0x55 -> Flash 0x3F4000 & 0x1FFFFF = 0x1F4000 (last bank before 4 MB ceiling)
+	// - PSBANK >= 0x56 (0x56..0xFF) -> clamps back to Bank 1 (Flash 0x004000)
+	raw2M := bytes.Repeat([]byte{0xFF}, 0x200000)
+	raw2M[0], raw2M[1] = 0x00, 0x40
+	raw2M[0x004000] = 0xB1
+	raw2M[0x0F8000] = 0x40
+	raw2M[0x1F4000] = 0x55
+
+	soc2M, err := NewSoC(raw2M, firmware.ImageInfo{Kind: firmware.ImageKindFullUnmanaged, ExpectedChipID: chip8372}, nil)
+	if err != nil {
+		t.Fatalf("NewSoC(2M): %v", err)
+	}
+	for _, tc := range []struct {
+		psbank byte
+		want   byte
+	}{
+		{0x00, 0x00},
+		{0x01, 0xB1},
+		{0x40, 0x40},
+		{0x55, 0x55},
+		{0x56, 0xB1},
+		{0x80, 0xB1},
+		{0xFF, 0xB1},
+	} {
+		soc2M.CPU.SetRawSFR(mcs51.SFR_PSBANK, tc.psbank)
+		if got := soc2M.readCode(0x4000); got != tc.want {
+			t.Errorf("2M PSBANK=0x%02X: readCode(0x4000) = 0x%02X, want 0x%02X", tc.psbank, got, tc.want)
+		}
+	}
+
+	// 2. Small (< 512 KB) power-of-two image (128 KB = 0x20000, mask 0x1FFFF):
+	// Bank 5 -> 0x004000 + 4*0xC000 = 0x034000 & 0x1FFFF = 0x014000.
+	raw128K := bytes.Repeat([]byte{0xFF}, 0x20000)
+	raw128K[0], raw128K[1] = 0x00, 0x40
+	raw128K[0x014000] = 0x77
+	soc128K, err := NewSoC(raw128K, firmware.ImageInfo{Kind: firmware.ImageKindFullUnmanaged, ExpectedChipID: chip8372}, nil)
+	if err != nil {
+		t.Fatalf("NewSoC(128K): %v", err)
+	}
+	soc128K.CPU.SetRawSFR(mcs51.SFR_PSBANK, 0x05)
+	if got := soc128K.readCode(0x4000); got != 0x77 {
+		t.Fatalf("128K PSBANK=0x05: readCode(0x4000) = 0x%02X, want 0x77", got)
+	}
+
+	// 3. Truncated non-power-of-two image (192 KB = 0x30000, enclosing 256 KB chip mask 0x3FFFF):
+	// - Bank 5 -> 0x034000 & 0x3FFFF = 0x034000 (in unpopulated tail [0x30000, 0x40000) -> 0xFF)
+	// - Bank 6 -> 0x040000 & 0x3FFFF = 0x000000 (wraps at 256 KB chip boundary -> raw[0] = 0x00)
+	// - Bank 11 -> 0x07C000 & 0x3FFFF = 0x03C000 (-> 0xFF), PC=0xC000 -> 0x084000 & 0x3FFFF = 0x004000 (-> 0xA5)
+	raw192K := bytes.Repeat([]byte{0xEE}, 0x30000)
+	raw192K[0], raw192K[1] = 0x00, 0x40
+	raw192K[0x004000] = 0xA5
+	soc192K, err := NewSoC(raw192K, firmware.ImageInfo{Kind: firmware.ImageKindFullUnmanaged, ExpectedChipID: chip8372}, nil)
+	if err != nil {
+		t.Fatalf("NewSoC(192K): %v", err)
+	}
+	soc192K.CPU.SetRawSFR(mcs51.SFR_PSBANK, 0x05)
+	if got := soc192K.readCode(0x4000); got != 0xFF {
+		t.Fatalf("192K PSBANK=0x05 (unpopulated tail): readCode(0x4000) = 0x%02X, want 0xFF", got)
+	}
+	soc192K.CPU.SetRawSFR(mcs51.SFR_PSBANK, 0x0B)
+	if got := soc192K.readCode(0xC000); got != 0xA5 {
+		t.Fatalf("192K PSBANK=0x0B PC=0xC000 (256K wrap to 0x004000): got 0x%02X, want 0xA5", got)
+	}
+}

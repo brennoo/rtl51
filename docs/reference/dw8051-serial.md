@@ -30,7 +30,7 @@ Unlike the DS80C320, the DW8051 does **not** implement framing-error detection o
 
 ### Applicability to RTL837x
 
-- **Strong evidence (`serial = 1`):** All 16 inspected RTL837x firmwares use **only `Serial Port 0`** (`SCON` `0x98`, `SBUF` `0x99`) in Mode 1 (8N1 asynchronous UART) clocked by Timer 2 (`T2CON = 0x34`):
+- **Confirmed (`serial = 2`, only `Serial Port 0` used by firmware):** Silicon Mode-2 (`clk/64`) testing on RTL8372 (`MOV SCON1, #0x80; MOV SBUF1, #0x55`) shifts out an 11-bit frame and asserts `TI_1 = 1` (`SCON1` reads back `0x82`), confirming `Serial Port 1` is synthesized in hardware (`serial = 2`). However, all 16 inspected RTL837x firmwares use **only `Serial Port 0`** (`SCON` `0x98`, `SBUF` `0x99`) in Mode 1 (8N1 asynchronous UART) clocked by Timer 2 (`T2CON = 0x34`):
   - Vendor managed images run at `57,600` baud with **polled TX** (`JNB TI, $`); an `ES0` (`0x0023`) RX ISR is installed **only in the 4 KB bootloader of full flash dumps** (`SWTG018AS-A`, `SWTG115AS`, `SWTG118AS-v2.0`, `SWTG124AS`), whereas standalone update runtimes have no `0x0023` vector.
   - Vendor unmanaged images (`SWTG118AS-v1.0-unmanaged`, `SWTG024AS-v2-RTL8372N`) switch `Reg 0x6040[5:4] = 3` (`20,800,000 Hz` literal) and initialize `9,600` baud (`RCAP2 = 0xFFBD`, ~`9,701` Bd at `20.8 MHz`), with no `0x0023` ISR.
   - `RTLPlayground` (`v0_1_alpha` images in `firmwares/`) runs at `115,200` baud (`RCAP2 = 0xFFDF`) with **interrupt-driven RX** (`0x017B` ISR tests **`RI` only** and pushes `SBUF` into a 128-byte `XDATA` ring) and **polled TX** (`putchar` at `0x01B0` polls with `JBC TI, $`).

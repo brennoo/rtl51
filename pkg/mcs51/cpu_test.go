@@ -847,3 +847,238 @@ func TestResetPreservesIRAM(t *testing.T) {
 		}
 	}
 }
+
+func TestUpperIRAMDirectSFRDisambiguationAndStack(t *testing.T) {
+	cpu := newFlatCPU([]byte{
+		// 1. Indirect write to 0x90 via @R0 writes upper IRAM
+		0x78, 0x90, // MOV R0, #0x90
+		0x76, 0xAA, // MOV @R0, #0xAA
+		// 2. Direct write to 0x90 writes SFR (P1 / raw SFR slot)
+		0x75, 0x90, 0x55, // MOV 0x90, #0x55
+		// 3. Indirect read from 0x90 via @R1 into A
+		0x79, 0x90, // MOV R1, #0x90
+		0xE7, // MOV A, @R1 (should be 0xAA)
+		// 4. Direct read from 0x90 into B (0xF0)
+		0x85, 0x90, 0xF0, // MOV 0xF0, 0x90 (should be 0x55)
+		// 5. PUSH and POP into upper IRAM with SP = 0x7F
+		0x75, 0x81, 0x7F, // MOV SP, #0x7F
+		0x74, 0x12, // MOV A, #0x12
+		0xC0, 0xE0, // PUSH ACC (writes IRAM[0x80], SP=0x80)
+		0x74, 0x34, // MOV A, #0x34
+		0xC0, 0xE0, // PUSH ACC (writes IRAM[0x81], SP=0x81)
+		0xD0, 0x02, // POP 0x02 (R2 = 0x34, SP=0x80)
+		0xD0, 0x03, // POP 0x03 (R3 = 0x12, SP=0x7F)
+		// 6. Switch register bank to Bank 2 (PSW.4=1, PSW.3=0 -> RS1=1, RS0=0 -> base 0x10)
+		0x75, 0xD0, 0x10, // MOV PSW, #0x10
+		0x78, 0x42, // MOV R0, #0x42 (writes IRAM[0x10])
+		0x80, 0xFE, // SJMP $ (halt at PC = 33)
+	})
+
+	// Step first 4 instructions (writes to @R0 and 0x90, reads back to A and B)
+	for cpu.PC < 13 {
+		cpu.Step()
+	}
+
+	if got := cpu.IRAM[0x90]; got != 0xAA {
+		t.Fatalf("upper IRAM[0x90] = 0x%02X, want 0xAA", got)
+	}
+	if got := cpu.RawSFR(0x90); got != 0x55 {
+		t.Fatalf("SFR[0x90] = 0x%02X, want 0x55", got)
+	}
+	if got := cpu.A(); got != 0xAA {
+		t.Fatalf("A = 0x%02X, want 0xAA (from indirect read)", got)
+	}
+	if got := cpu.B(); got != 0x55 {
+		t.Fatalf("B = 0x%02X, want 0x55 (from direct read)", got)
+	}
+
+	// Step remaining instructions through PUSH, POP, and register bank switch
+	for cpu.PC < 33 {
+		cpu.Step()
+	}
+
+	if got := cpu.IRAM[0x80]; got != 0x12 {
+		t.Fatalf("IRAM[0x80] stack push = 0x%02X, want 0x12", got)
+	}
+	if got := cpu.IRAM[0x81]; got != 0x34 {
+		t.Fatalf("IRAM[0x81] stack push = 0x%02X, want 0x34", got)
+	}
+	if got := cpu.IRAM[0x02]; got != 0x34 {
+		t.Fatalf("R2 = 0x%02X, want 0x34", got)
+	}
+	if got := cpu.IRAM[0x03]; got != 0x12 {
+		t.Fatalf("R3 = 0x%02X, want 0x12", got)
+	}
+	if got := cpu.SP(); got != 0x7F {
+		t.Fatalf("SP = 0x%02X, want 0x7F after two pops", got)
+	}
+	if got := cpu.IRAM[0x10]; got != 0x42 {
+		t.Fatalf("Bank 2 R0 (IRAM[0x10]) = 0x%02X, want 0x42", got)
+	}
+}
+
+func TestMOVXDataPointersAndMPAGE(t *testing.T) {
+	cpu := newFlatCPU([]byte{
+		// 1. Write XDATA via DPTR0
+		0x90, 0x12, 0x34, // MOV DPTR, #0x1234
+		0x74, 0xAB, // MOV A, #0xAB
+		0xF0, // MOVX @DPTR, A
+		// 2. Switch to DPTR1 (DPS=1) and write different address
+		0x75, SFR_DPS, 0x01, // MOV DPS, #0x01
+		0x90, 0x56, 0x78, // MOV DPTR, #0x5678
+		0x74, 0xCD, // MOV A, #0xCD
+		0xF0, // MOVX @DPTR, A
+		// 3. Switch back to DPTR0 (DPS=0), read into A, and save in B
+		0x75, SFR_DPS, 0x00, // MOV DPS, #0x00
+		0xE0,        // MOVX A, @DPTR (A = 0xAB)
+		0xF5, SFR_B, // MOV B, A (preserve 0xAB before step 4 overwrites A)
+		// 4. Test MPAGE with MOVX @Ri:
+		// Set MPAGE = 0xB2, R0 = 0x69
+		0x75, SFR_MPAGE, 0xB2, // MOV MPAGE, #0xB2
+		0x78, 0x69, // MOV R0, #0x69
+		0x74, 0x42, // MOV A, #0x42
+		0xF2, // MOVX @R0, A (writes XDATA[0xB269])
+		// Read via @R1
+		0x79, 0x69, // MOV R1, #0x69
+		0xE3,       // MOVX A, @R1 (reads XDATA[0xB269])
+		0x80, 0xFE, // SJMP $ (halt at PC = 32)
+	})
+
+	const haltPC = 32
+	steps := 0
+	for cpu.PC != haltPC {
+		cpu.Step()
+		steps++
+		if steps > 32 {
+			t.Fatalf("did not reach haltPC=%d (stuck at PC=%d)", haltPC, cpu.PC)
+		}
+	}
+	if steps != 16 {
+		t.Fatalf("executed %d steps, want 16", steps)
+	}
+
+	if got := cpu.XDATA[0x1234]; got != 0xAB {
+		t.Fatalf("XDATA[0x1234] = 0x%02X, want 0xAB", got)
+	}
+	if got := cpu.XDATA[0x5678]; got != 0xCD {
+		t.Fatalf("XDATA[0x5678] = 0x%02X, want 0xCD", got)
+	}
+	if got := cpu.B(); got != 0xAB {
+		t.Fatalf("B (read from @DPTR0 at 0x1234) = 0x%02X, want 0xAB", got)
+	}
+	if got := cpu.A(); got != 0x42 {
+		t.Fatalf("A = 0x%02X, want 0x42 (read from @R1 at MPAGE:R1 0xB269)", got)
+	}
+	if got := cpu.XDATA[0xB269]; got != 0x42 {
+		t.Fatalf("XDATA[0xB269] = 0x%02X, want 0x42", got)
+	}
+}
+
+func TestJBCAndCPLBitWithSFRHooks(t *testing.T) {
+	cpu := newFlatCPU([]byte{
+		// Bit 0x82 is bit 2 of SFR 0x80
+		0xB2, 0x82, // CPL 0x82 (toggles bit 2 from 0 to 1)
+		0x10, 0x82, 0x02, // JBC 0x82, +2 (jumps if bit 2 was 1 and clears it)
+		0x00, 0x00, // skipped
+		0x80, 0xFE, // target: SJMP $
+	})
+
+	var readCount, writeCount int
+	cpu.SetSFRHooks(0x80, func(c *CPU, addr byte) byte {
+		readCount++
+		return c.RawSFR(addr)
+	}, func(c *CPU, addr, val byte) {
+		writeCount++
+		c.SetRawSFR(addr, val)
+	})
+
+	// Initial value of SFR 0x80 is 0
+	cpu.SetRawSFR(0x80, 0x00)
+
+	// Step CPL 0x82 (ReadBit reads direct, then WriteBit reads direct and writes direct: 2 reads, 1 write)
+	cpu.Step()
+	if got := cpu.RawSFR(0x80); got != 0x04 {
+		t.Fatalf("SFR[0x80] after CPL = 0x%02X, want 0x04", got)
+	}
+	if readCount != 2 || writeCount != 1 {
+		t.Fatalf("after CPL: readCount=%d writeCount=%d, want 2, 1", readCount, writeCount)
+	}
+
+	// Step JBC 0x82, +2 (ReadBit reads direct, then WriteBit reads direct and writes direct: +2 reads, +1 write)
+	cpu.Step()
+	if got := cpu.RawSFR(0x80); got != 0x00 {
+		t.Fatalf("SFR[0x80] after JBC = 0x%02X, want 0x00", got)
+	}
+	if readCount != 4 || writeCount != 2 {
+		t.Fatalf("after JBC: readCount=%d writeCount=%d, want 4, 2", readCount, writeCount)
+	}
+	if cpu.PC != 0x07 {
+		t.Fatalf("PC after JBC taken = 0x%04X, want 0x0007", cpu.PC)
+	}
+}
+
+func TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority(t *testing.T) {
+	// Verified on RTL8372 silicon (Probe #1 [T4]): when a low-priority ISR enters Idle Mode
+	// (ORL PCON, #0x01), a pending enabled low-priority interrupt does NOT wake the CPU;
+	// Idle Mode persists until an enabled high-priority interrupt fires and preempts it.
+	rom := make([]byte, 0x100)
+	// 0x0000: jump to main at 0x0030
+	rom[0x00], rom[0x01], rom[0x02] = 0x02, 0x00, 0x30
+	// 0x0003 (EX0, low priority): should NOT run while ET0 (low priority) is active
+	rom[0x03], rom[0x04], rom[0x05] = 0x75, 0x20, 0xEE // MOV 0x20, #0xEE
+	rom[0x06] = 0x32                                   // RETI
+	// 0x000B (ET0, low priority): enter PCON.IDL, then set 0x21 = 0xAA after waking
+	copy(rom[0x0B:], []byte{
+		0x43, SFR_PCON, 0x01, // ORL PCON, #0x01 (Idle Mode)
+		0x75, 0x21, 0xAA, // MOV 0x21, #0xAA (runs after high-prio ISR wakes & returns)
+		0x32, // RETI
+	})
+	// 0x001B (ET1, high priority): set 0x22 = 0x55 and return to wake ET0
+	copy(rom[0x1B:], []byte{
+		0x75, 0x22, 0x55,
+		0x32, // RETI
+	})
+	// 0x0030: main spins at SJMP $
+	rom[0x30], rom[0x31] = 0x80, 0xFE
+
+	cpu := newFlatCPU(rom)
+	cpu.Step() // LJMP 0x0030
+	// Enable EA=1, ET1=1 (High prio via PT1=1), ET0=1 (Low prio), EX0=1 (Low prio)
+	cpu.WriteDirect(SFR_IP, 0x08)   // PT1=1, PT0=0, PX0=0
+	cpu.WriteDirect(SFR_IE, 0x8B)   // EA=1, ET1=1, ET0=1, EX0=1
+	cpu.WriteDirect(SFR_TCON, 0x20) // TF0=1 -> enter low-priority ET0 ISR
+
+	cpu.Step() // executes SJMP $ and vectors to 0x000B (ET0)
+	if cpu.PC != VecTimer0 {
+		t.Fatalf("PC = 0x%04X, want 0x%04X (VecTimer0)", cpu.PC, VecTimer0)
+	}
+	cpu.Step() // executes ORL PCON, #0x01 -> enters Idle Mode inside low-prio ET0 ISR
+	if (cpu.RawSFR(SFR_PCON) & 0x01) == 0 {
+		t.Fatal("expected PCON.0 (IDLE) to be set")
+	}
+
+	// Assert low-priority IE0 (TCON.1 = 1) while ET0 is active: must NOT wake PCON.IDL!
+	cpu.SetRawSFR(SFR_TCON, cpu.RawSFR(SFR_TCON)|0x02)
+	for range 10 {
+		cpu.Step()
+	}
+	if (cpu.RawSFR(SFR_PCON) & 0x01) == 0 {
+		t.Fatal("low-priority EX0 unexpectedly cleared PCON.0 while low-priority ET0 was active")
+	}
+	if cpu.IRAM[0x21] != 0x00 {
+		t.Fatalf("ET0 resumed prematurely (IRAM[0x21]=0x%02X)", cpu.IRAM[0x21])
+	}
+
+	// Now assert high-priority TF1 (TCON.7 = 1): must wake PCON.IDL and preempt into 0x001B!
+	cpu.SetRawSFR(SFR_TCON, cpu.RawSFR(SFR_TCON)|0x80)
+	cpu.Step() // wakes & vectors to 0x001B
+	if (cpu.RawSFR(SFR_PCON)&0x01) != 0 || cpu.PC != VecTimer1 {
+		t.Fatalf("after high-prio TF1: PCON=0x%02X PC=0x%04X, want IDLE=0 and PC=0x001B", cpu.RawSFR(SFR_PCON), cpu.PC)
+	}
+	cpu.Step() // MOV 0x22, #0x55
+	cpu.Step() // RETI back to ET0 right after ORL PCON, #0x01
+	cpu.Step() // MOV 0x21, #0xAA
+	if cpu.IRAM[0x22] != 0x55 || cpu.IRAM[0x21] != 0xAA {
+		t.Fatalf("IRAM[0x22]=0x%02X, IRAM[0x21]=0x%02X; want 0x55, 0xAA", cpu.IRAM[0x22], cpu.IRAM[0x21])
+	}
+}
