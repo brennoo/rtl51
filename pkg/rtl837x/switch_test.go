@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"testing"
+
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 const (
@@ -836,15 +838,15 @@ func TestParseCPUTag(t *testing.T) {
 	lacp := eth(rma(0x02), macSw, -1, 0x8809, 0x01)
 	raw := append(bytes.Clone(lacp[:12]), 0x88, 0x99, 0x04, 0x00, 0x00, 0x20, 0x00, 0x02)
 	raw = append(raw, lacp[12:]...)
-	got, tag, ok := parseCPUTag(raw)
+	got, tag, ok := soc.ParseCPUTag(raw)
 	if !ok || !bytes.Equal(got, lacp) || tag != (CPUTag{Flags: 0x0020, PortMask: 0x0002}) {
-		t.Fatalf("parseCPUTag = %X %+v %v", got, tag, ok)
+		t.Fatalf("soc.ParseCPUTag = %X %+v %v", got, tag, ok)
 	}
 	raw[18] = 0x80
-	if _, tag, _ := parseCPUTag(raw); !tag.Allow || tag.PortMask != 2 {
+	if _, tag, _ := soc.ParseCPUTag(raw); !tag.Allow || tag.PortMask != 2 {
 		t.Fatalf("ALLOW not parsed: %+v", tag)
 	}
-	if _, _, ok := parseCPUTag(lacp); ok {
+	if _, _, ok := soc.ParseCPUTag(lacp); ok {
 		t.Fatalf("untagged frame parsed as tagged")
 	}
 }

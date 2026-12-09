@@ -1,22 +1,19 @@
 package rtl837x
 
-import (
-	"fmt"
-	"strings"
-)
+import "github.com/brennoo/rtl51/pkg/soc"
 
 // PortSpeed is a simulated link partner speed for an attached front port.
 // Zero (SpeedAuto) advertises full multi-rate capability up to the port's native maximum.
-type PortSpeed uint8
+type PortSpeed = soc.PortSpeed
 
 const (
-	SpeedAuto PortSpeed = iota
-	Speed10M
-	Speed100M
-	Speed1000M
-	Speed2500M
-	Speed5G
-	Speed10G
+	SpeedAuto  = soc.SpeedAuto
+	Speed10M   = soc.Speed10M
+	Speed100M  = soc.Speed100M
+	Speed1000M = soc.Speed1000M
+	Speed2500M = soc.Speed2500M
+	Speed5G    = soc.Speed5G
+	Speed10G   = soc.Speed10G
 )
 
 // RTL8372/RTL8373 RegLinks / RegLinks89 4-bit speed nibbles [PROBE].
@@ -39,29 +36,7 @@ const (
 	sdsModeOff       uint32 = 0x1F
 )
 
-// String returns a human-readable speed label.
-func (s PortSpeed) String() string {
-	switch s {
-	case SpeedAuto:
-		return "auto"
-	case Speed10M:
-		return "10M"
-	case Speed100M:
-		return "100M"
-	case Speed1000M:
-		return "1000M"
-	case Speed2500M:
-		return "2500M"
-	case Speed5G:
-		return "5G"
-	case Speed10G:
-		return "10G"
-	default:
-		return fmt.Sprintf("PortSpeed(%d)", uint8(s))
-	}
-}
-
-func (s PortSpeed) linkSpeed() uint32 {
+func linkSpeedForPeer(s PortSpeed) uint32 {
 	switch s {
 	case Speed10M:
 		return linkSpeed10M
@@ -82,24 +57,7 @@ func (s PortSpeed) linkSpeed() uint32 {
 
 // ParsePortSpeed parses a simulated link speed label (e.g. "auto", "10M", "100M", "1G", "1000M", "2.5G", "2500M", "5G", "10G").
 func ParsePortSpeed(s string) (PortSpeed, error) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "auto":
-		return SpeedAuto, nil
-	case "10", "10m", "10mbps":
-		return Speed10M, nil
-	case "100", "100m", "100mbps":
-		return Speed100M, nil
-	case "1000", "1000m", "1g", "1gbps":
-		return Speed1000M, nil
-	case "2500", "2500m", "2.5g", "2.5gbps":
-		return Speed2500M, nil
-	case "5000", "5000m", "5g", "5gbps":
-		return Speed5G, nil
-	case "10000", "10000m", "10g", "10gbps":
-		return Speed10G, nil
-	default:
-		return SpeedAuto, fmt.Errorf("invalid link speed %q (want auto, 10M, 100M, 1G, 2.5G, 5G, or 10G)", s)
-	}
+	return soc.ParsePortSpeed(s)
 }
 
 func isFrontPort(port uint8) bool { return port < CPUPort }
@@ -259,14 +217,14 @@ func (a *ASIC) resolveSDSConfig(port uint8, sdsID uint32) (adminEnabled, linkOK 
 		flowCtrl = a.SDSRegs[(sdsID<<16)|(0x02<<8)|0x04]&0x0180 != 0
 	case sdsMode10GBaseR, 0:
 		if peer != SpeedAuto {
-			speed = peer.linkSpeed()
+			speed = linkSpeedForPeer(peer)
 		} else {
 			speed = linkSpeed10G
 		}
 		flowCtrl = a.SDSRegs[(sdsID<<16)|(0x1F<<8)|0x0B]&0x000C != 0
 	default:
 		if peer != SpeedAuto {
-			speed = peer.linkSpeed()
+			speed = linkSpeedForPeer(peer)
 		} else {
 			speed = linkSpeed10G
 		}
@@ -311,7 +269,7 @@ func (a *ASIC) resolveCopperConfig(port uint8) (adminEnabled, linkOK bool, speed
 	hasAdv := (canMultiG10 && mgAdv&0x1100 != 0) || mgAdv&0x0080 != 0 || gbcr&0x0300 != 0 || anAdv&0x01E0 != 0
 	if !hasAdv {
 		if peer != SpeedAuto {
-			return true, true, peer.linkSpeed(), true, flow
+			return true, true, linkSpeedForPeer(peer), true, flow
 		}
 		return true, true, linkSpeed2500M, true, flow
 	}

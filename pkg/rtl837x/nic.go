@@ -1,12 +1,12 @@
 package rtl837x
 
 import (
-	"encoding/binary"
 	"slices"
 	"sync"
 	"sync/atomic"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 // NIC SFR addresses (from rtl837x_sfr.h).
@@ -21,8 +21,8 @@ const (
 const (
 	NICRXRingBytes  = 0x2800 // 0x0000..0x27FF (slots 0x000..0x4FF, 8 bytes/slot)
 	NICTXRingBytes  = 0x1000
-	RTLTagEtherType = 0x8899
-	RTLTagVersion   = 0x04
+	RTLTagEtherType = soc.RTLTagEtherType
+	RTLTagVersion   = soc.RTLTagVersion
 
 	nicTXSlots        = NICTXRingBytes / 8 // 512 8-byte slots
 	maxRXQueueDepth   = 256                // drop incoming frames past this, like a full hardware ring
@@ -195,7 +195,7 @@ func (n *NIC) InjectRXFrame(ethFrame []byte, srcPort byte) {
 	pkt[3] = srcPort & 0x0F
 	pkt[4] = byte(taggedLen)
 	pkt[5] = byte(taggedLen >> 8)
-	pkt = append(pkt, formatCPUTaggedFrame(ethFrame, 0, uint16(srcPort))...)
+	pkt = append(pkt, soc.FormatCPUTaggedFrame(ethFrame, 0, uint16(srcPort))...)
 	pkt = pkt[:8+taggedLen]
 
 	if ctrl && len(n.rxQueue) > 1 {
@@ -296,90 +296,11 @@ func (n *NIC) extractTXFrameLocked() (eth []byte, tag CPUTag, hasTag, ok bool) {
 	}
 
 	// Split off the 8-byte Realtek 0x8899 CPU tag, if present; eth is raw itself when there is none.
-	eth, tag, hasTag = parseCPUTag(raw)
+	eth, tag, hasTag = soc.ParseCPUTag(raw)
 
 	// If ASIC checksum offload is requested (offloadFlags & 0x07 != 0), compute IPv4 & TCP/UDP checksums.
 	if (offloadFlags & 0x07) != 0 {
-		computeChecksums(eth)
+		soc.ComputeChecksums(eth)
 	}
 	return eth, tag, hasTag, true
-}
-
-func computeChecksums(eth []byte) {
-	l3Off := 14
-	if len(eth) < l3Off+20 {
-		return
-	}
-	etherType := binary.BigEndian.Uint16(eth[12:14])
-	if etherType == 0x8100 && len(eth) >= 18+20 { // 802.1Q VLAN tag
-		etherType = binary.BigEndian.Uint16(eth[16:18])
-		l3Off = 18
-	}
-	if etherType != 0x0800 { // IPv4
-		return
-	}
-	ip := eth[l3Off:]
-	ihl := int(ip[0]&0x0F) * 4
-	if ihl < 20 || len(ip) < ihl {
-		return
-	}
-	totalLen := int(binary.BigEndian.Uint16(ip[2:4]))
-	if totalLen < ihl || totalLen > len(ip) {
-		totalLen = len(ip)
-	}
-	// Recompute IPv4 header checksum
-	ip[10] = 0
-	ip[11] = 0
-	binary.BigEndian.PutUint16(ip[10:12], onesComplementSum(ip[:ihl], 0))
-
-	proto := ip[9]
-	l4 := ip[ihl:totalLen]
-	switch proto {
-	case 6: // TCP
-		if len(l4) < 20 {
-			return
-		}
-		l4[16] = 0
-		l4[17] = 0
-		pseudo := pseudoHeaderSum(ip[12:16], ip[16:20], 6, len(l4))
-		binary.BigEndian.PutUint16(l4[16:18], onesComplementSum(l4, pseudo))
-	case 17: // UDP
-		if len(l4) < 8 {
-			return
-		}
-		l4[6] = 0
-		l4[7] = 0
-		pseudo := pseudoHeaderSum(ip[12:16], ip[16:20], 17, len(l4))
-		csum := onesComplementSum(l4, pseudo)
-		if csum == 0 {
-			csum = 0xFFFF
-		}
-		binary.BigEndian.PutUint16(l4[6:8], csum)
-	}
-}
-
-func pseudoHeaderSum(srcIP, dstIP []byte, proto byte, l4Len int) uint32 {
-	var sum uint32
-	sum += uint32(binary.BigEndian.Uint16(srcIP[0:2]))
-	sum += uint32(binary.BigEndian.Uint16(srcIP[2:4]))
-	sum += uint32(binary.BigEndian.Uint16(dstIP[0:2]))
-	sum += uint32(binary.BigEndian.Uint16(dstIP[2:4]))
-	sum += uint32(proto)
-	sum += uint32(l4Len)
-	return sum
-}
-
-func onesComplementSum(data []byte, initial uint32) uint16 {
-	sum := initial
-	i := 0
-	for ; i+1 < len(data); i += 2 {
-		sum += uint32(binary.BigEndian.Uint16(data[i : i+2]))
-	}
-	if i < len(data) {
-		sum += uint32(data[i]) << 8
-	}
-	for (sum >> 16) != 0 {
-		sum = (sum & 0xFFFF) + (sum >> 16)
-	}
-	return ^uint16(sum)
 }

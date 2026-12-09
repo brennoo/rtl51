@@ -12,7 +12,10 @@ import (
 
 	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/mcs51"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
+
+var _ soc.SoC = (*SoC)(nil)
 
 // Additional RTL837x DW8051 SFRs.
 const (
@@ -161,11 +164,30 @@ func (s *SoC) softReset() {
 	s.resetCount.Add(1)
 }
 
+// Cycles returns the total DW8051 instruction cycles executed since power-on.
+func (s *SoC) Cycles() uint64 {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.CPU.Cycles
+}
+
 // CyclesSinceReset returns the number of CPU cycles executed since power-on or the most recent chip soft reset.
 func (s *SoC) CyclesSinceReset() uint64 {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return s.CPU.Cycles - s.lastResetCycle
+}
+
+// CyclesPerSecond returns the DW8051 instruction cycle rate for this SoC.
+func (s *SoC) CyclesPerSecond() uint64 {
+	return CyclesPerSecond
+}
+
+// FlashBytes returns a snapshot copy of the in-memory SPI NOR flash array.
+func (s *SoC) FlashBytes() []byte {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return bytes.Clone(s.Flash.Data)
 }
 
 // ResetCount returns the number of chip soft resets (RegReset ResetChipBit) executed since NewSoC.

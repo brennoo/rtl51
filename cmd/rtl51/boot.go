@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/brennoo/rtl51/pkg/netbridge"
-	"github.com/brennoo/rtl51/pkg/rtl837x"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 type bootOptions struct {
@@ -28,29 +28,29 @@ type bootOptions struct {
 	now            func() time.Time    // nil uses time.Now
 }
 
-func bootEmulator(soc *rtl837x.SoC, opts bootOptions) error {
+func bootEmulator(s soc.SoC, opts bootOptions) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	return bootEmulatorWithContext(ctx, soc, opts)
+	return bootEmulatorWithContext(ctx, s, opts)
 }
 
-func bootEmulatorWithContext(ctx context.Context, soc *rtl837x.SoC, opts bootOptions) error {
-
+func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) error {
 	if opts.portMap != "" {
-		board, err := rtl837x.ParsePortMap(opts.portMap, soc.ASIC.Regs[rtl837x.RegModelNameInfo])
+		board, err := soc.ParsePortMap(opts.portMap, s.ValidFrontPortMask())
 		if err != nil {
 			return fmt.Errorf("invalid -portmap: %w", err)
 		}
-		soc.SetBoard(board)
+		s.SetBoard(board)
 	}
 
+	board := s.BoardProfile()
 	mgmtFront := opts.mgmtFrontPort
 	if mgmtFront == 0 {
 		mgmtFront = 1
 	}
-	mgmtChip, ok := soc.Board.ChipPort(mgmtFront)
+	mgmtChip, ok := board.ChipPort(mgmtFront)
 	if !ok {
-		return fmt.Errorf("invalid -mgmt-port %d (board %s has %d front ports)", mgmtFront, soc.Board.Name, len(soc.Board.FrontToChip))
+		return fmt.Errorf("invalid -mgmt-port %d (board %s has %d front ports)", mgmtFront, board.Name, len(board.FrontToChip))
 	}
 
 	type resolvedTunnel struct {
@@ -64,9 +64,9 @@ func bootEmulatorWithContext(ctx context.Context, soc *rtl837x.SoC, opts bootOpt
 		if err != nil {
 			return err
 		}
-		chipPort, ok := soc.Board.ChipPort(ps.FrontPort)
+		chipPort, ok := board.ChipPort(ps.FrontPort)
 		if !ok {
-			return fmt.Errorf("front port %d out of range for board %s (1..%d)", ps.FrontPort, soc.Board.Name, len(soc.Board.FrontToChip))
+			return fmt.Errorf("front port %d out of range for board %s (1..%d)", ps.FrontPort, board.Name, len(board.FrontToChip))
 		}
 		if ps.FrontPort == mgmtFront || chipPort == mgmtChip {
 			return fmt.Errorf("front port %d (chip port %d) is already used as -mgmt-port", ps.FrontPort, chipPort)
@@ -79,38 +79,38 @@ func bootEmulatorWithContext(ctx context.Context, soc *rtl837x.SoC, opts bootOpt
 	}
 
 	if opts.pcapPath != "" {
-		pcapSink, err := rtl837x.OpenPcap(opts.pcapPath, soc.Board)
+		pcapSink, err := soc.OpenPcap(opts.pcapPath, board, s.NumChipPorts(), s.CPUPort())
 		if err != nil {
 			return fmt.Errorf("failed to open pcap %s: %w", opts.pcapPath, err)
 		}
-		soc.SetPcap(pcapSink)
+		s.SetPcap(pcapSink)
 		defer func() {
-			soc.SetPcap(nil)
+			s.SetPcap(nil)
 			_ = pcapSink.Close()
 		}()
 	}
 
-	bridge, err := netbridge.NewBridgeOnPort(soc, mgmtChip)
+	bridge, err := netbridge.NewBridgeOnPort(s, mgmtChip)
 	if err != nil {
 		return fmt.Errorf("failed to initialize network bridge: %w", err)
 	}
 	defer bridge.Close()
 
 	for _, t := range tunnels {
-		link, err := netbridge.StartUDPLink(ctx, soc, t.chipPort, t.spec.BindAddr, t.spec.PeerAddr)
+		link, err := netbridge.StartUDPLink(ctx, s, t.chipPort, t.spec.BindAddr, t.spec.PeerAddr)
 		if err != nil {
 			return fmt.Errorf("failed to bind -port %d (%s): %w", t.spec.FrontPort, t.spec.BindAddr, err)
 		}
 		defer link.Close()
-		if t.spec.Speed != rtl837x.SpeedAuto {
-			soc.SetPortSpeed(t.chipPort, t.spec.Speed)
+		if t.spec.Speed != soc.SpeedAuto {
+			s.SetPortSpeed(t.chipPort, t.spec.Speed)
 		}
 		peer := t.spec.PeerAddr
 		if peer == "" {
 			peer = "<learned>"
 		}
 		speedInfo := ""
-		if t.spec.Speed != rtl837x.SpeedAuto {
+		if t.spec.Speed != soc.SpeedAuto {
 			speedInfo = ", speed=" + t.spec.Speed.String()
 		}
 		fmt.Fprintf(os.Stderr, "[rtl51] Port %d (chip %d) UDP %s (peer=%s%s)\n",
@@ -122,9 +122,10 @@ func bootEmulatorWithContext(ctx context.Context, soc *rtl837x.SoC, opts bootOpt
 		if err != nil {
 			return fmt.Errorf("failed to listen on %s: %w", opts.httpAddr, err)
 		}
-		swMAC := soc.SwitchMAC()
+		swMAC := s.SwitchMAC()
+		info := s.ImageInfo()
 		fmt.Fprintf(os.Stderr, "[rtl51] Forwarding http://%s -> switch %s:80 (mac=%s, port %d/chip %d, chip=0x%08X, otp=%s)\n",
-			ln.Addr(), bridge.SwitchIP(), net.HardwareAddr(swMAC[:]), mgmtFront, mgmtChip, soc.Info.ExpectedChipID, soc.Info.OTPAlgo)
+			ln.Addr(), bridge.SwitchIP(), net.HardwareAddr(swMAC[:]), mgmtFront, mgmtChip, info.ExpectedChipID, info.OTPAlgo)
 	}
 
 	// Read stdin lines and forward to emulated UART RX. A blocked Read can't be interrupted,
@@ -139,9 +140,9 @@ func bootEmulatorWithContext(ctx context.Context, soc *rtl837x.SoC, opts bootOpt
 			if n > 0 {
 				for _, b := range buf[:n] {
 					if b == '\n' {
-						soc.SendSerial([]byte{'\r'})
+						s.SendSerial([]byte{'\r'})
 					} else {
-						soc.SendSerial([]byte{b})
+						s.SendSerial([]byte{b})
 					}
 				}
 			}
@@ -168,24 +169,26 @@ func bootEmulatorWithContext(ctx context.Context, soc *rtl837x.SoC, opts bootOpt
 	// A paced stretch that starts, or has fallen this far behind, paces from now instead of catching up.
 	const maxPaceLag = 100 * time.Millisecond
 	paced := !opts.turbo && opts.maxCycles == 0
+	cyclesPerSec := s.CyclesPerSecond()
 	var boostUntil time.Time
 	var due time.Time // when the wall clock catches up with the emulated clock
 	for ctx.Err() == nil {
-		if paced && (bridge.Busy() || soc.InputPending()) {
+		if paced && (bridge.Busy() || s.InputPending()) {
 			boostUntil = now().Add(inputBoost)
 		}
-		boost := soc.CyclesSinceReset() < fastBootCycles || bridge.Busy() || now().Before(boostUntil)
-		start, before := now(), soc.CPU.Cycles
+		boost := s.CyclesSinceReset() < fastBootCycles || bridge.Busy() || now().Before(boostUntil)
+		start, before := now(), s.Cycles()
 		if boost {
-			soc.StepBatch(100_000)
+			s.StepBatch(100_000)
 		} else {
-			soc.StepBatch(stepChunk)
+			s.StepBatch(stepChunk)
 		}
-		if opts.maxCycles > 0 && soc.CPU.Cycles >= opts.maxCycles {
+		curCycles := s.Cycles()
+		if opts.maxCycles > 0 && curCycles >= opts.maxCycles {
 			break
 		}
 		switch {
-		case boost || soc.CyclesSinceReset() < fastBootCycles:
+		case boost || s.CyclesSinceReset() < fastBootCycles:
 		case !paced:
 			// Yield briefly when idle after initial boot so CPU usage stays reasonable while maintaining fast HTTP/CLI response.
 			sleep(50 * time.Microsecond)
@@ -195,15 +198,15 @@ func bootEmulatorWithContext(ctx context.Context, soc *rtl837x.SoC, opts bootOpt
 			if start.Sub(due) > maxPaceLag {
 				due = start
 			}
-			due = due.Add(batchDuration(soc.CPU.Cycles - before))
-			for now().Before(due) && ctx.Err() == nil && !bridge.Busy() && !soc.InputPending() {
+			due = due.Add(batchDuration(curCycles-before, cyclesPerSec))
+			for now().Before(due) && ctx.Err() == nil && !bridge.Busy() && !s.InputPending() {
 				sleep(100 * time.Microsecond)
 			}
 		}
 	}
 
 	if opts.writeFlashPath != "" {
-		if err := os.WriteFile(opts.writeFlashPath, soc.Flash.Data, 0o644); err != nil {
+		if err := os.WriteFile(opts.writeFlashPath, s.FlashBytes(), 0o644); err != nil {
 			return fmt.Errorf("failed to write flash image to %s: %w", opts.writeFlashPath, err)
 		}
 		fmt.Fprintf(os.Stderr, "\n[rtl51] Persisted flash image to %s\n", opts.writeFlashPath)
@@ -212,6 +215,9 @@ func bootEmulatorWithContext(ctx context.Context, soc *rtl837x.SoC, opts bootOpt
 }
 
 // batchDuration is the real time that cycles CPU cycles of emulated time take.
-func batchDuration(cycles uint64) time.Duration {
-	return time.Duration(cycles) * time.Second / rtl837x.CyclesPerSecond
+func batchDuration(cycles, cyclesPerSec uint64) time.Duration {
+	if cyclesPerSec == 0 {
+		return 0
+	}
+	return time.Duration(cycles) * time.Second / time.Duration(cyclesPerSec)
 }

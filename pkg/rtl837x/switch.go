@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"hash/fnv"
 	"math/bits"
+
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 // Forwarding registers (addresses and fields from the RTL8373 SDK register map; facts only).
@@ -72,44 +74,11 @@ var (
 )
 
 // CPUTag is the 0x8899 protocol-4 tag on CPU TX: 88 99 | 04 | reason | flags | port word, big-endian [K][RP].
-type CPUTag struct {
-	Flags    uint16 // EFID_EN[15] EFID[14:12] PRI_EN[11] PRI[10:8] KEEP[7] VSEL[6] LEARN_DIS[5] VIDX[4:0]
-	PortMask uint16 // port word bits 14:0
-	Allow    bool   // port word bit 15: look up within PortMask instead of sending to exactly PortMask
-}
-
-// parseCPUTag splits a CPU TX frame into its Ethernet frame and 0x8899 tag, if it carries one.
-func parseCPUTag(raw []byte) (eth []byte, tag CPUTag, ok bool) {
-	if len(raw) < 22 || binary.BigEndian.Uint16(raw[12:14]) != RTLTagEtherType || raw[14] != RTLTagVersion {
-		return raw, CPUTag{}, false
-	}
-	pw := binary.BigEndian.Uint16(raw[18:20])
-	tag = CPUTag{Flags: binary.BigEndian.Uint16(raw[16:18]), PortMask: pw & 0x7FFF, Allow: pw&0x8000 != 0}
-	return append(raw[:12:12], raw[20:]...), tag, true
-}
-
-// formatCPUTaggedFrame inserts a 0x8899 v4 tag (reason 0) after eth's MAC addresses.
-func formatCPUTaggedFrame(eth []byte, flags, portWord uint16) []byte {
-	if len(eth) < 12 {
-		return eth
-	}
-	out := make([]byte, len(eth)+8)
-	copy(out, eth[:12])
-	binary.BigEndian.PutUint16(out[12:14], RTLTagEtherType)
-	out[14] = RTLTagVersion
-	binary.BigEndian.PutUint16(out[16:18], flags)
-	binary.BigEndian.PutUint16(out[18:20], portWord)
-	copy(out[20:], eth[12:])
-	return out
-}
+type CPUTag = soc.CPUTag
 
 // Egress is one frame leaving the switch on chip port Port. CPUPort frames go to
 // NIC.InjectRXFrame(Frame, SrcPort), which adds the RX descriptor and 0x8899 tag.
-type Egress struct {
-	Port    uint8
-	SrcPort uint8
-	Frame   []byte // as on the wire: 802.1Q-tagged or not
-}
+type Egress = soc.Egress
 
 // Switch is the RTL837x forwarding engine; all forwarding state lives in the ASIC's registers and tables.
 // It reads Regs directly (ReadReg hooks take the NIC lock) and must run serialised with the CPU.

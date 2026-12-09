@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/brennoo/rtl51/pkg/rtl837x"
+	"github.com/brennoo/rtl51/pkg/soc"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -72,13 +72,13 @@ func deriveHostOctet(switchMAC [6]byte, avoid byte) byte {
 }
 
 // Bridge connects a gVisor user-space TCP/IP stack (ARP + IPv4 + ICMP + TCP)
-// to the emulated RTL837x switch as a host on a front port, via the forwarding engine.
+// to an emulated switch SoC as a host on a front port, via the forwarding engine.
 type Bridge struct {
-	soc       *rtl837x.SoC
+	soc       soc.NetHost
 	mgmtPort  uint8
 	hostMAC   [6]byte
 	hostOctet byte
-	attach    *rtl837x.Attachment
+	attach    *soc.Attachment
 	stack     *stack.Stack
 	chanEP    *channel.Endpoint
 	ctx       context.Context
@@ -108,18 +108,19 @@ func (b *Bridge) HostOctet() byte {
 	return b.hostOctet
 }
 
-// NewBridge creates a gVisor L2/L3/L4 network bridge attached to front port 1 of soc's detected board.
-func NewBridge(soc *rtl837x.SoC) (*Bridge, error) {
-	port, ok := soc.Board.ChipPort(1)
+// NewBridge creates a gVisor L2/L3/L4 network bridge attached to front port 1 of s's detected board.
+func NewBridge(s soc.NetHost) (*Bridge, error) {
+	board := s.BoardProfile()
+	port, ok := board.ChipPort(1)
 	if !ok {
-		return nil, fmt.Errorf("board %q has no front port 1", soc.Board.Name)
+		return nil, fmt.Errorf("board %q has no front port 1", board.Name)
 	}
-	return NewBridgeOnPort(soc, port)
+	return NewBridgeOnPort(s, port)
 }
 
-// NewBridgeOnPort creates a gVisor L2/L3/L4 network bridge attached to chipPort on soc's forwarding engine.
-func NewBridgeOnPort(soc *rtl837x.SoC, chipPort uint8) (*Bridge, error) {
-	s := stack.New(stack.Options{
+// NewBridgeOnPort creates a gVisor L2/L3/L4 network bridge attached to chipPort on s's forwarding engine.
+func NewBridgeOnPort(s soc.NetHost, chipPort uint8) (*Bridge, error) {
+	st := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{
 			ipv4.NewProtocol,
 			arp.NewProtocol,
@@ -132,31 +133,31 @@ func NewBridgeOnPort(soc *rtl837x.SoC, chipPort uint8) (*Bridge, error) {
 	})
 
 	initialIP := netip.MustParseAddr("192.168.2.1")
-	if ip4 := soc.Info.IP.To4(); len(ip4) == 4 {
+	if ip4 := s.ImageInfo().IP.To4(); len(ip4) == 4 {
 		initialIP = netip.AddrFrom4([4]byte(ip4))
 	}
 	initBytes := initialIP.As4()
-	swMAC := soc.SwitchMAC()
+	swMAC := s.SwitchMAC()
 	hMAC := deriveHostMAC(swMAC)
 	hOctet := deriveHostOctet(swMAC, initBytes[3])
 
 	chanEP := channel.New(512, 1500, tcpip.LinkAddress(hMAC[:]))
 	ethEP := ethernet.New(chanEP)
-	if err := s.CreateNIC(nicID, ethEP); err != nil {
+	if err := st.CreateNIC(nicID, ethEP); err != nil {
 		return nil, fmt.Errorf("CreateNIC failed: %v", err)
 	}
 
 	// Enable promiscuous/spoofing so we can communicate across any /24 subnet the switch config restores.
-	s.SetPromiscuousMode(nicID, true)
-	s.SetSpoofing(nicID, true)
+	st.SetPromiscuousMode(nicID, true)
+	st.SetSpoofing(nicID, true)
 
 	b := &Bridge{
-		soc:           soc,
+		soc:           s,
 		mgmtPort:      chipPort,
 		hostMAC:       hMAC,
 		hostOctet:     hOctet,
-		attach:        soc.Attach(chipPort),
-		stack:         s,
+		attach:        s.Attach(chipPort),
+		stack:         st,
 		chanEP:        chanEP,
 		switchIP:      initialIP,
 		configuredSub: make(map[[3]byte]bool),
@@ -165,7 +166,7 @@ func NewBridgeOnPort(soc *rtl837x.SoC, chipPort uint8) (*Bridge, error) {
 	// Configure only this switch's initial subnet; other subnets are added lazily as this switch's CPU uses them.
 	b.ensureSubnet([3]byte(initBytes[:3]))
 
-	s.SetRouteTable([]tcpip.Route{
+	st.SetRouteTable([]tcpip.Route{
 		{
 			Destination: header.IPv4EmptySubnet,
 			NIC:         nicID,
