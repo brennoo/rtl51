@@ -46,11 +46,14 @@ type UpdateSeeder interface {
 	SeedExpandedNVRAM(full []byte, info ImageInfo) error
 }
 
-// FlashImage holds an in-memory flash buffer alongside provisioned SPI NOR UID and OTP contents.
+// FlashImage holds an in-memory flash buffer alongside provisioned SPI NOR UID, OTP, JEDEC ID, and SFDP contents.
+// A nil JEDECID leaves FlashController to select its size-based Winbond default.
 type FlashImage struct {
-	Data []byte
-	UID  [8]byte
-	OTP  [1024]byte
+	Data    []byte
+	UID     [8]byte
+	OTP     [1024]byte
+	JEDECID *[3]byte
+	SFDP    [256]byte
 }
 
 // FlashProvisioner prepares the initial SPI NOR flash buffer, UID, and OTP security sector for a firmware image.
@@ -182,6 +185,9 @@ func defaultFlashImage(raw []byte) FlashImage {
 	}
 	for i := range img.OTP {
 		img.OTP[i] = 0xFF
+	}
+	for i := range img.SFDP {
+		img.SFDP[i] = 0xFF
 	}
 	return img
 }
