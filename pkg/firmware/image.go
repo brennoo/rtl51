@@ -155,18 +155,29 @@ func UpdateChecksum(data []byte) ([]byte, RuntimeHeader, error) {
 	if info.Header == nil {
 		return nil, RuntimeHeader{}, errors.New("image does not contain a runtime header")
 	}
-	h := *info.Header
-	h.PayloadSum = info.ComputedPayloadSum
-	h.HeaderSum = h.CalcHeaderSum()
-	enc := h.Encode()
+	h, err := updateChecksumInPlace(out, info.Container, *info.Header)
+	if err != nil {
+		return nil, RuntimeHeader{}, err
+	}
+	return out, h, nil
+}
 
-	if info.Container == ContainerUpdate {
+func updateChecksumInPlace(out []byte, container ContainerKind, hdr RuntimeHeader) (RuntimeHeader, error) {
+	payloadSum, err := CalcPayloadSum(out, container, hdr.Length)
+	if err != nil {
+		return RuntimeHeader{}, err
+	}
+	hdr.PayloadSum = payloadSum
+	hdr.HeaderSum = hdr.CalcHeaderSum()
+	enc := hdr.Encode()
+
+	if container == ContainerUpdate {
 		copy(out[:HeaderLength], enc[:])
 		copy(out[UpdatePayloadBlock3Offset:UpdatePayloadBlock3Offset+HeaderLength], enc[:])
 	} else {
 		copy(out[FullPayloadBlock3Offset:FullPayloadBlock3Offset+HeaderLength], enc[:])
 	}
-	return out, h, nil
+	return hdr, nil
 }
 
 // ExpandUpdateToFull converts a standalone Runtime Update image into a bootable 2 MB Full Flash layout

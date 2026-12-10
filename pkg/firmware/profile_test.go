@@ -48,21 +48,22 @@ func TestAssembleFullFlashPureNoVendorNVRAM(t *testing.T) {
 }
 
 func TestProfileCapabilitySegregation(t *testing.T) {
-	var oem any = oemProfile{}
-	if _, ok := oem.(HeaderMatcher); !ok {
-		t.Fatal("oemProfile must implement HeaderMatcher")
-	}
-	if _, ok := oem.(UpdateSeeder); !ok {
-		t.Fatal("oemProfile must implement UpdateSeeder")
-	}
-	if _, ok := oem.(FlashProvisioner); !ok {
-		t.Fatal("oemProfile must implement FlashProvisioner")
-	}
-	if _, ok := oem.(BoardResolver); !ok {
-		t.Fatal("oemProfile must implement BoardResolver")
-	}
-	if _, ok := oem.(LiveIPReader); !ok {
-		t.Fatal("oemProfile must implement LiveIPReader")
+	for _, full := range []any{oemProfile{}, tplinkProfile{}} {
+		if _, ok := full.(HeaderMatcher); !ok {
+			t.Errorf("%T must implement HeaderMatcher", full)
+		}
+		if _, ok := full.(UpdateSeeder); !ok {
+			t.Errorf("%T must implement UpdateSeeder", full)
+		}
+		if _, ok := full.(FlashProvisioner); !ok {
+			t.Errorf("%T must implement FlashProvisioner", full)
+		}
+		if _, ok := full.(BoardResolver); !ok {
+			t.Errorf("%T must implement BoardResolver", full)
+		}
+		if _, ok := full.(LiveIPReader); !ok {
+			t.Errorf("%T must implement LiveIPReader", full)
+		}
 	}
 
 	for _, p := range []Profile{rtlPlaygroundProfile{}, unmanagedProfile{}} {
@@ -90,8 +91,8 @@ func TestDecodeVsParseRuntimeHeader(t *testing.T) {
 		magic    uint32
 		reserved uint32
 	}{
-		{name: "tplink_non_poe", magic: 0x12341085, reserved: 0x332255FF},
-		{name: "tplink_poe", magic: 0x50451085, reserved: 0x332256FF},
+		{name: "unregistered_a", magic: 0x99991085, reserved: 0x332255FF},
+		{name: "unregistered_b", magic: 0xCAFE1085, reserved: 0x332256FF},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			enc := RuntimeHeader{
@@ -118,7 +119,7 @@ func TestDecodeVsParseRuntimeHeader(t *testing.T) {
 	// A full dump whose 0x1D000 header uses an unregistered magic falls back to ProfileUnmanaged cleanly.
 	full := bytes.Repeat([]byte{0xFF}, 0x200000)
 	full[0], full[1] = 0x00, 0x40
-	unreg := RuntimeHeader{Magic: 0x12341085, Length: 0x10F340, Reserved: 0x332255FF}.Encode()
+	unreg := RuntimeHeader{Magic: 0x99991085, Length: 0x10F340, Reserved: 0x332255FF}.Encode()
 	copy(full[FullPayloadBlock3Offset:], unreg[:])
 
 	info, err := Inspect(full, "unregistered-full.bin")
