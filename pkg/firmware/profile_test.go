@@ -3,7 +3,9 @@ package firmware
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"testing"
@@ -53,6 +55,15 @@ func TestProfileCapabilitySegregation(t *testing.T) {
 	if _, ok := oem.(UpdateSeeder); !ok {
 		t.Fatal("oemProfile must implement UpdateSeeder")
 	}
+	if _, ok := oem.(FlashProvisioner); !ok {
+		t.Fatal("oemProfile must implement FlashProvisioner")
+	}
+	if _, ok := oem.(BoardResolver); !ok {
+		t.Fatal("oemProfile must implement BoardResolver")
+	}
+	if _, ok := oem.(LiveIPReader); !ok {
+		t.Fatal("oemProfile must implement LiveIPReader")
+	}
 
 	for _, p := range []Profile{rtlPlaygroundProfile{}, unmanagedProfile{}} {
 		if _, ok := any(p).(HeaderMatcher); ok {
@@ -60,6 +71,15 @@ func TestProfileCapabilitySegregation(t *testing.T) {
 		}
 		if _, ok := any(p).(UpdateSeeder); ok {
 			t.Errorf("%T should not implement UpdateSeeder", p)
+		}
+		if _, ok := any(p).(FlashProvisioner); ok {
+			t.Errorf("%T should not implement FlashProvisioner", p)
+		}
+		if _, ok := any(p).(BoardResolver); ok {
+			t.Errorf("%T should not implement BoardResolver", p)
+		}
+		if _, ok := any(p).(LiveIPReader); ok {
+			t.Errorf("%T should not implement LiveIPReader", p)
 		}
 	}
 }
@@ -244,4 +264,116 @@ func TestNon0x3412HeaderPrefixDiagnostics(t *testing.T) {
 			t.Fatalf("err = %v, want unrecognized image magic 0xfeca", err)
 		}
 	})
+}
+
+func TestProvisionFlash(t *testing.T) {
+	allFF := bytes.Repeat([]byte{0xFF}, 1024)
+	for _, tc := range []struct {
+		name    string
+		info    ImageInfo
+		wantUID [8]byte
+		algo    OTPAlgo
+		hexOTP  bool
+	}{
+		{name: "unmanaged", info: ImageInfo{Profile: ProfileUnmanaged}, wantUID: DefaultUIDV1},
+		{name: "unmanaged_with_otp", info: ImageInfo{Profile: ProfileUnmanaged, OTPAlgo: OTPAlgoV2_1}, wantUID: DefaultUIDV2, algo: OTPAlgoV2_1, hexOTP: true},
+		{name: "rtlplayground", info: ImageInfo{Profile: ProfileRTLPlayground}, wantUID: DefaultUIDV1},
+		{name: "rtlplayground_with_otp", info: ImageInfo{Profile: ProfileRTLPlayground, OTPAlgo: OTPAlgoV1_1}, wantUID: DefaultUIDV1, algo: OTPAlgoV1_1},
+		{name: "oem_v1_2", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV1_2}, wantUID: DefaultUIDV1, algo: OTPAlgoV1_2},
+		{name: "oem_v2_1", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV2_1}, wantUID: DefaultUIDV2, algo: OTPAlgoV2_1, hexOTP: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte{0x00, 0x40, 0x80, 0xFE}
+			img, err := ProvisionFlash(raw, tc.info)
+			if err != nil {
+				t.Fatalf("ProvisionFlash: %v", err)
+			}
+			img.Data[0] = 0xAA
+			if raw[0] != 0x00 {
+				t.Fatal("ProvisionFlash aliased input slice")
+			}
+			if img.UID != tc.wantUID {
+				t.Fatalf("UID = %x, want %x", img.UID, tc.wantUID)
+			}
+			var wantOTP [1024]byte
+			copy(wantOTP[:], allFF)
+			if tc.algo != OTPAlgoNone {
+				otpBytes, err := GenerateOTP(tc.algo, tc.wantUID)
+				if err != nil {
+					t.Fatalf("GenerateOTP: %v", err)
+				}
+				if tc.hexOTP {
+					hex.Encode(wantOTP[:64], otpBytes)
+				} else {
+					copy(wantOTP[:], otpBytes)
+				}
+			}
+			if img.OTP != wantOTP {
+				t.Fatalf("OTP mismatch: got %x want %x", img.OTP[:80], wantOTP[:80])
+			}
+		})
+	}
+}
+
+func TestResolveBoard(t *testing.T) {
+	spec, ok := ResolveBoard(ImageInfo{BoardName: "MyBoard", BoardPortMap: []uint8{1, 2, 3}})
+	if !ok || spec.Name != "MyBoard" || !slices.Equal(spec.FrontToChip, []uint8{1, 2, 3}) {
+		t.Fatalf("BoardPortMap = (%+v, %v)", spec, ok)
+	}
+
+	spec, ok = ResolveBoard(ImageInfo{Profile: ProfileRealtekOEM, Header: &RuntimeHeader{PayloadSum: 0x04889A82}})
+	if !ok || spec.Name != "4GT+2XGT" || !slices.Equal(spec.FrontToChip, []uint8{4, 5, 6, 7, 3, 8}) {
+		t.Fatalf("OEM Horaco = (%+v, %v)", spec, ok)
+	}
+
+	spec, ok = ResolveBoard(ImageInfo{Profile: ProfileRealtekOEM, SerialPassword: "Hs2021cfgmg"})
+	if !ok || spec.Name != "4GT+2SFP" {
+		t.Fatalf("OEM Hasivo = (%+v, %v)", spec, ok)
+	}
+
+	if _, ok := ResolveBoard(ImageInfo{Profile: ProfileUnmanaged, ExpectedChipID: 0x83720000}); ok {
+		t.Fatal("ResolveBoard returned true for unmanaged profile, want false")
+	}
+}
+
+func TestOverrideMACAndReadLiveIP(t *testing.T) {
+	newMAC := net.HardwareAddr{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
+
+	if _, _, err := OverrideMAC([]byte{0x00, 0x40}, ImageInfo{Kind: ImageKindFullUnmanaged}, newMAC); err == nil {
+		t.Fatal("OverrideMAC succeeded on unmanaged image")
+	}
+	if _, _, err := OverrideMAC([]byte{0x00, 0x40}, ImageInfo{Kind: ImageKindFullRTLPlayground}, newMAC); err == nil {
+		t.Fatal("OverrideMAC succeeded on RTLPlayground image without MACOffset")
+	}
+
+	update := makeDeterministicSyntheticOEMUpdate(t)
+	updInfo, err := Inspect(update, "update.bin")
+	if err != nil {
+		t.Fatalf("Inspect(update): %v", err)
+	}
+	patched, patchedInfo, err := OverrideMAC(update, updInfo, newMAC)
+	if err != nil {
+		t.Fatalf("OverrideMAC(update): %v", err)
+	}
+	if len(patched) != 0x200000 || patchedInfo.Path != "update.bin" || !bytes.Equal(patchedInfo.MAC, newMAC) || !patchedInfo.ChecksumValid {
+		t.Fatalf("OverrideMAC(update) = len %#X info=%+v", len(patched), patchedInfo)
+	}
+
+	// ReadLiveIP reads OEM XDATA/flash and returns false for profiles without LiveIPReader.
+	xdata := make([]byte, 64)
+	binary.BigEndian.PutUint32(xdata[8:], ConfigMagic)
+	xdata[12] = 1 // DHCP pending, IP 0.0.0.0
+	if _, dhcpPending, ok := ReadLiveIP(patchedInfo, xdata, patched); ok || !dhcpPending {
+		t.Fatalf("ReadLiveIP pending = (%v, %v), want (dhcpPending=true, ok=false)", dhcpPending, ok)
+	}
+	copy(xdata[13:17], []byte{10, 20, 30, 40})
+	if ip, dhcpPending, ok := ReadLiveIP(patchedInfo, xdata, patched); !ok || dhcpPending || ip != ([4]byte{10, 20, 30, 40}) {
+		t.Fatalf("ReadLiveIP valid = (%v, %v, %v)", ip, dhcpPending, ok)
+	}
+	if _, _, ok := ReadLiveIP(ImageInfo{Profile: ProfileUnmanaged}, xdata, patched); ok {
+		t.Fatal("ReadLiveIP returned true on ProfileUnmanaged")
+	}
+	if _, _, ok := ReadLiveIP(ImageInfo{Profile: ProfileRTLPlayground}, xdata, patched); ok {
+		t.Fatal("ReadLiveIP returned true on ProfileRTLPlayground")
+	}
 }

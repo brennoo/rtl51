@@ -1,6 +1,12 @@
 package firmware
 
-import "fmt"
+import (
+	"bytes"
+	"cmp"
+	"encoding/hex"
+	"fmt"
+	"slices"
+)
 
 // ChipFamily identifies the switch SoC silicon architecture targeted by a firmware image.
 type ChipFamily string
@@ -38,6 +44,34 @@ type HeaderMatcher interface {
 // UpdateSeeder populates profile-specific NVRAM defaults when expanding an update image.
 type UpdateSeeder interface {
 	SeedExpandedNVRAM(full []byte, info ImageInfo) error
+}
+
+// FlashImage holds an in-memory flash buffer alongside provisioned SPI NOR UID and OTP contents.
+type FlashImage struct {
+	Data []byte
+	UID  [8]byte
+	OTP  [1024]byte
+}
+
+// FlashProvisioner prepares the initial SPI NOR flash buffer, UID, and OTP security sector for a firmware image.
+type FlashProvisioner interface {
+	ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, error)
+}
+
+// BoardSpec describes a switch's front-panel to chip-port layout.
+type BoardSpec struct {
+	Name        string
+	FrontToChip []uint8
+}
+
+// BoardResolver maps a firmware image's signatures or metadata to its BoardSpec.
+type BoardResolver interface {
+	ResolveBoard(info ImageInfo) (BoardSpec, bool)
+}
+
+// LiveIPReader extracts the configured management IPv4 address from live XDATA or flash NVRAM.
+type LiveIPReader interface {
+	ReadLiveIP(xdata, flash []byte) (ip [4]byte, dhcpPending, ok bool)
 }
 
 // specificProfiles lists profiles with positive content or header signatures.
@@ -113,4 +147,109 @@ func profileByID(id ProfileID) (Profile, bool) {
 		return fallbackFullProfile, true
 	}
 	return nil, false
+}
+
+func resolveProfile(info ImageInfo) (Profile, bool) {
+	if info.Profile != ProfileUnknown {
+		return profileByID(info.Profile)
+	}
+	if info.Header != nil {
+		if p, matched, err := validateHeaderWith(specificProfiles, *info.Header); matched && err == nil {
+			return p, true
+		}
+		if info.Header.Magic == 0 && info.Header.PayloadSum != 0 {
+			return oemProfile{}, true
+		}
+	}
+	switch info.Kind {
+	case ImageKindFullManaged, ImageKindUpdate:
+		return oemProfile{}, true
+	case ImageKindFullRTLPlayground:
+		return rtlPlaygroundProfile{}, true
+	case ImageKindFullUnmanaged:
+		return unmanagedProfile{}, true
+	}
+	if info.SerialPassword != "" {
+		return oemProfile{}, true
+	}
+	return nil, false
+}
+
+func defaultFlashImage(raw []byte) FlashImage {
+	img := FlashImage{
+		Data: bytes.Clone(raw),
+		UID:  DefaultUIDV1,
+	}
+	for i := range img.OTP {
+		img.OTP[i] = 0xFF
+	}
+	return img
+}
+
+func provisionOTP(img *FlashImage, algo OTPAlgo) error {
+	v2 := false
+	switch algo {
+	case OTPAlgoV1_1, OTPAlgoV1_2:
+	case OTPAlgoV2_1, OTPAlgoV2_2:
+		img.UID = DefaultUIDV2
+		v2 = true
+	default:
+		return nil
+	}
+	otpBytes, err := GenerateOTP(algo, img.UID)
+	if err != nil {
+		return err
+	}
+	if v2 {
+		// v100.x/v200.x firmware formats the 32 encrypted bytes as 64 lowercase ASCII hex characters
+		// and compares them against the 64 bytes at offset 0 of the Security Sector (command 0x48).
+		hex.Encode(img.OTP[:64], otpBytes)
+	} else {
+		copy(img.OTP[:], otpBytes)
+	}
+	return nil
+}
+
+// ProvisionFlash clones raw and populates SPI NOR UID/OTP defaults according to the image's profile.
+func ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, error) {
+	if prof, ok := resolveProfile(info); ok {
+		if fp, ok := prof.(FlashProvisioner); ok {
+			return fp.ProvisionFlash(raw, info)
+		}
+	}
+	img := defaultFlashImage(raw)
+	if err := provisionOTP(&img, info.OTPAlgo); err != nil {
+		return FlashImage{}, err
+	}
+	return img, nil
+}
+
+// ResolveBoard returns the board port layout for info when known from image metadata or profile signatures.
+func ResolveBoard(info ImageInfo) (BoardSpec, bool) {
+	if len(info.BoardPortMap) > 0 {
+		return BoardSpec{
+			Name:        cmp.Or(info.BoardName, "rtlplayground"),
+			FrontToChip: slices.Clone(info.BoardPortMap),
+		}, true
+	}
+	if prof, ok := resolveProfile(info); ok {
+		if br, ok := prof.(BoardResolver); ok {
+			return br.ResolveBoard(info)
+		}
+	}
+	return BoardSpec{}, false
+}
+
+// ReadLiveIP inspects live 8051 XDATA or flash NVRAM to read the switch's configured IPv4 address.
+func ReadLiveIP(info ImageInfo, xdata, flash []byte) (ip [4]byte, dhcpPending, ok bool) {
+	if prof, ok := resolveProfile(info); ok {
+		if lr, ok := prof.(LiveIPReader); ok {
+			return lr.ReadLiveIP(xdata, flash)
+		}
+	}
+	return [4]byte{}, false, false
+}
+
+func validLiveIP(ip [4]byte) bool {
+	return ip[0] != 0 && ip[0] != 0xFF && ip[3] != 0 && ip[3] != 0xFF
 }

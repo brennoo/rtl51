@@ -198,3 +198,43 @@ func ExpandUpdateToFull(update []byte) ([]byte, ImageInfo, error) {
 	}
 	return full, fullInfo, nil
 }
+
+// OverrideMAC returns an in-memory copy of rawImage with its flash hardware MAC address
+// replaced by mac, leaving the input slice unmodified.
+func OverrideMAC(rawImage []byte, info ImageInfo, mac net.HardwareAddr) ([]byte, ImageInfo, error) {
+	if len(mac) == 0 {
+		return rawImage, info, nil
+	}
+	if info.Kind == ImageKindFullUnmanaged {
+		return nil, info, errors.New("MAC override is not supported on unmanaged firmware images")
+	}
+	if info.Kind == ImageKindFullRTLPlayground && info.MACOffset == 0 {
+		return nil, info, errors.New("MAC override is not supported on RTLPlayground images without a flash MAC offset")
+	}
+
+	var img []byte
+	var macOffset int
+	if info.Container == ContainerUpdate || info.Kind == ImageKindUpdate {
+		var expandedInfo ImageInfo
+		var err error
+		img, expandedInfo, err = ExpandUpdateToFull(rawImage)
+		if err != nil {
+			return nil, info, err
+		}
+		macOffset = expandedInfo.MACOffset
+	} else {
+		img = bytes.Clone(rawImage)
+		macOffset = info.MACOffset
+	}
+	if macOffset == 0 {
+		macOffset = ConfigMACOffset
+	}
+	if err := PatchMACAt(img, macOffset, mac); err != nil {
+		return nil, info, err
+	}
+	newInfo, err := Inspect(img, info.Path)
+	if err != nil {
+		return nil, info, err
+	}
+	return img, newInfo, nil
+}

@@ -206,7 +206,7 @@ func cmdBoot(args []string) {
 		fmt.Fprintf(os.Stderr, "Error loading firmware: %v\n", err)
 		os.Exit(1)
 	}
-	raw, info, err = rtl837x.OverrideMAC(raw, info, overrideMAC)
+	raw, info, err = firmware.OverrideMAC(raw, info, overrideMAC)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error applying -mac: %v\n", err)
 		os.Exit(1)

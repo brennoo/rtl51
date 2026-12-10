@@ -2,8 +2,6 @@ package rtl837x
 
 import (
 	"bytes"
-	"encoding/binary"
-	"errors"
 	"io"
 	"net"
 	"sync"
@@ -50,7 +48,7 @@ type SoC struct {
 
 // NewSoC initializes a complete RTL837x switch SoC from a raw firmware image slice.
 func NewSoC(rawImage []byte, info firmware.ImageInfo, serialOut io.Writer) (*SoC, error) {
-	if info.Kind == firmware.ImageKindUpdate {
+	if info.Container == firmware.ContainerUpdate || info.Kind == firmware.ImageKindUpdate {
 		expanded, expandedInfo, err := firmware.ExpandUpdateToFull(rawImage)
 		if err != nil {
 			return nil, err
@@ -60,10 +58,11 @@ func NewSoC(rawImage []byte, info firmware.ImageInfo, serialOut io.Writer) (*SoC
 		info = expandedInfo
 	}
 
-	flashCtrl, err := NewFlashController(rawImage, info)
+	flashImg, err := firmware.ProvisionFlash(rawImage, info)
 	if err != nil {
 		return nil, err
 	}
+	flashCtrl := soc.NewFlashControllerFromImage(flashImg)
 
 	// Choose chip ID detected from the firmware image (0x83730000 or 0x83720000).
 	asic := NewASIC(info.ExpectedChipID)
@@ -196,79 +195,11 @@ func (s *SoC) StepBatch(n int) {
 func (s *SoC) ReadConfigIP() (ip [4]byte, dhcpPending bool, ok bool) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-
-	magic := []byte{0x23, 0x79, 0x23, 0x79}
-	foundInXDATA := false
-	for rem := s.CPU.XDATA[:]; len(rem) >= 9; {
-		idx := bytes.Index(rem, magic)
-		if idx < 0 || idx+9 > len(rem) {
-			break
-		}
-		foundInXDATA = true
-		ipBytes := [4]byte{rem[idx+5], rem[idx+6], rem[idx+7], rem[idx+8]}
-		if ipBytes == [4]byte{0, 0, 0, 0} {
-			dhcpPending = true
-		} else if validConfigIP(ipBytes) {
-			return ipBytes, false, true
-		}
-		rem = rem[idx+len(magic):]
-	}
-	if foundInXDATA {
-		return [4]byte{}, dhcpPending, false
-	}
-
-	if len(s.Flash.Data) >= firmware.ConfigUserIPOffset+4 &&
-		binary.BigEndian.Uint32(s.Flash.Data[firmware.ConfigUserOffset:firmware.ConfigUserOffset+4]) == firmware.ConfigMagic {
-		ipBytes := [4]byte{
-			s.Flash.Data[firmware.ConfigUserIPOffset],
-			s.Flash.Data[firmware.ConfigUserIPOffset+1],
-			s.Flash.Data[firmware.ConfigUserIPOffset+2],
-			s.Flash.Data[firmware.ConfigUserIPOffset+3],
-		}
-		if validConfigIP(ipBytes) {
-			return ipBytes, false, true
-		}
-	}
-	return [4]byte{}, false, false
+	return firmware.ReadLiveIP(s.Info, s.CPU.XDATA[:], s.Flash.Data)
 }
 
 // OverrideMAC returns an in-memory copy of rawImage with its flash hardware MAC address
 // replaced by mac, leaving the input slice unmodified.
 func OverrideMAC(rawImage []byte, info firmware.ImageInfo, mac net.HardwareAddr) ([]byte, firmware.ImageInfo, error) {
-	if len(mac) == 0 {
-		return rawImage, info, nil
-	}
-	if info.Kind == firmware.ImageKindFullUnmanaged {
-		return nil, info, errors.New("MAC override is not supported on unmanaged firmware images")
-	}
-	if info.Kind == firmware.ImageKindFullRTLPlayground && info.MACOffset == 0 {
-		return nil, info, errors.New("MAC override is not supported on RTLPlayground images without a flash MAC offset")
-	}
-
-	var img []byte
-	var err error
-	macOffset := firmware.ConfigMACOffset
-	if info.Kind == firmware.ImageKindUpdate {
-		img, _, err = firmware.ExpandUpdateToFull(rawImage)
-		if err != nil {
-			return nil, info, err
-		}
-	} else {
-		img = bytes.Clone(rawImage)
-		if info.MACOffset > 0 {
-			macOffset = info.MACOffset
-		}
-	}
-	if err := firmware.PatchMACAt(img, macOffset, mac); err != nil {
-		return nil, info, err
-	}
-	newInfo, err := firmware.Inspect(img, info.Path)
-	if err != nil {
-		return nil, info, err
-	}
-	return img, newInfo, nil
-}
-
-func validConfigIP(ip [4]byte) bool {
-	return ip[0] != 0 && ip[0] != 0xFF && ip[3] != 0 && ip[3] != 0xFF
+	return firmware.OverrideMAC(rawImage, info, mac)
 }

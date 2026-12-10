@@ -1,9 +1,7 @@
 package soc
 
 import (
-	"bytes"
 	"encoding/binary"
-	"encoding/hex"
 	"log"
 
 	"github.com/brennoo/rtl51/pkg/firmware"
@@ -61,37 +59,23 @@ type FlashController struct {
 	unhandled map[[3]byte]bool // unmodelled commands already logged
 }
 
+// NewFlashControllerFromImage creates a copy-on-write FlashController taking ownership of img.Data
+// (callers passing raw slices without firmware.ProvisionFlash must clone img.Data first if aliasing is undesired).
+func NewFlashControllerFromImage(img firmware.FlashImage) *FlashController {
+	return &FlashController{
+		Data: img.Data,
+		UID:  img.UID,
+		OTP:  img.OTP,
+	}
+}
+
 // NewFlashController creates an in-memory copy-on-write FlashController and pre-populates the UID and OTP Security Sector.
 func NewFlashController(rawImage []byte, info firmware.ImageInfo) (*FlashController, error) {
-	fc := &FlashController{
-		Data: bytes.Clone(rawImage),
-	}
-	for i := range fc.OTP {
-		fc.OTP[i] = 0xFF
-	}
-
-	fc.UID = firmware.DefaultUIDV1
-	v2 := false
-	switch info.OTPAlgo {
-	case firmware.OTPAlgoV1_1, firmware.OTPAlgoV1_2:
-	case firmware.OTPAlgoV2_1, firmware.OTPAlgoV2_2:
-		fc.UID = firmware.DefaultUIDV2
-		v2 = true
-	default:
-		return fc, nil
-	}
-	otpBytes, err := firmware.GenerateOTP(info.OTPAlgo, fc.UID)
+	img, err := firmware.ProvisionFlash(rawImage, info)
 	if err != nil {
 		return nil, err
 	}
-	if v2 {
-		// v100.x/v200.x firmware formats the 32 encrypted bytes as 64 lowercase ASCII hex characters
-		// and compares them against the 64 bytes at offset 0 of the Security Sector (command 0x48).
-		hex.Encode(fc.OTP[:64], otpBytes)
-	} else {
-		copy(fc.OTP[:], otpBytes)
-	}
-	return fc, nil
+	return NewFlashControllerFromImage(img), nil
 }
 
 // Reset clears volatile SPI flash controller state while preserving flash contents, UID, and OTP.
