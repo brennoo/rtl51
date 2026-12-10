@@ -317,12 +317,16 @@ var forbiddenVendorInts = map[uint64]bool{
 	0x1FC0A5:   true,
 	0x1FC0A6:   true,
 	0x1FD000:   true,
+	0x1FD040:   true,
+	0x1FD080:   true,
 	0x1FD0BF:   true,
+	0x1FD0C0:   true,
 	0x1FE000:   true,
 	0x1FE005:   true,
 	0x1FF000:   true,
 	0x1FF005:   true,
 	0x12341000: true,
+	0x31415352: true,
 	0x50451000: true,
 	0x332256FF: true,
 	0x0477CC16: true,
@@ -339,6 +343,11 @@ var forbiddenVendorStrings = []string{
 	"Lx+2035&asp",
 	"PUBLICKEYBLOB",
 	"RSA1",
+	"BgIA",
+	"TL-SG105E",
+	"TL-SG108E",
+	"TL-SG108PE",
+	"SG108PE",
 }
 
 var forbiddenFirmwareSelectors = map[string]bool{
@@ -500,8 +509,12 @@ import fw "github.com/brennoo/rtl51/pkg/firmware"
 const magic = 0x23792379
 const sigOff = 0x1FC026
 const modelOff = 0x1FD000
+const hwVerOff = 0x1FD040
+const rsaLE = 0x31415352
 const pass = "Hs2021cfgmg"
 const keyMagic = "RSA1"
+const keyB64Prefix = "BgIA"
+const tplinkModel = "TL-SG108E"
 func f() {
 	_, _ = fw.GenerateOTP(0, [8]byte{})
 	_ = fw.ConfigMACOffset
@@ -513,7 +526,7 @@ func f() {
 		t.Fatalf("ParseFile: %v", err)
 	}
 	got := strings.Join(scanVendorPurityFile(fset, f), "\n")
-	for _, want := range []string{"0x23792379", "0x1FC026", "0x1FD000", "Hs2021cfgmg", "RSA1", "fw.GenerateOTP", "fw.ConfigMACOffset"} {
+	for _, want := range []string{"0x23792379", "0x1FC026", "0x1FD000", "0x1FD040", "0x31415352", "Hs2021cfgmg", "RSA1", "BgIA", "TL-SG108E", "fw.GenerateOTP", "fw.ConfigMACOffset"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("scanner missed %q in:\n%s", want, got)
 		}

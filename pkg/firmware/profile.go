@@ -81,6 +81,7 @@ type LiveIPReader interface {
 // Match evaluation is order-independent: overlapping matches fail loudly as ambiguous.
 var specificProfiles = []Profile{
 	oemProfile{},
+	tplinkProfile{},
 	rtlPlaygroundProfile{},
 }
 
@@ -258,4 +259,47 @@ func ReadLiveIP(info ImageInfo, xdata, flash []byte) (ip [4]byte, dhcpPending, o
 
 func validLiveIP(ip [4]byte) bool {
 	return ip[0] != 0 && ip[0] != 0xFF && ip[3] != 0 && ip[3] != 0xFF
+}
+
+func scanLiveIP(magicBytes [4]byte, requireDHCPFlag bool, xdata, flash []byte, flashConfigOff int) (ip [4]byte, dhcpPending, ok bool) {
+	foundInXDATA := false
+	for rem := xdata; len(rem) >= 9; {
+		_, after, found := bytes.Cut(rem, magicBytes[:])
+		if !found || len(after) < 5 {
+			break
+		}
+		foundInXDATA = true
+		ipBytes := [4]byte{after[1], after[2], after[3], after[4]}
+		if ipBytes == [4]byte{0, 0, 0, 0} {
+			if !requireDHCPFlag || after[0] == 1 {
+				dhcpPending = true
+			}
+		} else if validLiveIP(ipBytes) {
+			return ipBytes, false, true
+		}
+		rem = after
+	}
+	if foundInXDATA {
+		return [4]byte{}, dhcpPending, false
+	}
+	return readFlashConfigIP(magicBytes, flash, flashConfigOff, requireDHCPFlag, false)
+}
+
+func readFlashConfigIP(magicBytes [4]byte, flash []byte, flashConfigOff int, requireDHCPFlag, requireStaticDHCP bool) (ip [4]byte, dhcpPending, ok bool) {
+	if len(flash) < flashConfigOff+9 ||
+		!bytes.Equal(flash[flashConfigOff:flashConfigOff+4], magicBytes[:]) {
+		return [4]byte{}, false, false
+	}
+	dhcpFlag := flash[flashConfigOff+4]
+	ipBytes := [4]byte(flash[flashConfigOff+5 : flashConfigOff+9])
+	if ipBytes == [4]byte{0, 0, 0, 0} && requireDHCPFlag && dhcpFlag == 1 {
+		return [4]byte{}, true, false
+	}
+	if requireStaticDHCP && dhcpFlag != 0 {
+		return [4]byte{}, false, false
+	}
+	if validLiveIP(ipBytes) {
+		return ipBytes, false, true
+	}
+	return [4]byte{}, false, false
 }

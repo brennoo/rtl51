@@ -36,7 +36,7 @@ func (oemProfile) ValidateHeader(h RuntimeHeader) (bool, error) {
 		}
 		return true, nil
 	}
-	if h.Magic>>16 == HeaderMagic>>16 {
+	if h.Magic>>16 == HeaderMagic>>16 && h.Magic&0xFFFFF000 != tplinkMagicNonPoEPrefix {
 		return true, fmt.Errorf("invalid header magic: 0x%08x (expected 0x%08x)", h.Magic, HeaderMagic)
 	}
 	return false, nil
@@ -115,39 +115,7 @@ func (oemProfile) ResolveBoard(info ImageInfo) (BoardSpec, bool) {
 }
 
 func (oemProfile) ReadLiveIP(xdata, flash []byte) (ip [4]byte, dhcpPending, ok bool) {
-	magic := []byte{0x23, 0x79, 0x23, 0x79}
-	foundInXDATA := false
-	for rem := xdata; len(rem) >= 9; {
-		_, after, found := bytes.Cut(rem, magic)
-		if !found || len(after) < 5 {
-			break
-		}
-		foundInXDATA = true
-		ipBytes := [4]byte{after[1], after[2], after[3], after[4]}
-		if ipBytes == [4]byte{0, 0, 0, 0} {
-			dhcpPending = true
-		} else if validLiveIP(ipBytes) {
-			return ipBytes, false, true
-		}
-		rem = after
-	}
-	if foundInXDATA {
-		return [4]byte{}, dhcpPending, false
-	}
-
-	if len(flash) >= ConfigUserIPOffset+4 &&
-		binary.BigEndian.Uint32(flash[ConfigUserOffset:ConfigUserOffset+4]) == ConfigMagic {
-		ipBytes := [4]byte{
-			flash[ConfigUserIPOffset],
-			flash[ConfigUserIPOffset+1],
-			flash[ConfigUserIPOffset+2],
-			flash[ConfigUserIPOffset+3],
-		}
-		if validLiveIP(ipBytes) {
-			return ipBytes, false, true
-		}
-	}
-	return [4]byte{}, false, false
+	return scanLiveIP([4]byte{0x23, 0x79, 0x23, 0x79}, false, xdata, flash, ConfigUserOffset)
 }
 
 func detectOTPAlgo(data []byte) OTPAlgo {
