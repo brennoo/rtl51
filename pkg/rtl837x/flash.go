@@ -39,6 +39,7 @@ const (
 	SPICmdReadSecReg   = soc.SPICmdReadSecReg
 	SPICmdReadUniqueID = soc.SPICmdReadUniqueID
 	SPICmdBlockErase32 = soc.SPICmdBlockErase32
+	SPICmdReadSFDP     = soc.SPICmdReadSFDP
 	SPICmdChipErase    = soc.SPICmdChipErase
 	SPICmdReadJEDECID  = soc.SPICmdReadJEDECID
 	SPICmdFastReadDIO  = soc.SPICmdFastReadDIO

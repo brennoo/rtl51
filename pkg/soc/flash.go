@@ -42,6 +42,7 @@ const (
 	SPICmdReadSecReg   byte = 0x48
 	SPICmdReadUniqueID byte = 0x4B
 	SPICmdBlockErase32 byte = 0x52
+	SPICmdReadSFDP     byte = 0x5A
 	SPICmdChipErase    byte = 0x60
 	SPICmdReadJEDECID  byte = 0x9F
 	SPICmdFastReadDIO  byte = 0xBB
@@ -55,6 +56,8 @@ type FlashController struct {
 	Data      []byte
 	UID       [8]byte
 	OTP       [1024]byte
+	JEDECID   *[3]byte
+	SFDP      [256]byte
 	StatusReg byte
 	unhandled map[[3]byte]bool // unmodelled commands already logged
 }
@@ -62,10 +65,16 @@ type FlashController struct {
 // NewFlashControllerFromImage creates a copy-on-write FlashController taking ownership of img.Data
 // (callers passing raw slices without firmware.ProvisionFlash must clone img.Data first if aliasing is undesired).
 func NewFlashControllerFromImage(img firmware.FlashImage) *FlashController {
+	var jedecID *[3]byte
+	if img.JEDECID != nil {
+		jedecID = new(*img.JEDECID)
+	}
 	return &FlashController{
-		Data: img.Data,
-		UID:  img.UID,
-		OTP:  img.OTP,
+		Data:    img.Data,
+		UID:     img.UID,
+		OTP:     img.OTP,
+		JEDECID: jedecID,
+		SFDP:    img.SFDP,
 	}
 }
 
@@ -78,7 +87,7 @@ func NewFlashController(rawImage []byte, info firmware.ImageInfo) (*FlashControl
 	return NewFlashControllerFromImage(img), nil
 }
 
-// Reset clears volatile SPI flash controller state while preserving flash contents, UID, and OTP.
+// Reset clears volatile SPI flash controller state while preserving flash contents, UID, OTP, JEDEC ID, and SFDP.
 func (fc *FlashController) Reset() {
 	fc.StatusReg = 0
 }
@@ -225,13 +234,17 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 
 		case SPICmdReadSecReg:
 			var out [4]byte
-			for i := range 4 {
-				idx := (int(addr) + i) & 0x3FF
-				out[i] = fc.OTP[idx]
-			}
+			readWrapped(fc.OTP[:], addr, out[:])
 			fc.setData32(cpu, out)
 
+		case SPICmdReadSFDP:
+			fc.setData32(cpu, fc.readSFDP(addr, cpu.RawSFR(SFR_FLASH_DUMMYCYCLES)))
+
 		case SPICmdReadJEDECID:
+			if fc.JEDECID != nil {
+				fc.setData32(cpu, [4]byte{fc.JEDECID[0], fc.JEDECID[1], fc.JEDECID[2], 0x00})
+				break
+			}
 			// Winbond W25Q16JV (0xEF 0x40 0x15 for 2MB, 0x16 for 4MB, 0x13 for 512KB)
 			capCode := byte(0x15)
 			switch len(fc.Data) {
@@ -255,6 +268,45 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 			fc.setData32(cpu, out)
 		}
 	}
+}
+
+// readWrapped copies len(dst) bytes from power-of-two buffer buf starting at addr with wraparound.
+func readWrapped(buf []byte, addr uint32, dst []byte) {
+	mask := len(buf) - 1
+	for i := range dst {
+		dst[i] = buf[(int(addr)+i)&mask]
+	}
+}
+
+// readSFDP reads 4 bytes from the 256-byte SFDP parameter table, honoring JESD216's standard 8-dummy-cycle alignment.
+func (fc *FlashController) readSFDP(addr uint32, dummyCycles byte) [4]byte {
+	var val uint32
+	switch {
+	case dummyCycles == 8:
+		var out [4]byte
+		readWrapped(fc.SFDP[:], addr, out[:])
+		return out
+	case dummyCycles < 8:
+		var b [4]byte
+		readWrapped(fc.SFDP[:], addr, b[:])
+		padBits := uint(8 - dummyCycles)
+		val = (^uint32(0) << (32 - padBits)) | (binary.BigEndian.Uint32(b[:]) >> padBits)
+	default:
+		skipBits := uint(dummyCycles - 8)
+		byteSkip := uint32(skipBits / 8)
+		bitSkip := skipBits % 8
+		var b [5]byte
+		readWrapped(fc.SFDP[:], addr+byteSkip, b[:])
+		w := uint64(b[0])<<32 |
+			uint64(b[1])<<24 |
+			uint64(b[2])<<16 |
+			uint64(b[3])<<8 |
+			uint64(b[4])
+		val = uint32((w << bitSkip) >> 8)
+	}
+	var out [4]byte
+	binary.BigEndian.PutUint32(out[:], val)
+	return out
 }
 
 // erase sets n bytes from base to 0xFF, clipped to the flash size. It needs Write Enable and clears it.

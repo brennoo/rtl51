@@ -91,9 +91,12 @@ Like the standard 8051, the DW8051 separates memory into distinct address spaces
   - Bit addresses `0x80`–`0xFF` address bits `0`–`7` of **direct SFRs whose byte address ends in `0h` or `8h`** (`sfrAddr = bitAddr & 0xF8`, `bit = bitAddr & 7`), namely `0x80`, `0x88` (`TCON`), `0x90`, `0x98` (`SCON0`), `0xA0`, `0xA8` (`IE`), `0xB0`, `0xB8` (`IP`), `0xC0` (`SCON1`), `0xC8` (`T2CON`), `0xD0` (`PSW`), `0xD8` (`EICON`), `0xE0` (`ACC`), `0xE8` (`EIE`), `0xF0` (`B`), and `0xF8` (`EIP`).
   - External SFR peripherals mapped at `0x80`, `0x90`, `0xA0`, or `0xB0` automatically participate in bit-read (`JB`, `JNB`, `MOV C, bit`, `ANL`/`ORL C, [/]bit`) and bit read-modify-write (`SETB`, `CLR`, `CPL`, `JBC`, `MOV bit, C`) instructions.
 
-### Applicability to RTL837x
+### Applicability to RTL837x & SPI Flash Controller
 
 - **Confirmed:** Realtek attaches all SoC management controllers—SPI flash (`0x80`, `0x9A`–`0x9E`, `0xA9`–`0xAF`, `0xB1`–`0xB2`, `0xBC`), code bank selector and hardware bank stack (`0x96`, `0xBB`), SerDes/switchcore indirect access (`0x93`–`0x94`, `0xA0`–`0xA7`), NIC ring DMA (`0xB3`–`0xB7`), and SMI/MDIO (`0xC2`–`0xC5`)—to the DW8051 external SFR bus, including bit-addressable `SFR_FLASH_EXEC` at `0x80` (`SETB 0x82` triggers flash execution; `JB 0x80, $` polls busy) and `SFR_EXEC_GO` at `0xA0`.
+- **SPI NOR JEDEC ID (`0x9F`) & SFDP (`0x5A`):**
+  - `SPICmdReadJEDECID` (`0x9F`, confirmed by `rtlplayground_v0_1_alpha_4c_2s.bin@0x26af: 75 b1 9f 75 9d 00 75 9e 13`, `PC = 0x26AD`) returns `*FlashController.JEDECID` when non-`nil` (including an explicit all-zero `[3]byte{}`), or defaults to Winbond W25Q (`0xEF 0x40 0x13|0x15|0x16` for 512 KB / 2 MB / 4 MB) when `JEDECID` is `nil`.
+  - `SPICmdReadSFDP` (`0x5A`) reads 4 bytes from the 256-byte `SFDP` parameter table (`& 0xFF`), aligned to JEDEC JESD216's 8 dummy cycles when `SFR_FLASH_DUMMYCYCLES` (`0x9D`) `== 0x08` and shifting earlier idle `0xFF` bits or skipping trailing bits when `DUMMYCYCLES != 8` (**Inferred** from SPI MISO wire shifting, matching the hardware controller's `DUMMYCYCLES` bit-shift behavior observed for `0x4B`).
 
 ### Implementation
 
@@ -108,6 +111,7 @@ On RTL837x, `AttachRegBus32` dispatches 32-bit switchcore registers (`0xA4..0xA7
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestBitOperationsAndSFRHook`, `TestOpcodeTable` (`JB_taken`, `JNB_taken`, `JBC_clears_bit` on `IRAM` bit `0x00`), `TestJBCAndCPLBitWithSFRHooks` (verifies `JBC` `0x10` and `CPL bit` `0xB2` on SFRs with both read and write hooks attached).
   - [`pkg/soc/regbus_test.go`](../../pkg/soc/regbus_test.go) — `TestAttachRegBus32` and `TestAttachSplitRegBus16` (32-bit R/W, SDS/SMI staging preservation, and split 16-bit read/write isolation including `SETB 0xA0`).
+  - [`pkg/soc/flash_test.go`](../../pkg/soc/flash_test.go) — `TestFlashJEDECIDDefaultAndCustom` and `TestFlashReadSFDP` (size-based Winbond W25Q defaults, custom `JEDECID`, `0x5A` SFDP reads across `DUMMYCYCLES` shifts, and reset persistence).
 - Needed: None.
 
 ### References
