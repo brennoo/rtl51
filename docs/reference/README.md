@@ -1,6 +1,6 @@
 # DW8051 & RTL837x Hardware Reference
 
-This directory provides concise, source-linked hardware documentation for the Synopsys DesignWare DW8051 microcontroller core and its integration inside Realtek RTL8372 / RTL8372N / RTL8373 switch SoCs as modeled by `rtl51`.
+This directory provides concise, source-linked hardware documentation for the Synopsys DesignWare DW8051 microcontroller core and its integration inside Realtek RTL8372 / RTL8372N / RTL8373 and RTL8367C / RTL8370B switch SoCs as modeled by `rtl51`.
 
 ## Agent and Contributor Guidance
 
@@ -36,6 +36,7 @@ When researching or reviewing hardware behavior, resolve conflicts using this pr
 | Document | Scope | Status |
 | :--- | :--- | :--- |
 | [`rtl837x-core-configuration.md`](rtl837x-core-configuration.md) | RTL837x DW8051 parameter matrix, custom SFR map, `Reg 0x6040` clock modes, and confidence ratings | Reviewed against databook; hardware evidence partial |
+| [`rtl8367n-core-configuration.md`](rtl8367n-core-configuration.md) | RTL8367C / RTL8370B split 16-bit SFR bus, core registers, clock strap, and GPHY OCP bridge | Public SDK/driver inferred; unprobed on silicon |
 | [`dw8051-architecture.md`](dw8051-architecture.md) | 4-clock CPU cycle model, opcode cycle counts, dual `DPTR`, `PCON` Idle/Stop modes, reset, and `Step()` accounting | Reviewed against databook; hardware evidence partial |
 | [`dw8051-timers.md`](dw8051-timers.md) | Timers 0/1 modes 0–3, `CKCON` rate selection, Timer 2 modes, baud-rate clock generation, and checked formulas | Reviewed against databook; hardware evidence partial |
 | [`dw8051-interrupts.md`](dw8051-interrupts.md) | Standard vs. extended interrupt unit, priority arbitration, flag clearing, `RETI`/`IE`/`IP` latency, and pin limitations | Reviewed against databook; hardware evidence partial |
