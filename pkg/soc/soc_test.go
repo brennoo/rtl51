@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/brennoo/rtl51/pkg/firmware"
 )
 
 func TestParsePortSpeedAndString(t *testing.T) {
@@ -257,4 +259,20 @@ func TestParseEthernet(t *testing.T) {
 			t.Fatal("17-byte 802.1Q frame parsed cleanly, want ok=false")
 		}
 	})
+}
+
+func TestNewFlashControllerFromImageOwnership(t *testing.T) {
+	raw := []byte{0x00, 0x40, 0x80, 0xFE}
+	img, err := firmware.ProvisionFlash(raw, firmware.ImageInfo{Profile: firmware.ProfileUnmanaged})
+	if err != nil {
+		t.Fatalf("ProvisionFlash: %v", err)
+	}
+	fc := NewFlashControllerFromImage(img)
+	if &fc.Data[0] != &img.Data[0] {
+		t.Fatal("NewFlashControllerFromImage re-copied img.Data instead of taking ownership")
+	}
+	fc.Data[0] = 0xAA
+	if raw[0] != 0x00 {
+		t.Fatal("mutating FlashController.Data affected caller raw slice")
+	}
 }

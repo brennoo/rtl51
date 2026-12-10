@@ -5,7 +5,23 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"slices"
 )
+
+// Known RTL837x board port-map layouts shared by OEM board resolution and silicon board defaults.
+var (
+	BoardSpec8GT1SFP = BoardSpec{Name: "8GT+1SFP", FrontToChip: []uint8{0, 1, 2, 3, 4, 5, 6, 7, 8}}
+	BoardSpec4GT2SFP = BoardSpec{Name: "4GT+2SFP", FrontToChip: []uint8{4, 5, 6, 7, 8, 3}}
+	BoardSpec4GT2XGT = BoardSpec{Name: "4GT+2XGT", FrontToChip: []uint8{4, 5, 6, 7, 3, 8}}
+	BoardSpec5GT     = BoardSpec{Name: "5GT", FrontToChip: []uint8{4, 5, 6, 7, 3}}
+)
+
+func (s BoardSpec) clone() BoardSpec {
+	return BoardSpec{
+		Name:        s.Name,
+		FrontToChip: slices.Clone(s.FrontToChip),
+	}
+}
 
 type oemProfile struct{}
 
@@ -69,6 +85,69 @@ func (oemProfile) SeedExpandedNVRAM(full []byte, _ ImageInfo) error {
 	copy(full[ConfigMACOffset:ConfigMACOffset+6], []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF})
 	copy(full[ConfigHSPSEOffset:ConfigHSPSEOffset+9], []byte{0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x64})
 	return nil
+}
+
+func (oemProfile) ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, error) {
+	img := defaultFlashImage(raw)
+	if err := provisionOTP(&img, info.OTPAlgo); err != nil {
+		return FlashImage{}, err
+	}
+	return img, nil
+}
+
+func (oemProfile) ResolveBoard(info ImageInfo) (BoardSpec, bool) {
+	if info.Header != nil {
+		switch info.Header.PayloadSum {
+		case 0x0477CC16: // Hasivo PoE
+			return BoardSpec4GT2SFP.clone(), true
+		case 0x04889A82: // Horaco ZX310S-4T2XH v200.2.5
+			return BoardSpec4GT2XGT.clone(), true
+		case 0x03D09468: // SWTG115AS v2.0
+			return BoardSpec5GT.clone(), true
+		case 0x041DC260, 0x04516487, 0x037BF5AD: // SWTG118AS v2.0, SWTG018AS v2.0.1, Sirivision S25G2109F
+			return BoardSpec8GT1SFP.clone(), true
+		}
+	}
+	if info.SerialPassword == "Hs2021cfgmg" {
+		return BoardSpec4GT2SFP.clone(), true
+	}
+	return BoardSpec{}, false
+}
+
+func (oemProfile) ReadLiveIP(xdata, flash []byte) (ip [4]byte, dhcpPending, ok bool) {
+	magic := []byte{0x23, 0x79, 0x23, 0x79}
+	foundInXDATA := false
+	for rem := xdata; len(rem) >= 9; {
+		_, after, found := bytes.Cut(rem, magic)
+		if !found || len(after) < 5 {
+			break
+		}
+		foundInXDATA = true
+		ipBytes := [4]byte{after[1], after[2], after[3], after[4]}
+		if ipBytes == [4]byte{0, 0, 0, 0} {
+			dhcpPending = true
+		} else if validLiveIP(ipBytes) {
+			return ipBytes, false, true
+		}
+		rem = after
+	}
+	if foundInXDATA {
+		return [4]byte{}, dhcpPending, false
+	}
+
+	if len(flash) >= ConfigUserIPOffset+4 &&
+		binary.BigEndian.Uint32(flash[ConfigUserOffset:ConfigUserOffset+4]) == ConfigMagic {
+		ipBytes := [4]byte{
+			flash[ConfigUserIPOffset],
+			flash[ConfigUserIPOffset+1],
+			flash[ConfigUserIPOffset+2],
+			flash[ConfigUserIPOffset+3],
+		}
+		if validLiveIP(ipBytes) {
+			return ipBytes, false, true
+		}
+	}
+	return [4]byte{}, false, false
 }
 
 func detectOTPAlgo(data []byte) OTPAlgo {

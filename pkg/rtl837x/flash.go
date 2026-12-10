@@ -51,5 +51,9 @@ type FlashController = soc.FlashController
 
 // NewFlashController creates an in-memory copy-on-write FlashController and pre-populates the UID and OTP Security Sector.
 func NewFlashController(rawImage []byte, info firmware.ImageInfo) (*FlashController, error) {
-	return soc.NewFlashController(rawImage, info)
+	img, err := firmware.ProvisionFlash(rawImage, info)
+	if err != nil {
+		return nil, err
+	}
+	return soc.NewFlashControllerFromImage(img), nil
 }

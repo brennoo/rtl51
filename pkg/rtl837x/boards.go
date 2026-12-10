@@ -1,7 +1,6 @@
 package rtl837x
 
 import (
-	"cmp"
 	"slices"
 
 	"github.com/brennoo/rtl51/pkg/firmware"
@@ -30,34 +29,26 @@ func FrontPortMask(chipID uint32) uint16 {
 // Board layouts are transcribed from logicog/RTLPlayground machine/pcb/*.c (MIT licence).
 type BoardProfile = soc.BoardProfile
 
+func boardFromSpec(s firmware.BoardSpec) BoardProfile {
+	return BoardProfile{
+		Name:        s.Name,
+		FrontToChip: slices.Clone(s.FrontToChip),
+	}
+}
+
 var (
-	Board8GT1SFP = BoardProfile{Name: "8GT+1SFP", FrontToChip: []uint8{0, 1, 2, 3, 4, 5, 6, 7, 8}}
-	Board4GT2SFP = BoardProfile{Name: "4GT+2SFP", FrontToChip: []uint8{4, 5, 6, 7, 8, 3}}
-	Board4GT2XGT = BoardProfile{Name: "4GT+2XGT", FrontToChip: []uint8{4, 5, 6, 7, 3, 8}}
-	Board5GT     = BoardProfile{Name: "5GT", FrontToChip: []uint8{4, 5, 6, 7, 3}}
+	Board8GT1SFP = boardFromSpec(firmware.BoardSpec8GT1SFP)
+	Board4GT2SFP = boardFromSpec(firmware.BoardSpec4GT2SFP)
+	Board4GT2XGT = boardFromSpec(firmware.BoardSpec4GT2XGT)
+	Board5GT     = boardFromSpec(firmware.BoardSpec5GT)
 )
 
-// DefaultBoard returns the board profile for a firmware image by signature, falling back to the chip default.
+// DefaultBoard returns the board profile for a firmware image, falling back to the silicon default.
 func DefaultBoard(info firmware.ImageInfo) BoardProfile {
-	if len(info.BoardPortMap) > 0 {
-		return BoardProfile{
-			Name:        cmp.Or(info.BoardName, "rtlplayground"),
-			FrontToChip: slices.Clone(info.BoardPortMap),
-		}
+	if spec, ok := firmware.ResolveBoard(info); ok {
+		return boardFromSpec(spec)
 	}
-	if info.Header != nil {
-		switch info.Header.PayloadSum {
-		case 0x0477CC16: // Hasivo PoE
-			return Board4GT2SFP
-		case 0x04889A82: // Horaco ZX310S-4T2XH v200.2.5
-			return Board4GT2XGT
-		case 0x03D09468: // SWTG115AS v2.0
-			return Board5GT
-		case 0x041DC260, 0x04516487, 0x037BF5AD: // SWTG118AS v2.0, SWTG018AS v2.0.1, Sirivision S25G2109F
-			return Board8GT1SFP
-		}
-	}
-	if info.ExpectedChipID>>16 == 0x8372 || info.SerialPassword == "Hs2021cfgmg" {
+	if info.ExpectedChipID>>16 == 0x8372 {
 		return Board4GT2SFP
 	}
 	return Board8GT1SFP
