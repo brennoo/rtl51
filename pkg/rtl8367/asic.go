@@ -42,18 +42,79 @@ func FrontPortMask(chipID uint16) uint16 {
 
 // Core switchcore 16-bit register addresses and field definitions.
 const (
+	RegMIBCounter0            uint16 = 0x1000
+	RegMIBCounter1            uint16 = 0x1001
+	RegMIBCounter2            uint16 = 0x1002
+	RegMIBCounter3            uint16 = 0x1003
+	RegMIBAddress             uint16 = 0x1004
+	RegMIBCtrl0               uint16 = 0x1005
+	RegCPUCtrl                uint16 = 0x121A
+	CPUCtrlTagRXByteCountBit  uint16 = 1 << 7 // 0=72-byte min RX padding, 1=64-byte min RX padding
 	RegChipID                 uint16 = 0x1300
 	RegChipVer                uint16 = 0x1301
 	RegChipReset              uint16 = 0x1322
 	RegDW8051Rdy              uint16 = 0x1336
 	RegPort0Status            uint16 = 0x1352 // PORT0_STATUS + port
 	RegMagicID                uint16 = 0x13C2
+	RegNICRXRDRL              uint16 = 0x1A04
+	RegNICRXRDRH              uint16 = 0x1A05
+	RegNICTXASRL              uint16 = 0x1A08
+	RegNICTXASRH              uint16 = 0x1A09
+	RegNICRXCMDR              uint16 = 0x1A0C
+	RegNICTXCMDR              uint16 = 0x1A0D
+	RegNICIMS                 uint16 = 0x1A0E
+	RegNICIMR                 uint16 = 0x1A0F
+	RegNICCRXCPRL             uint16 = 0x1A50
+	RegNICCRXCPRH             uint16 = 0x1A51
+	RegNICCTXCPRL             uint16 = 0x1A52
+	RegNICCTXCPRH             uint16 = 0x1A53
+	RegNICSTXCURPKTRL         uint16 = 0x1A56
+	RegNICSTXCURPKTRH         uint16 = 0x1A57
 	RegGPHYOCPMSB0            uint16 = 0x1D15 // CPU_OCPADR[15:10] in bits [11:6]
+	RegGPIOIn0                uint16 = 0x1D19 // GPIO input pins 0..15 (active-low reset button pulled high)
+	RegGPIOIn1                uint16 = 0x1D1A // GPIO input pins 16..31
+	RegGPIOIn2                uint16 = 0x1D1B // GPIO input pins 32..47
+	RegGPIOIn3                uint16 = 0x1D1C // GPIO input pins 48..61
 	RegIndrectAccessCtrl      uint16 = 0x1F00
 	RegIndrectAccessStatus    uint16 = 0x1F01
 	RegIndrectAccessAddr      uint16 = 0x1F02
 	RegIndrectAccessWriteData uint16 = 0x1F03
 	RegIndrectAccessReadData  uint16 = 0x1F04
+)
+
+// NIC interrupt bits in RegNICIMS (0x1A0E) and RegNICIMR (0x1A0F).
+const (
+	NICIntRXIS uint16 = 0x0080
+	NICIntRXIE uint16 = 0x0080
+)
+
+// RegMIBCtrl0 (0x1005) control/status bits and per-port MIB SRAM word offsets (stride 0x7C).
+const (
+	MIBCtrl0GlobalResetBit uint16 = 1 << 1
+
+	mibMaxPorts   = 11
+	maxFrontPorts = 8
+	mibPortStride = 0x7C // 124 16-bit words per port
+	ethFCSLen     = 4
+
+	mibOffIfInOctets              = 0  // 4 words (64-bit)
+	mibOffIfInUcastPkts           = 16 // 2 words (32-bit)
+	mibOffEtherStatsDropEvents    = 18 // 2 words (32-bit)
+	mibOffIfInMulticastPkts       = 20 // 2 words (32-bit)
+	mibOffIfInBroadcastPkts       = 22 // 2 words (32-bit)
+	mibOffEtherStatsOctets        = 40 // 4 words (64-bit)
+	mibOffEtherStatsPkts64        = 48 // 2 words (32-bit)
+	mibOffEtherStatsPkts65to127   = 50 // 2 words (32-bit)
+	mibOffEtherStatsPkts128to255  = 52 // 2 words (32-bit)
+	mibOffEtherStatsPkts256to511  = 54 // 2 words (32-bit)
+	mibOffEtherStatsPkts512to1023 = 56 // 2 words (32-bit)
+	mibOffEtherStatsPkts1024toMax = 58 // 2 words (32-bit)
+	mibOffIfOutOctets             = 60 // 4 words (64-bit)
+	mibOffIfOutDiscards           = 74 // 2 words (32-bit)
+	mibOffDot1dTpPortInDiscards   = 78 // 2 words (32-bit)
+	mibOffIfOutUcastPkts          = 82 // 2 words (32-bit)
+	mibOffIfOutMulticastPkts      = 84 // 2 words (32-bit)
+	mibOffIfOutBroadcastPkts      = 86 // 2 words (32-bit)
 )
 
 // RegChipReset (0x1322) self-clearing software reset bits.
@@ -129,9 +190,10 @@ type ASIC struct {
 
 	Regs   [0x10000]uint16
 	PHYOCP map[uint32]uint16 // key: (phy << 16) | ocpAddr
+	MIB    [mibMaxPorts][mibPortStride]uint16
 
-	portAttached    [11]bool
-	portPeerSpeed   [11]soc.PortSpeed
+	portPeerSpeed   [mibMaxPorts]soc.PortSpeed
+	attachedMask    uint16
 	cyclesPerSecond atomic.Uint64
 
 	OnRegRead     func(reg uint16) (uint16, bool)
@@ -168,6 +230,7 @@ func (a *ASIC) CyclesPerSecond() uint64 {
 func (a *ASIC) Reset() {
 	clear(a.Regs[:])
 	clear(a.PHYOCP)
+	clear(a.MIB[:])
 	a.initDefaults()
 	a.refreshAllFrontPorts()
 }
@@ -176,11 +239,15 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegDW8051Rdy] = DW8051RdyDefault
 	a.cyclesPerSecond.Store(CyclesPerSecondFromStrap(DW8051RdyDefault))
 	a.Regs[RegGPHYOCPMSB0] = GPHYOCPMSB0Default
+	a.Regs[RegGPIOIn0] = 0xFFFF
+	a.Regs[RegGPIOIn1] = 0xFFFF
+	a.Regs[RegGPIOIn2] = 0xFFFF
+	a.Regs[RegGPIOIn3] = 0xFFFF
 
 	cpuPort := CPUPortForChip(a.chipID)
 	a.Regs[RegPort0Status+uint16(cpuPort)] = 2 | PortStatusDuplexBit | PortStatusLinkBit
 
-	for phy := range uint32(8) {
+	for phy := range uint32(maxFrontPorts) {
 		a.PHYOCP[(phy<<16)|uint32(OCPMIIPHYID1)] = 0x001C
 		a.PHYOCP[(phy<<16)|uint32(OCPMIIPHYID2)] = 0xC942
 		a.PHYOCP[(phy<<16)|uint32(OCPPHYStatus)] = 0x0003
@@ -197,8 +264,17 @@ func (a *ASIC) SetPortAttached(port uint8, attached bool) {
 	if !a.isValidFrontPort(port) {
 		return
 	}
-	a.portAttached[port] = attached
+	if attached {
+		a.attachedMask |= 1 << port
+	} else {
+		a.attachedMask &^= 1 << port
+	}
 	a.refreshPortStatus(port)
+}
+
+// AttachedFrontMask returns the bitmask of physical front chip ports currently attached.
+func (a *ASIC) AttachedFrontMask() uint16 {
+	return a.attachedMask
 }
 
 // SetPortPeerSpeed configures the simulated link partner speed for front chip port p.
@@ -216,7 +292,7 @@ func (a *ASIC) isValidFrontPort(port uint8) bool {
 
 func (a *ASIC) refreshAllFrontPorts() {
 	mask := FrontPortMask(a.chipID)
-	for p := range uint8(8) {
+	for p := range uint8(maxFrontPorts) {
 		if (mask>>p)&1 != 0 {
 			a.refreshPortStatus(p)
 		}
@@ -224,7 +300,7 @@ func (a *ASIC) refreshAllFrontPorts() {
 }
 
 func (a *ASIC) refreshPortStatus(port uint8) {
-	if !a.portAttached[port] {
+	if (a.attachedMask>>port)&1 == 0 {
 		a.Regs[RegPort0Status+uint16(port)] = 0
 		return
 	}
@@ -256,13 +332,13 @@ func (a *ASIC) ReadReg16(reg uint16) uint16 {
 		if a.Regs[RegMagicID] == MagicIDUnlock {
 			return ChipVerDefault
 		}
-	case RegIndrectAccessStatus:
+	case RegIndrectAccessStatus, RegMIBCtrl0:
 		return 0
 	}
 	return a.Regs[reg]
 }
 
-// WriteReg16 writes a 16-bit switchcore register and runs reset/clock/OCP handlers.
+// WriteReg16 writes a 16-bit switchcore register and runs reset/clock/OCP/MIB handlers.
 func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 	switch reg {
 	case RegChipReset:
@@ -278,9 +354,20 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 		if val&SwitchResetBit != 0 && a.OnSwitchReset != nil {
 			a.OnSwitchReset()
 		}
+	case RegGPIOIn0, RegGPIOIn1, RegGPIOIn2, RegGPIOIn3:
+		// GPIO input registers are hardware-driven and read-only to firmware writes.
 	case RegDW8051Rdy:
 		a.Regs[RegDW8051Rdy] = val
 		a.cyclesPerSecond.Store(CyclesPerSecondFromStrap(val))
+	case RegMIBAddress:
+		a.Regs[RegMIBAddress] = val
+		base := uint32(val) * 4
+		for i := range 4 {
+			a.Regs[RegMIBCounter0+uint16(i)] = a.mibWord(base + uint32(i))
+		}
+	case RegMIBCtrl0:
+		a.Regs[RegMIBCtrl0] = 0
+		a.resetMIBs(val)
 	case RegIndrectAccessCtrl:
 		if val&IndrectAccessCmdBit != 0 {
 			a.Regs[RegIndrectAccessCtrl] = 0
@@ -320,4 +407,121 @@ func (a *ASIC) execIndirectPHY(ctrl uint16) {
 		return
 	}
 	a.Regs[RegIndrectAccessReadData] = a.PHYOCP[key]
+}
+
+func (a *ASIC) mibWord(idx uint32) uint16 {
+	port := idx / mibPortStride
+	off := idx % mibPortStride
+	if port >= mibMaxPorts {
+		return 0
+	}
+	return a.MIB[port][off]
+}
+
+func (a *ASIC) resetMIBs(ctrl uint16) {
+	if ctrl&MIBCtrl0GlobalResetBit != 0 {
+		clear(a.MIB[:])
+		return
+	}
+	for p := range uint8(maxFrontPorts) {
+		if (ctrl>>(2+p))&1 != 0 {
+			clear(a.MIB[p][:])
+		}
+	}
+	for p := range uint8(mibMaxPorts - maxFrontPorts) {
+		if (ctrl>>(13+p))&1 != 0 {
+			clear(a.MIB[maxFrontPorts+p][:])
+		}
+	}
+}
+
+func (a *ASIC) addMIB32(port uint8, wordOff int, delta uint32) {
+	v := uint32(a.MIB[port][wordOff]) | (uint32(a.MIB[port][wordOff+1]) << 16)
+	v += delta
+	a.MIB[port][wordOff] = uint16(v)
+	a.MIB[port][wordOff+1] = uint16(v >> 16)
+}
+
+func (a *ASIC) addMIB64(port uint8, wordOff int, delta uint64) {
+	v := uint64(a.MIB[port][wordOff]) |
+		(uint64(a.MIB[port][wordOff+1]) << 16) |
+		(uint64(a.MIB[port][wordOff+2]) << 32) |
+		(uint64(a.MIB[port][wordOff+3]) << 48)
+	v += delta
+	a.MIB[port][wordOff] = uint16(v)
+	a.MIB[port][wordOff+1] = uint16(v >> 16)
+	a.MIB[port][wordOff+2] = uint16(v >> 32)
+	a.MIB[port][wordOff+3] = uint16(v >> 48)
+}
+
+// CountRX updates per-port ingress byte, unicast/multicast/broadcast packet, and RMON size MIB counters.
+func (a *ASIC) CountRX(port uint8, frame []byte) {
+	if port >= mibMaxPorts || len(frame) < 6 {
+		return
+	}
+	wireLen := uint64(len(frame) + ethFCSLen)
+	a.addMIB64(port, mibOffIfInOctets, wireLen)
+	a.addMIB64(port, mibOffEtherStatsOctets, wireLen)
+
+	da := [6]byte(frame[:6])
+	switch {
+	case da == broadcastMAC:
+		a.addMIB32(port, mibOffIfInBroadcastPkts, 1)
+	case isMulticastMAC(da):
+		a.addMIB32(port, mibOffIfInMulticastPkts, 1)
+	default:
+		a.addMIB32(port, mibOffIfInUcastPkts, 1)
+	}
+
+	var bucketOff int
+	switch {
+	case wireLen <= 64:
+		bucketOff = mibOffEtherStatsPkts64
+	case wireLen <= 127:
+		bucketOff = mibOffEtherStatsPkts65to127
+	case wireLen <= 255:
+		bucketOff = mibOffEtherStatsPkts128to255
+	case wireLen <= 511:
+		bucketOff = mibOffEtherStatsPkts256to511
+	case wireLen <= 1023:
+		bucketOff = mibOffEtherStatsPkts512to1023
+	default:
+		bucketOff = mibOffEtherStatsPkts1024toMax
+	}
+	a.addMIB32(port, bucketOff, 1)
+}
+
+// CountTX updates per-port egress byte and unicast/multicast/broadcast packet MIB counters.
+func (a *ASIC) CountTX(port uint8, frame []byte) {
+	if port >= mibMaxPorts || len(frame) < 6 {
+		return
+	}
+	a.addMIB64(port, mibOffIfOutOctets, uint64(len(frame)+ethFCSLen))
+
+	da := [6]byte(frame[:6])
+	switch {
+	case da == broadcastMAC:
+		a.addMIB32(port, mibOffIfOutBroadcastPkts, 1)
+	case isMulticastMAC(da):
+		a.addMIB32(port, mibOffIfOutMulticastPkts, 1)
+	default:
+		a.addMIB32(port, mibOffIfOutUcastPkts, 1)
+	}
+}
+
+// CountRXDrop increments ingress drop MIB counters for port.
+func (a *ASIC) CountRXDrop(port uint8) {
+	if port >= mibMaxPorts {
+		return
+	}
+	a.addMIB32(port, mibOffEtherStatsDropEvents, 1)
+	a.addMIB32(port, mibOffDot1dTpPortInDiscards, 1)
+}
+
+// CountTXDrop increments egress discard MIB counters for port.
+func (a *ASIC) CountTXDrop(port uint8) {
+	if port >= mibMaxPorts {
+		return
+	}
+	a.addMIB32(port, mibOffIfOutDiscards, 1)
 }

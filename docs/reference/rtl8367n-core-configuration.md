@@ -48,10 +48,11 @@ All switchcore registers are 16-bit wide and accessed via `AttachSplitRegBus16`:
 | :---: | :--- | :--- | :--- | :--- |
 | `0x1300` | `CHIP_ID` | Reads `0` while locked; returns `0x6367` (`CHIP_RTL8367C`) or `0x6368` (`CHIP_RTL8370B`) when `0x13C2 == 0x0249`. | **Strong evidence** | [`pkg/rtl8367/asic.go`](../../pkg/rtl8367/asic.go) (`ASIC.ReadReg16`) |
 | `0x1301` | `CHIP_VER` | Reads `0x0020` when `0x13C2 == 0x0249`. | **Strong evidence** | [`pkg/rtl8367/asic.go`](../../pkg/rtl8367/asic.go) (`ChipVerDefault`) |
-| `0x1322` | `CHIP_RESET` | Self-clearing reset bits: `bit 0` (`0x0001` chip reset), `bit 1` (`0x0002` switchcore-only reset), `bit 4` (`0x0010` `DW8051_RST_MASK`). Bits `0` and `4` trigger a full `SoC.softReset()` preserving flash, attachments, and monotonic `Cycles`. | **Strong evidence** | [`pkg/rtl8367/asic.go`](../../pkg/rtl8367/asic.go), [`pkg/rtl8367/soc.go`](../../pkg/rtl8367/soc.go) |
+| `0x1322` | `CHIP_RESET` | Self-clearing reset bits: `bit 0` (`0x0001` chip reset, `TL-SG108E_V5_Flash.bin@0x83020` `bank 11, PC = 0xB020`: `7d 01 7c 00 7f 22 7e 13`), `bit 1` (`0x0002` switchcore-only reset), `bit 4` (`0x0010` `DW8051_RST_MASK`). Bits `0` and `4` trigger a full `SoC.softReset()` preserving flash, attachments, and monotonic `Cycles`. | **Confirmed** *(`0x0001`)* / **Strong evidence** | [`pkg/rtl8367/asic.go`](../../pkg/rtl8367/asic.go), [`pkg/rtl8367/soc.go`](../../pkg/rtl8367/soc.go) |
 | `0x1336` | `DW8051_RDY` | Power-on default `0x0041` (`62.5 MHz`). Clock selector field `(val >> 4) & 7`: `1 -> 125 MHz`, `2 -> 100 MHz`, `4 -> 62.5 MHz`, `6 -> 200 MHz`, other -> `20.8 MHz`. Drives `SoC.CyclesPerSecond() = hz / 4`. | **Inferred** *(default/clock divisors unprobed on silicon)* | [`pkg/rtl8367/asic.go`](../../pkg/rtl8367/asic.go) (`SystemClockHzFromStrap`) |
 | `0x1352 + p` | `PORT0_STATUS + p` | Bits `[1:0]` speed (`0`=10M, `1`=100M, `2`=1G), `bit 2` duplex, `bit 3` NWay, `bit 4` link up, `bit 5` TX pause, `bit 6` RX pause. CPU port defaults to 1G full link-up (`0x0016`). | **Strong evidence** | [`pkg/rtl8367/asic.go`](../../pkg/rtl8367/asic.go) (`ASIC.refreshPortStatus`) |
 | `0x13C2` | `MAGIC_ID` | Unlock register: writing `0x0249` unlocks `0x1300` (`CHIP_ID`) and `0x1301` (`CHIP_VER`). | **Strong evidence** | [`pkg/rtl8367/asic.go`](../../pkg/rtl8367/asic.go) (`MagicIDUnlock`) |
+| `0x1D19`–`0x1D1C` | `GPIO_IN_DATA0..3` | Power-on `0xFFFF` (all GPIO inputs pulled high). Polled every 1-second tick at `bank 11, PC = 0xBA65` via `0x1D19 + pin/16` (`TL-SG108E_V5_Flash.bin@0x76387` `bank 10, PC = 0xA387`: `ef 24 19 ff ee 34 1d fe`) for the active-low reset button on pin 0 (`0` = pressed; holding low for 5 ticks triggers factory default + `0x1322 = 0x0001` reboot). | **Confirmed** | [`pkg/rtl8367/asic.go`](../../pkg/rtl8367/asic.go) (`RegGPIOIn0`–`RegGPIOIn3`) |
 
 ---
 
@@ -73,3 +74,33 @@ Internal Gigabit PHYs (`0..7`) expose 16-bit OCP registers via switchcore regist
 | `0xA404` / `0xA406` | PHY ID1 / ID2 | `0x001C` / `0xC942` | **Strong evidence** |
 | `0xA420` | `PHY_STATUS` | `0x0003` (`LAN_ON`) | **Strong evidence** |
 | `0xB800` / `0xB820` | Patch status / request | Writing `0xB820` mirrors bit `4` (`0x0010`) onto `0xB800` bit `6` (`0x0040`, `patch_ready`) for that PHY. | **Inferred** |
+
+---
+
+## 16-bit CPU Port NIC & L2 Forwarding (`nic.go`, `switch.go`)
+
+| Feature / Register | RTL8367C / RTL8370B Behavior | Confidence | Evidence & `rtl51` Implementation |
+| :--- | :--- | :--- | :--- |
+| DMA SFRs (`0xB3`–`0xB7`) | Shared `SFR_NIC_DATA_L/H`, `SFR_NIC_RING_L/H`, and `SFR_NIC_CTRL` transfer `8`-byte chunks between DW8051 `XDATA` and the `0x1800`-byte RX / `0x1000`-byte TX rings (`ringPtr & 0x8000` selects TX). | **Confirmed** | `TL-SG108E_V5_Flash.bin@0x1f539` (`bank 3, PC = 0x7539`), `@0x1fa72` (`bank 3, PC = 0x7a72`); [`pkg/rtl8367/nic.go`](../../pkg/rtl8367/nic.go). |
+| `0x1A04:05` (`NIC_RXRDRL:H`) | Pending RX byte count; read by NIC ISR before issuing RX DMA. | **Confirmed** | `TL-SG108E_V5_Flash.bin@0x1f4b7` (`bank 3, PC = 0x74b7`); [`pkg/rtl8367/nic.go`](../../pkg/rtl8367/nic.go). |
+| `0x1A08:09` (`NIC_TXASRL:H`) | Available 8-byte TX ring slots (`512` slots). | **Confirmed** | `TL-SG108E_V5_Flash.bin@0x1f96a` (`bank 3, PC = 0x796a`); [`pkg/rtl8367/nic.go`](../../pkg/rtl8367/nic.go). |
+| `0x1A0C` (`NIC_RXCMDR`) / `0x1A0D` (`NIC_TXCMDR`) | Bit `0` strobes advance RX consumer (`0x1A0C`) or drain TX ring (`0x1A0D`), self-clearing. | **Confirmed** | `TL-SG108E_V5_Flash.bin@0x1f580` (`bank 3, PC = 0x7580`), `@0x1fa8b` (`bank 3, PC = 0x7a8b`); [`pkg/rtl8367/nic.go`](../../pkg/rtl8367/nic.go). |
+| `0x1A0E:0F` (`NIC_IMS` / `NIC_IMR`) | Bit `7` (`0x0080`): `0x1A0E` (`NIC_IMS`) is W1C RX interrupt status, and `0x1A0F` (`NIC_IMR`) is the read/write RX interrupt enable mask; asserts `EX1` (`TCON.3`) when both bits and `IE.EX1` are set. | **Confirmed** | `TL-SG108E_V5_Flash.bin@0x36ac` (`PC = 0x36aa: 75 a2 1a 75 a3 0e 75 a5 80 75 a0 03`); [`pkg/rtl8367/nic.go`](../../pkg/rtl8367/nic.go). |
+| `0x1A50:51` (`NIC_CRXCPRL:H`) | Current RX ring pointer. `rtl51` stages one RX frame at ring offset `0` and returns `0`; multi-frame silicon pointer progression is **Unknown**. | **Confirmed** *(addr)* / **Inferred** *(value `0`)* | `TL-SG108E_V5_Flash.bin@0x1f4f5` (`bank 3, PC = 0x74f5`); [`pkg/rtl8367/nic.go`](../../pkg/rtl8367/nic.go). |
+| `0x1A52:53` (`NIC_CTXCPRL:H`) / `0x1A56:57` (`NIC_STXCURPKTRL:H`) | Current TX consumer slot (`txSlot`), updated as TX descriptors drain. | **Confirmed** | `TL-SG108E_V5_Flash.bin@0x1f9a6` (`bank 3, PC = 0x79a6`), `@0x1fa78` (`bank 3, PC = 0x7a78`); [`pkg/rtl8367/nic.go`](../../pkg/rtl8367/nic.go). |
+| `0x121A` (`CPU_CTRL`) | Bit `7` (`CPU_TAG_RXBYTECOUNT`): `0` = `72`-byte minimum RX tagged length, `1` = `64`-byte minimum RX tagged length. | **Confirmed** | `TL-SG108E_V5_Flash.bin@0x1c23e` (`bank 3, PC = 0x423e: 7f 1a 7e 12 12 37 4d 7d 80 7c`); [`pkg/rtl8367/asic.go`](../../pkg/rtl8367/asic.go). |
+| RX/TX Descriptor Format & Tagging | 8-byte descriptors carry **big-endian length in `[6:7]`**; TX byte `+1` low 3 bits (`0x07`) trigger IPv4/TCP/UDP checksum offload (`soc.ComputeChecksums`); `0x8899` v4 CPU tags handled via `soc.ParseCPUTag` / `soc.FormatCPUTaggedFrame`. | **Confirmed** | RX `[6:7]`: `@0x1f54c` (`bank 3, PC = 0x754c`); TX `[6:7]`: `@0x1fa22` (`bank 3, PC = 0x7a22`); TX offload byte `+1`: `@0x1f70a` (`bank 3, PC = 0x770a`); [`pkg/rtl8367/nic.go`](../../pkg/rtl8367/nic.go). |
+| L2 Forwarding Engine | Unicast SMAC learning, `01:80:C2:00:00:xx` and `SwitchMAC` CPU-only trap, broadcast trap+flood, unknown-unicast/multicast flood, `CPUTX` `PortMask`/`Allow`. Full VLAN/ACL/STP filtering unmodeled (**Inferred** subset). | **Inferred** | [`pkg/rtl8367/switch.go`](../../pkg/rtl8367/switch.go). |
+
+---
+
+## Hardware MIB Counters (`0x1000`–`0x1005`)
+
+Per-port MIB counters occupy a `0x7C`-word (`124` × 16-bit words) SRAM stride per physical/CPU port (`port * 0x7C + wordOff`), fetched indirectly in 4-word (64-bit) blocks via `0x1004`:
+
+| Register | Name | Value / Behavior | Confidence | Evidence & `rtl51` Implementation |
+| :---: | :--- | :--- | :--- | :--- |
+| `0x1000`–`0x1003` | `MIB_COUNTER0..3` | Little-endian 16-bit words of the latched 4-word MIB SRAM row (`0x1000` = bits `[15:0]` .. `0x1003` = bits `[63:48]`; 32-bit counters read `((off+1)&3)` then `(off&3)`). | **Confirmed** | `TL-SG108E_V5_Flash.bin@0x73a36` (`bank 10, PC = 0x7a36`), table `@0x3A4D`, `@0x3B81`; [`pkg/rtl8367/asic.go`](../../pkg/rtl8367/asic.go). |
+| `0x1004` | `MIB_ADDRESS` | Writing `mibAddr = (port * 0x7C + wordOff) >> 2` latches `MIB[mibAddr*4 .. mibAddr*4+3]` into `0x1000`–`0x1003`. | **Confirmed** | `TL-SG108E_V5_Flash.bin@0x7396a` (`bank 10, PC = 0x796a`); [`pkg/rtl8367/asic.go`](../../pkg/rtl8367/asic.go). |
+| `0x1005` | `MIB_CTRL0` | Read returns `0` (`bit 0` `BUSY` = `0`). Self-clearing write resets: `bit 1` (`0x0002`) global reset all ports; `bits [9:2]` port `0..7` (`1 << (2 + p)`); `bits [15:13]` port `8..10` (`1 << (13 + p - 8)`). | **Confirmed** | `TL-SG108E_V5_Flash.bin@0x73827` (`bank 10, PC = 0x7827`), `@0x73852` (`bank 10, PC = 0x7852`), `@0x73882` (`bank 10, PC = 0x7882`), `@0x73992` (`bank 10, PC = 0x7992`); [`pkg/rtl8367/asic.go`](../../pkg/rtl8367/asic.go). |
+

@@ -4,11 +4,14 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 
 	"github.com/brennoo/rtl51/pkg/firmware"
+	"github.com/brennoo/rtl51/pkg/rtl8367"
 	"github.com/brennoo/rtl51/pkg/rtl837x"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 func main() {
@@ -59,6 +62,12 @@ func cmdInspect(args []string) {
 	fmt.Printf("Size:              %d bytes (0x%06X)\n", info.Size, info.Size)
 	fmt.Printf("Active Flash Size: %d bytes (0x%06X)\n", info.ActiveFlashSize, info.ActiveFlashSize)
 	fmt.Printf("Image Kind:        %s\n", info.Kind)
+	if info.Profile != "" {
+		fmt.Printf("Profile:           %s\n", info.Profile)
+	}
+	if info.ChipFamily != "" {
+		fmt.Printf("Chip Family:       %s\n", info.ChipFamily)
+	}
 	if info.ExpectedChipID != 0 {
 		fmt.Printf("Chip ID:           0x%08X\n", info.ExpectedChipID)
 	}
@@ -212,14 +221,21 @@ func cmdBoot(args []string) {
 		os.Exit(1)
 	}
 
-	soc, err := rtl837x.NewSoC(raw, info, os.Stdout)
+	emuSoc, err := newSoCForImage(raw, info, os.Stdout)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error initializing SoC: %v\n", err)
 		os.Exit(1)
 	}
 
-	if err := bootEmulator(soc, opts); err != nil {
+	if err := bootEmulator(emuSoc, opts); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func newSoCForImage(raw []byte, info firmware.ImageInfo, serialOut io.Writer) (soc.SoC, error) {
+	if info.ChipFamily == firmware.ChipFamilyRTL8367 {
+		return rtl8367.NewSoC(raw, info, serialOut)
+	}
+	return rtl837x.NewSoC(raw, info, serialOut)
 }

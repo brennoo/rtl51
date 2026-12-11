@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/brennoo/rtl51/pkg/firmware"
+	"github.com/brennoo/rtl51/pkg/rtl8367"
 	"github.com/brennoo/rtl51/pkg/rtl837x"
 )
 
@@ -190,5 +191,63 @@ func TestBootEmulatorRearmsFastBootAfterSoftReset(t *testing.T) {
 	}
 	if got := pacedDuringPostResetBoot.Load(); got != 0 {
 		t.Fatalf("paced %d times during post-reset fast-boot window, want 0", got)
+	}
+}
+
+func TestNewSoCForImageDispatchAndRTL8367Boot(t *testing.T) {
+	raw := make([]byte, 0x80000)
+	for i := range raw {
+		raw[i] = 0xFF
+	}
+	raw[0], raw[1] = 0x00, 0x40
+	copy(raw[2:], []byte{0x80, 0xFE})
+
+	s837x, err := newSoCForImage(raw, firmware.ImageInfo{ChipFamily: firmware.ChipFamilyRTL837x}, nil)
+	if err != nil {
+		t.Fatalf("newSoCForImage(rtl837x): %v", err)
+	}
+	if _, ok := s837x.(*rtl837x.SoC); !ok {
+		t.Fatalf("newSoCForImage(rtl837x) type = %T, want *rtl837x.SoC", s837x)
+	}
+
+	s8367, err := newSoCForImage(raw, firmware.ImageInfo{
+		ChipFamily:     firmware.ChipFamilyRTL8367,
+		ExpectedChipID: uint32(rtl8367.ChipIDRTL8370B),
+	}, nil)
+	if err != nil {
+		t.Fatalf("newSoCForImage(rtl8367): %v", err)
+	}
+	emu8367, ok := s8367.(*rtl8367.SoC)
+	if !ok {
+		t.Fatalf("newSoCForImage(rtl8367) type = %T, want *rtl8367.SoC", s8367)
+	}
+
+	pcapPath := t.TempDir() + "/rtl8367.pcapng"
+	if err := bootEmulator(emu8367, bootOptions{
+		mgmtFrontPort: 1,
+		portSpecs:     []string{"2=127.0.0.1:0,speed=100M"},
+		maxCycles:     1_000,
+		pcapPath:      pcapPath,
+	}); err != nil {
+		t.Fatalf("bootEmulator(rtl8367): %v", err)
+	}
+
+	pcapRaw, err := os.ReadFile(pcapPath)
+	if err != nil {
+		t.Fatalf("read pcap: %v", err)
+	}
+	var idbs int
+	for off := 0; off+8 <= len(pcapRaw); {
+		blen := int(binary.LittleEndian.Uint32(pcapRaw[off+4:]))
+		if blen < 12 || off+blen > len(pcapRaw) {
+			t.Fatalf("invalid pcap block len %d at %d", blen, off)
+		}
+		if binary.LittleEndian.Uint32(pcapRaw[off:]) == 1 {
+			idbs++
+		}
+		off += blen
+	}
+	if idbs != int(emu8367.NumChipPorts()) || idbs != 11 {
+		t.Fatalf("rtl8367 pcap IDBs = %d, want 11", idbs)
 	}
 }
