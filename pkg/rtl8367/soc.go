@@ -12,11 +12,7 @@ import (
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
-var (
-	_ soc.Stepper       = (*SoC)(nil)
-	_ soc.SerialConsole = (*SoC)(nil)
-	_ soc.FlashExporter = (*SoC)(nil)
-)
+var _ soc.SoC = (*SoC)(nil)
 
 // DefaultBoard returns the board profile for a firmware image, falling back to silicon defaults.
 func DefaultBoard(info firmware.ImageInfo) soc.BoardProfile {
@@ -33,13 +29,15 @@ func DefaultBoard(info firmware.ImageInfo) soc.BoardProfile {
 }
 
 // SoC ties together the DW8051 CPU core, banked SPI NOR flash controller, 16-bit switchcore ASIC,
-// UART console, and port multiplexer for RTL8367C / RTL8370B devices.
+// CPU port NIC DMA ring, L2 forwarding engine, UART console, and port multiplexer for RTL8367C / RTL8370B devices.
 type SoC struct {
 	CPU    *mcs51.CPU
 	Info   firmware.ImageInfo
 	Board  soc.BoardProfile
 	Flash  *soc.FlashController
 	ASIC   *ASIC
+	NIC    *NIC
+	Switch *Switch
 	Banker *soc.CodeBanker
 	UART   *soc.UARTConsole
 	Ports  *soc.PortMux
@@ -69,6 +67,11 @@ func NewSoC(rawImage []byte, info firmware.ImageInfo, serialOut io.Writer) (*SoC
 
 	asic := NewASIC(uint16(info.ExpectedChipID))
 	chipID := asic.ChipID()
+	nic := NewNIC(asic)
+	sw := NewSwitch(asic)
+	if len(info.MAC) == 6 {
+		sw.MAC = [6]byte(info.MAC)
+	}
 	banker := soc.NewCodeBanker(flashCtrl)
 
 	s := &SoC{
@@ -76,16 +79,27 @@ func NewSoC(rawImage []byte, info firmware.ImageInfo, serialOut io.Writer) (*SoC
 		Board:  DefaultBoard(info),
 		Flash:  flashCtrl,
 		ASIC:   asic,
+		NIC:    nic,
+		Switch: sw,
 		Banker: banker,
 		UART:   soc.NewUARTConsole(serialOut, info.SerialIRQDrivenTX),
 		Ports:  soc.NewPortMux(NumChipPortsForChip(chipID), CPUPortForChip(chipID)),
 		CPU:    mcs51.NewCPU(banker.ReadCode),
 	}
 
+	s.ASIC.OnRegRead = s.NIC.HandleASICRead
+	s.ASIC.OnRegWrite = s.NIC.HandleASICWrite
+	s.ASIC.OnSwitchReset = func() {
+		s.NIC.Reset()
+		s.Switch.Reset()
+	}
 	s.ASIC.OnSoftReset = s.softReset
+	s.NIC.OnTXFrame = s.handleNICTXFrame
+
 	s.Banker.AttachCPU(s.CPU)
 	s.Flash.AttachSFRs(s.CPU)
 	s.ASIC.AttachSFRs(s.CPU)
+	s.NIC.AttachSFRs(s.CPU)
 	s.UART.AttachCPU(s.CPU)
 
 	return s, nil
@@ -97,6 +111,8 @@ func (s *SoC) softReset() {
 	s.Banker.Reset()
 	s.Flash.Reset()
 	s.ASIC.Reset()
+	s.NIC.Reset()
+	s.Switch.Reset()
 	s.Ports.Reset()
 	clear(s.CPU.IRAM[:])
 	clear(s.CPU.XDATA[:])
@@ -107,12 +123,14 @@ func (s *SoC) softReset() {
 	s.resetCount.Add(1)
 }
 
-// StepBatch executes up to n DW8051 instructions.
+// StepBatch drains queued ingress through the forwarding engine and executes up to n DW8051 instructions.
 func (s *SoC) StepBatch(n int) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	s.drainIngressLocked()
 	for range n {
 		s.UART.PumpRX(s.CPU)
+		s.NIC.PumpIRQ(s.CPU)
 		s.CPU.Step()
 	}
 }
@@ -230,4 +248,87 @@ func (s *SoC) ReadConfigIP() (ip [4]byte, dhcpPending bool, ok bool) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return firmware.ReadLiveIP(s.Info, s.CPU.XDATA[:], s.Flash.Data)
+}
+
+// SwitchMAC returns the switch's current MAC address, serialized with StepBatch.
+func (s *SoC) SwitchMAC() [6]byte {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.Switch.MAC
+}
+
+// CPUMAC returns the source MAC of the most recent ARP or IPv4 frame the switch CPU transmitted.
+func (s *SoC) CPUMAC() ([6]byte, bool) {
+	return s.Ports.CPUMAC()
+}
+
+// SetPcap attaches or detaches a pcapng capture sink across all chip ports.
+func (s *SoC) SetPcap(p *soc.PcapSink) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.Ports.SetPcap(p)
+}
+
+// IngressDrops returns the number of ingress frames dropped on chip port p due to a full queue.
+func (s *SoC) IngressDrops(port uint8) uint64 {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.Ports.IngressDrops(port)
+}
+
+// EgressDrops returns the number of frames dropped leaving chip port p because its attachment's RX was full.
+func (s *SoC) EgressDrops(port uint8) uint64 {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.Ports.EgressDrops(port)
+}
+
+// IngressQueueLen returns the number of frames waiting on chip port p for the next StepBatch.
+func (s *SoC) IngressQueueLen(port uint8) int {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.Ports.IngressQueueLen(port)
+}
+
+// IngressFrame queues frame as arriving on front chip port p for the next StepBatch.
+func (s *SoC) IngressFrame(port uint8, frame []byte) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	// IngressFrame only serves front ports (matching pkg/rtl837x); CPU frames enter via NIC TX DMA -> Switch.CPUTX.
+	if _, dropped := s.Ports.EnqueueIngress(port, frame); dropped && s.ASIC.isValidFrontPort(port) {
+		s.ASIC.CountRXDrop(port)
+	}
+}
+
+func (s *SoC) drainIngressLocked() {
+	s.Ports.DrainIngress(func(port uint8, frame []byte) {
+		s.routeEgressLocked(s.Switch.Ingress(port, frame))
+	})
+}
+
+func (s *SoC) handleNICTXFrame(eth []byte, tag soc.CPUTag, hasTag bool) {
+	if mac, ok := s.Ports.ObserveCPUTX(eth, tag, hasTag); ok {
+		s.Switch.MAC = mac
+	}
+	s.routeEgressLocked(s.Switch.CPUTX(eth, tag, hasTag))
+}
+
+func (s *SoC) routeEgressLocked(out []soc.Egress) {
+	cpuPort := s.Ports.CPUPort()
+	for _, e := range out {
+		if e.Port == cpuPort {
+			if s.NIC.InjectRXFrame(e.Frame, e.SrcPort) {
+				s.Ports.RecordCPURX(e.Frame, e.SrcPort)
+				s.ASIC.CountTX(cpuPort, e.Frame)
+			} else {
+				s.ASIC.CountTXDrop(cpuPort)
+			}
+			continue
+		}
+		if sent, dropped := s.Ports.DeliverPort(e.Port, e.Frame); sent {
+			s.ASIC.CountTX(e.Port, e.Frame)
+		} else if dropped {
+			s.ASIC.CountTXDrop(e.Port)
+		}
+	}
 }

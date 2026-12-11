@@ -24,18 +24,38 @@ func ParseCPUTag(raw []byte) (eth []byte, tag CPUTag, ok bool) {
 	return append(raw[:12:12], raw[20:]...), tag, true
 }
 
+// IsControlFrame reports whether eth is an IEEE 802.1D/802.1w/802.3ad link-local multicast
+// control frame (01:80:C2:00:00:xx, e.g. STP BPDUs and LACP).
+func IsControlFrame(eth []byte) bool {
+	return len(eth) >= 6 &&
+		eth[0] == 0x01 && eth[1] == 0x80 && eth[2] == 0xC2 &&
+		eth[3] == 0x00 && eth[4] == 0x00
+}
+
+// WriteCPUTaggedFrame writes a 0x8899 v4 tagged copy of eth (reason 0) directly into dst
+// (dst must be at least len(eth)+8 bytes long) and returns the number of bytes written.
+func WriteCPUTaggedFrame(dst, eth []byte, flags, portWord uint16) int {
+	if len(eth) < 12 || len(dst) < len(eth)+8 {
+		copy(dst, eth)
+		return len(eth)
+	}
+	copy(dst, eth[:12])
+	binary.BigEndian.PutUint16(dst[12:14], RTLTagEtherType)
+	dst[14] = RTLTagVersion
+	dst[15] = 0
+	binary.BigEndian.PutUint16(dst[16:18], flags)
+	binary.BigEndian.PutUint16(dst[18:20], portWord)
+	copy(dst[20:], eth[12:])
+	return len(eth) + 8
+}
+
 // FormatCPUTaggedFrame inserts a 0x8899 v4 tag (reason 0) after eth's MAC addresses.
 func FormatCPUTaggedFrame(eth []byte, flags, portWord uint16) []byte {
 	if len(eth) < 12 {
 		return eth
 	}
 	out := make([]byte, len(eth)+8)
-	copy(out, eth[:12])
-	binary.BigEndian.PutUint16(out[12:14], RTLTagEtherType)
-	out[14] = RTLTagVersion
-	binary.BigEndian.PutUint16(out[16:18], flags)
-	binary.BigEndian.PutUint16(out[18:20], portWord)
-	copy(out[20:], eth[12:])
+	WriteCPUTaggedFrame(out, eth, flags, portWord)
 	return out
 }
 

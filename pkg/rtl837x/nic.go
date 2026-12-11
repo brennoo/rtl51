@@ -29,14 +29,6 @@ const (
 	rxControlHeadroom = 32                 // reserved for link-local control traps (BPDUs, LACP) under flood
 )
 
-// isControlFrame reports whether eth is an IEEE 802.1D/802.1w/802.3ad link-local multicast
-// control frame (01:80:C2:00:00:xx, e.g. STP BPDUs and LACP).
-func isControlFrame(eth []byte) bool {
-	return len(eth) >= 6 &&
-		eth[0] == 0x01 && eth[1] == 0x80 && eth[2] == 0xC2 &&
-		eth[3] == 0x00 && eth[4] == 0x00
-}
-
 // NIC emulates the RTL8372/RTL8373 CPU port ring buffer DMA engine and Realtek 0x8899 frame tagger.
 type NIC struct {
 	mu       sync.Mutex
@@ -177,7 +169,7 @@ func (n *NIC) InjectRXFrame(ethFrame []byte, srcPort byte) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	ctrl := isControlFrame(ethFrame)
+	ctrl := soc.IsControlFrame(ethFrame)
 	limit := maxRXQueueDepth - rxControlHeadroom
 	if ctrl {
 		limit = maxRXQueueDepth
@@ -190,18 +182,17 @@ func (n *NIC) InjectRXFrame(ethFrame []byte, srcPort byte) {
 	taggedLen := max(len(ethFrame)+8, 68) // minimum 64-byte frame plus the 8-byte tag
 
 	// 8-byte RX ring descriptor [SS, 0, 0, srcPort, len_lo, len_hi, 0, 0], then the zero-padded tagged frame.
-	pkt := make([]byte, 8, 8+taggedLen)
+	pkt := make([]byte, 8+taggedLen)
 	pkt[0] = n.rxSeq
 	pkt[3] = srcPort & 0x0F
 	pkt[4] = byte(taggedLen)
 	pkt[5] = byte(taggedLen >> 8)
-	pkt = append(pkt, soc.FormatCPUTaggedFrame(ethFrame, 0, uint16(srcPort))...)
-	pkt = pkt[:8+taggedLen]
+	soc.WriteCPUTaggedFrame(pkt[8:], ethFrame, 0, uint16(srcPort))
 
 	if ctrl && len(n.rxQueue) > 1 {
 		// Deliver link-local control frames ahead of queued data floods without disturbing rxQueue[0] in rxRing.
 		pos := 1
-		for pos < len(n.rxQueue) && isControlFrame(n.rxQueue[pos][8:]) {
+		for pos < len(n.rxQueue) && soc.IsControlFrame(n.rxQueue[pos][8:]) {
 			pos++
 		}
 		n.rxQueue = slices.Insert(n.rxQueue, pos, pkt)
@@ -217,13 +208,7 @@ func (n *NIC) InjectRXFrame(ethFrame []byte, srcPort byte) {
 // PumpIRQ asserts External Interrupt 1 (TCON.3 / IE1) while NIC_INT_STS.RXIS is set
 // and both NIC_INT_MSK.RXIE and IE.EX1 are enabled.
 func (n *NIC) PumpIRQ(cpu *mcs51.CPU) {
-	if (n.asic.Regs[RegNICIntMsk]&NICIntRXIE) == 0 || (n.rxIntSts.Load()&NICIntRXIS) == 0 {
-		return
-	}
-	if (cpu.RawSFR(mcs51.SFR_IE) & (1 << 2)) == 0 {
-		return
-	}
-	cpu.SetRawSFR(mcs51.SFR_TCON, cpu.RawSFR(mcs51.SFR_TCON)|(1<<3))
+	soc.PumpEX1IRQ(cpu, (n.asic.Regs[RegNICIntMsk]&NICIntRXIE) != 0, (n.rxIntSts.Load()&NICIntRXIS) != 0)
 }
 
 func (n *NIC) stageNextRXLocked() {
@@ -238,18 +223,12 @@ func (n *NIC) stageNextRXLocked() {
 // if the write ends further ahead of txSlot than any earlier one. A write starting behind txSlot
 // (more than half the ring past txHead) can't be a new packet: it counts as a resync and leaves txHead.
 func (n *NIC) txDMALocked(ringOff int, xdata []byte, addr uint16, count int) {
-	for i := range count {
-		n.txRing[(ringOff+i)%len(n.txRing)] = xdata[addr+uint16(i)]
-	}
-	pending := (n.txHead - n.txSlot) % nicTXSlots
-	if start := (uint16(ringOff/8) - n.txSlot) % nicTXSlots; start > pending && start > nicTXSlots/2 {
+	newHead, resync := soc.WriteTXRingDMA(n.txRing[:], n.txSlot, n.txHead, ringOff, xdata, addr, count)
+	if resync {
 		n.txResyncs++
 		return
 	}
-	end := uint16((ringOff+count+7)/8) % nicTXSlots
-	if (end-n.txSlot)%nicTXSlots > pending {
-		n.txHead = end
-	}
+	n.txHead = newHead
 }
 
 // TXResyncs counts TX ring pointer resyncs: bad or overlong descriptors and writes behind txSlot.
