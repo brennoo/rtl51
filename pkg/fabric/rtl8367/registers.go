@@ -204,10 +204,11 @@ type ASIC struct {
 	PHYOCP map[uint32]uint16 // key: (phy << 16) | ocpAddr
 	MIB    [mibMaxPorts][mibPortStride]uint16
 
-	portPeerSpeed     [mibMaxPorts]soc.PortSpeed
-	attachedMask      uint16
-	portAdminDisabled uint16
-	cyclesPerSecond   atomic.Uint64
+	portPeerSpeed      [mibMaxPorts]soc.PortSpeed
+	attachedMask       uint16
+	portAdminDisabled  uint16
+	bmsrLinkLatchedLow uint8
+	cyclesPerSecond    atomic.Uint64
 
 	tracer      atomic.Pointer[soc.Tracer]
 	unsupported soc.UnsupportedReporter
@@ -275,6 +276,7 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegGPIOIn3] = 0xFFFF
 
 	a.Regs[RegPort0Status+uint16(a.cpuPort)] = PortStatusSpeed1000M | PortStatusDuplexBit | PortStatusLinkBit
+	a.bmsrLinkLatchedLow = 0xFF
 
 	for phy := range uint8(maxFrontPorts) {
 		a.initPHYDefaults(phy)

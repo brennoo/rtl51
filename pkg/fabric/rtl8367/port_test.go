@@ -117,8 +117,26 @@ func TestPortSpeedDuplexPauseAndBMSR(t *testing.T) {
 	if got := a.ReadReg16(RegPort0Status + uint16(p)); got != want1G {
 		t.Fatalf("initial attached status = 0x%04X, want 0x%04X", got, want1G)
 	}
+	// IEEE 802.3 BMSR.2 is latch-low: first read after coming up reports LinkStatus=0 and clears
+	// the latch, second and subsequent reads report LinkStatus=1.
+	if got := a.ReadReg16(bmsrReg); got != fabric.BMSRCapabilityMask|fabric.BMSRANComplete {
+		t.Fatalf("first BMSR read after link-up = 0x%04X, want LinkStatus=0 ANComplete=1", got)
+	}
 	if got := a.ReadReg16(bmsrReg); got != fabric.BMSRCapabilityMask|fabric.BMSRLinkStatus|fabric.BMSRANComplete {
-		t.Fatalf("link-up NWay BMSR = 0x%04X", got)
+		t.Fatalf("second BMSR read after link-up = 0x%04X, want LinkStatus=1 ANComplete=1", got)
+	}
+	if got := a.ReadReg16(bmsrReg); got != fabric.BMSRCapabilityMask|fabric.BMSRLinkStatus|fabric.BMSRANComplete {
+		t.Fatalf("third BMSR read after link-up = 0x%04X, want steady LinkStatus=1", got)
+	}
+
+	// Brief detach/re-attach without polling in between still latches BMSR.2 low for the next read.
+	f.SetPortAttached(p, false)
+	f.SetPortAttached(p, true)
+	if got := a.ReadReg16(bmsrReg); got != fabric.BMSRCapabilityMask|fabric.BMSRANComplete {
+		t.Fatalf("first BMSR read after link flap = 0x%04X, want latch-low 0", got)
+	}
+	if got := a.ReadReg16(bmsrReg); got != fabric.BMSRCapabilityMask|fabric.BMSRLinkStatus|fabric.BMSRANComplete {
+		t.Fatalf("second BMSR read after link flap = 0x%04X, want LinkStatus=1", got)
 	}
 
 	// Symmetric pause (ANARPause 0x0400) -> both TXPause and RXPause set.
@@ -162,8 +180,12 @@ func TestPortSpeedDuplexPauseAndBMSR(t *testing.T) {
 	if got := a.ReadReg16(RegPort0Status + uint16(p)); got != wantForced {
 		t.Fatalf("forced 100M Full status = 0x%04X, want 0x%04X", got, wantForced)
 	}
+	// Prior AN mismatch dropped link, so first read sees latch-low 0 and second sees LinkStatus=1.
+	if got := a.ReadReg16(bmsrReg); got != fabric.BMSRCapabilityMask {
+		t.Fatalf("first forced BMSR read = 0x%04X, want latch-low 0 & ANComplete clear", got)
+	}
 	if got := a.ReadReg16(bmsrReg); got != fabric.BMSRCapabilityMask|fabric.BMSRLinkStatus {
-		t.Fatalf("forced BMSR = 0x%04X, want ANComplete clear", got)
+		t.Fatalf("second forced BMSR read = 0x%04X, want LinkStatus=1 & ANComplete clear", got)
 	}
 
 	// Restart AN self-clears bit 9, PowerDown drops link, BMSR writes ignored, BMCR Reset restores defaults.
@@ -184,6 +206,13 @@ func TestPortSpeedDuplexPauseAndBMSR(t *testing.T) {
 	}
 	if got := a.ReadReg16(RegPort0Status + uint16(p)); got != want1G {
 		t.Fatalf("status after BMCR Reset = 0x%04X, want 0x%04X", got, want1G)
+	}
+	// BMCR Reset latched BMSR.2 low across reset: first read clears latch, second read reports link up.
+	if got := a.ReadReg16(bmsrReg); got != fabric.BMSRCapabilityMask|fabric.BMSRANComplete {
+		t.Fatalf("first BMSR read after BMCR Reset = 0x%04X, want latch-low 0", got)
+	}
+	if got := a.ReadReg16(bmsrReg); got != fabric.BMSRCapabilityMask|fabric.BMSRLinkStatus|fabric.BMSRANComplete {
+		t.Fatalf("second BMSR read after BMCR Reset = 0x%04X, want LinkStatus=1", got)
 	}
 }
 

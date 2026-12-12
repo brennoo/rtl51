@@ -54,6 +54,20 @@ const (
 	MGAdv2500M uint16 = 0x0080
 )
 
+// PeerPause models the simulated link partner's IEEE 802.3 PAUSE / ASM_DIR advertisements.
+type PeerPause uint8
+
+const (
+	// PeerPauseAuto advertises both PAUSE and ASM_DIR (full pause capability), matching SpeedAuto.
+	PeerPauseAuto PeerPause = iota
+	// PeerPauseNone advertises neither PAUSE nor ASM_DIR.
+	PeerPauseNone
+	// PeerPauseSym advertises symmetric PAUSE only.
+	PeerPauseSym
+	// PeerPauseAsym advertises asymmetric pause (ASM_DIR) only.
+	PeerPauseAsym
+)
+
 // CopperConfig describes the programmed PHY control and advertisement state plus simulated peer speed.
 type CopperConfig struct {
 	PowerDown        bool
@@ -66,6 +80,7 @@ type CopperConfig struct {
 	MaxSpeed         soc.PortSpeed // Defaults to soc.Speed1000M when zero (SpeedAuto).
 	DefaultSpeed     soc.PortSpeed // If non-zero, fallback speed when no advertisement bits are set.
 	PeerSpeed        soc.PortSpeed
+	PeerPause        PeerPause
 }
 
 // LinkResult holds the resolved admin state, link-up state, negotiated speed/duplex, and pause resolution.
@@ -128,7 +143,7 @@ func ResolveCopperLink(cfg CopperConfig) LinkResult {
 		}
 		hasAdv = true
 		if cfg.PeerSpeed == soc.SpeedAuto || c.speed <= cfg.PeerSpeed {
-			txP, rxP := resolvePause(cfg.ANAR, c.fullDuplex)
+			txP, rxP := resolvePause(cfg.ANAR, cfg.PeerPause, c.fullDuplex)
 			return LinkResult{
 				AdminEnabled: true,
 				LinkOK:       true,
@@ -142,11 +157,11 @@ func ResolveCopperLink(cfg CopperConfig) LinkResult {
 	}
 
 	if !hasAdv && cfg.DefaultSpeed != soc.SpeedAuto {
-		txP, rxP := resolvePause(cfg.ANAR, true)
+		txP, rxP := resolvePause(cfg.ANAR, cfg.PeerPause, true)
 		return LinkResult{
 			AdminEnabled: true,
 			LinkOK:       true,
-			Speed:        cmp.Or(cfg.PeerSpeed, cfg.DefaultSpeed),
+			Speed:        min(cmp.Or(cfg.PeerSpeed, cfg.DefaultSpeed), maxSpd),
 			FullDuplex:   true,
 			NWay:         true,
 			TXPause:      txP,
@@ -161,18 +176,33 @@ func ResolveCopperLink(cfg CopperConfig) LinkResult {
 	}
 }
 
-// resolvePause resolves IEEE 802.3 Table 28B-3 PAUSE capability assuming a pause-capable link partner.
-// Symmetric PAUSE enables both TX and RX pause; asymmetric pause alone enables TX pause only;
-// half-duplex links never negotiate pause.
-func resolvePause(anar uint16, fullDuplex bool) (txPause, rxPause bool) {
+// resolvePause implements IEEE 802.3 Table 28B-3 PAUSE resolution between the local ANAR bits
+// and the modeled link partner pause advertisements; half-duplex links never negotiate pause.
+func resolvePause(localANAR uint16, peer PeerPause, fullDuplex bool) (txPause, rxPause bool) {
 	if !fullDuplex {
 		return false, false
 	}
-	if anar&ANARPause != 0 {
+	localPause := localANAR&ANARPause != 0
+	localAsm := localANAR&ANARAsymPause != 0
+
+	var peerPause, peerAsm bool
+	switch peer {
+	case PeerPauseAuto:
+		peerPause, peerAsm = true, true
+	case PeerPauseSym:
+		peerPause = true
+	case PeerPauseAsym:
+		peerAsm = true
+	}
+
+	switch {
+	case localPause && peerPause:
 		return true, true
-	}
-	if anar&ANARAsymPause != 0 {
+	case !localPause && localAsm && peerPause && peerAsm:
 		return true, false
+	case localPause && localAsm && !peerPause && peerAsm:
+		return false, true
+	default:
+		return false, false
 	}
-	return false, false
 }

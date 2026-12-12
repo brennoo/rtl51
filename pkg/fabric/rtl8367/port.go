@@ -6,6 +6,9 @@ import (
 )
 
 func (a *ASIC) initPHYDefaults(phy uint8) {
+	if phy < maxFrontPorts {
+		a.bmsrLinkLatchedLow |= 1 << phy
+	}
 	base := uint32(phy) << 16
 	a.PHYOCP[base|uint32(OCPMIIBMCR)] = fabric.BMCRANEnable | fabric.BMCRFullDuplex | fabric.BMCRSpeedMSB // 0x1140
 	a.PHYOCP[base|uint32(OCPMIIPHYID1)] = 0x001C
@@ -88,6 +91,7 @@ func (a *ASIC) refreshPortStatus(port uint8) {
 
 	if (a.attachedMask>>port)&1 == 0 || !res.AdminEnabled || !res.LinkOK {
 		a.Regs[RegPort0Status+uint16(port)] = 0
+		a.bmsrLinkLatchedLow |= 1 << port
 		return
 	}
 
@@ -146,11 +150,19 @@ func (a *ASIC) readPHYOCP(phy uint8, ocpAddr uint16) uint16 {
 		val = fabric.BMSRCapabilityMask
 		if a.isValidFrontPort(phy) {
 			st := a.Regs[RegPort0Status+uint16(phy)]
-			if st&PortStatusLinkBit != 0 {
-				val |= fabric.BMSRLinkStatus
+			liveUp := st&PortStatusLinkBit != 0
+			if liveUp {
 				if st&PortStatusNWayBit != 0 {
 					val |= fabric.BMSRANComplete
 				}
+				// IEEE 802.3 Clause 22 BMSR.2 (Link Status) latches low on link down and clears
+				// only after being read while link is live.
+				if a.bmsrLinkLatchedLow&(1<<phy) == 0 {
+					val |= fabric.BMSRLinkStatus
+				}
+				a.bmsrLinkLatchedLow &^= 1 << phy
+			} else {
+				a.bmsrLinkLatchedLow |= 1 << phy
 			}
 		}
 	} else {

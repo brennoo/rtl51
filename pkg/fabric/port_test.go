@@ -124,21 +124,43 @@ func TestResolveCopperLinkAutoNegotiation(t *testing.T) {
 			t.Fatalf("empty adv with PeerSpeed=1G = %+v, want 1000M", upPeer)
 		}
 
-		// Pause resolution on empty-adv fallback mirrors normal IEEE 802.3 Table 28B-3 rules.
+		// PeerSpeed higher than MaxSpeed must clamp to MaxSpeed even in default-speed fallback.
+		clamped := ResolveCopperLink(CopperConfig{
+			MaxSpeed:     soc.Speed2500M,
+			DefaultSpeed: soc.Speed2500M,
+			PeerSpeed:    soc.Speed10G,
+		})
+		if !clamped.LinkOK || clamped.Speed != soc.Speed2500M {
+			t.Fatalf("empty adv PeerSpeed=10G MaxSpeed=2.5G = %+v, want 2500M", clamped)
+		}
+		unclamped10G := ResolveCopperLink(CopperConfig{
+			MaxSpeed:     soc.Speed10G,
+			DefaultSpeed: soc.Speed2500M,
+			PeerSpeed:    soc.Speed10G,
+		})
+		if !unclamped10G.LinkOK || unclamped10G.Speed != soc.Speed10G {
+			t.Fatalf("empty adv PeerSpeed=10G MaxSpeed=10G = %+v, want 10G", unclamped10G)
+		}
+
+		// Pause resolution on empty-adv fallback mirrors IEEE 802.3 Table 28B-3 rules.
 		for _, tc := range []struct {
 			name   string
 			anar   uint16
+			peer   PeerPause
 			wantTX bool
 			wantRX bool
 		}{
-			{"Pause", ANARPause, true, true},
-			{"Pause+AsymPause", ANARPause | ANARAsymPause, true, true},
-			{"AsymPause", ANARAsymPause, true, false},
+			{"Pause/Auto", ANARPause, PeerPauseAuto, true, true},
+			{"Pause+AsymPause/Auto", ANARPause | ANARAsymPause, PeerPauseAuto, true, true},
+			{"AsymPause/Auto", ANARAsymPause, PeerPauseAuto, true, false},
+			{"Pause+AsymPause/Asym", ANARPause | ANARAsymPause, PeerPauseAsym, false, true},
+			{"Pause/None", ANARPause | ANARAsymPause, PeerPauseNone, false, false},
 		} {
 			res := ResolveCopperLink(CopperConfig{
 				ANAR:         tc.anar,
 				MaxSpeed:     soc.Speed2500M,
 				DefaultSpeed: soc.Speed2500M,
+				PeerPause:    tc.peer,
 			})
 			if !res.LinkOK || res.TXPause != tc.wantTX || res.RXPause != tc.wantRX {
 				t.Fatalf("empty adv %s = %+v, want TX=%v RX=%v", tc.name, res, tc.wantTX, tc.wantRX)
@@ -147,40 +169,33 @@ func TestResolveCopperLinkAutoNegotiation(t *testing.T) {
 	})
 
 	t.Run("PauseResolution", func(t *testing.T) {
-		// Symmetric pause (ANAR bit 10) enables TX + RX pause on full duplex.
-		sym := ResolveCopperLink(CopperConfig{
-			ANAR:     ANAR100Full | ANARPause,
-			MaxSpeed: soc.Speed1000M,
-		})
-		if !sym.TXPause || !sym.RXPause {
-			t.Fatalf("symmetric pause = %+v, want TXPause=true RXPause=true", sym)
-		}
-
-		// Both ANARPause and ANARAsymPause -> TX + RX pause per IEEE 802.3 Table 28B-3.
-		both := ResolveCopperLink(CopperConfig{
-			ANAR:     ANAR100Full | ANARPause | ANARAsymPause,
-			MaxSpeed: soc.Speed1000M,
-		})
-		if !both.TXPause || !both.RXPause {
-			t.Fatalf("sym+asym pause = %+v, want TXPause=true RXPause=true", both)
-		}
-
-		// Asymmetric pause alone enables TX pause only.
-		asym := ResolveCopperLink(CopperConfig{
-			ANAR:     ANAR100Full | ANARAsymPause,
-			MaxSpeed: soc.Speed1000M,
-		})
-		if !asym.TXPause || asym.RXPause {
-			t.Fatalf("asymmetric pause = %+v, want TXPause=true RXPause=false", asym)
-		}
-
-		// Half-duplex never negotiates pause.
-		half := ResolveCopperLink(CopperConfig{
-			ANAR:     ANAR100Half | ANARPause | ANARAsymPause,
-			MaxSpeed: soc.Speed1000M,
-		})
-		if half.FullDuplex || half.TXPause || half.RXPause {
-			t.Fatalf("half-duplex pause = %+v, want no pause", half)
+		for _, tc := range []struct {
+			name     string
+			anar     uint16
+			peer     PeerPause
+			wantFull bool
+			wantTX   bool
+			wantRX   bool
+		}{
+			{"Sym/Auto", ANAR100Full | ANARPause, PeerPauseAuto, true, true, true},
+			{"Sym+Asym/Auto", ANAR100Full | ANARPause | ANARAsymPause, PeerPauseAuto, true, true, true},
+			{"Asym/Auto", ANAR100Full | ANARAsymPause, PeerPauseAuto, true, true, false},
+			{"Sym/Sym", ANAR100Full | ANARPause, PeerPauseSym, true, true, true},
+			{"Asym/Sym", ANAR100Full | ANARAsymPause, PeerPauseSym, true, false, false},
+			{"Sym/Asym", ANAR100Full | ANARPause, PeerPauseAsym, true, false, false},
+			{"Sym+Asym/Asym", ANAR100Full | ANARPause | ANARAsymPause, PeerPauseAsym, true, false, true},
+			{"Asym/Asym", ANAR100Full | ANARAsymPause, PeerPauseAsym, true, false, false},
+			{"Sym+Asym/None", ANAR100Full | ANARPause | ANARAsymPause, PeerPauseNone, true, false, false},
+			{"HalfDuplex/Auto", ANAR100Half | ANARPause | ANARAsymPause, PeerPauseAuto, false, false, false},
+		} {
+			res := ResolveCopperLink(CopperConfig{
+				ANAR:      tc.anar,
+				MaxSpeed:  soc.Speed1000M,
+				PeerPause: tc.peer,
+			})
+			if !res.LinkOK || res.FullDuplex != tc.wantFull || res.TXPause != tc.wantTX || res.RXPause != tc.wantRX {
+				t.Fatalf("%s = %+v, want Full=%v TX=%v RX=%v", tc.name, res, tc.wantFull, tc.wantTX, tc.wantRX)
+			}
 		}
 	})
 }
