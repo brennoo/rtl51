@@ -83,9 +83,9 @@ func TestRTL8367NetbridgeUDPAndPcap(t *testing.T) {
 	}
 	sA.SetPcap(pcapSink)
 
-	bridge, err := netbridge.NewBridgeOnPort(sA, 0)
+	bridge, err := netbridge.NewBridge(sA, 0)
 	if err != nil {
-		t.Fatalf("NewBridgeOnPort: %v", err)
+		t.Fatalf("NewBridge: %v", err)
 	}
 	defer bridge.Close()
 
@@ -181,9 +181,9 @@ func TestBootTPLinkDHCPAndHTTP(t *testing.T) {
 			if !ok {
 				t.Fatalf("board %+v has no front port 1", s.BoardProfile())
 			}
-			bridge, err := netbridge.NewBridgeOnPort(s, mgmtChip)
+			bridge, err := netbridge.NewBridge(s, mgmtChip)
 			if err != nil {
-				t.Fatalf("NewBridgeOnPort: %v", err)
+				t.Fatalf("NewBridge: %v", err)
 			}
 			defer bridge.Close()
 

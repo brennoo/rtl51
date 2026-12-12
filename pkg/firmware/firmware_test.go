@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/brennoo/rtl51/internal/testfw"
+	"github.com/brennoo/rtl51/pkg/chip"
 )
 
 func TestGenerateOTPVectors(t *testing.T) {
@@ -281,8 +282,8 @@ func TestInspectAllFirmwares(t *testing.T) {
 			if info.Profile != tc.wantProfile {
 				t.Errorf("Profile = %v, want %v", info.Profile, tc.wantProfile)
 			}
-			if info.ChipFamily != ChipFamilyRTL837x {
-				t.Errorf("ChipFamily = %q, want %q", info.ChipFamily, ChipFamilyRTL837x)
+			if info.ChipFamily != chip.FamilyRTL837x {
+				t.Errorf("ChipFamily = %q, want %q", info.ChipFamily, chip.FamilyRTL837x)
 			}
 			if info.Kind != tc.wantKind {
 				t.Errorf("Kind = %v, want %v", info.Kind, tc.wantKind)

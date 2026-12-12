@@ -108,18 +108,8 @@ func (b *Bridge) HostOctet() byte {
 	return b.hostOctet
 }
 
-// NewBridge creates a gVisor L2/L3/L4 network bridge attached to front port 1 of s's detected board.
-func NewBridge(s soc.NetHost) (*Bridge, error) {
-	board := s.BoardProfile()
-	port, ok := board.ChipPort(1)
-	if !ok {
-		return nil, fmt.Errorf("board %q has no front port 1", board.Name)
-	}
-	return NewBridgeOnPort(s, port)
-}
-
-// NewBridgeOnPort creates a gVisor L2/L3/L4 network bridge attached to chipPort on s's forwarding engine.
-func NewBridgeOnPort(s soc.NetHost, chipPort uint8) (*Bridge, error) {
+// NewBridge creates a gVisor L2/L3/L4 network bridge attached to chipPort on s's forwarding engine.
+func NewBridge(s soc.NetHost, chipPort uint8) (*Bridge, error) {
 	st := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{
 			ipv4.NewProtocol,
@@ -133,8 +123,8 @@ func NewBridgeOnPort(s soc.NetHost, chipPort uint8) (*Bridge, error) {
 	})
 
 	initialIP := netip.MustParseAddr("192.168.2.1")
-	if ip4 := s.ImageInfo().IP.To4(); len(ip4) == 4 {
-		initialIP = netip.AddrFrom4([4]byte(ip4))
+	if ip4, ok := s.DefaultIP(); ok {
+		initialIP = netip.AddrFrom4(ip4)
 	}
 	initBytes := initialIP.As4()
 	swMAC := s.SwitchMAC()

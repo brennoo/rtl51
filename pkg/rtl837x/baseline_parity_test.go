@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/brennoo/rtl51/internal/testfw"
+	"github.com/brennoo/rtl51/pkg/board"
 	"github.com/brennoo/rtl51/pkg/firmware"
 )
 
@@ -199,6 +200,24 @@ func TestDefaultBoardParity(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("no_backing_slice_aliasing_with_pkg_board", func(t *testing.T) {
+		pairs := []struct {
+			name string
+			got  BoardProfile
+			src  board.Profile
+		}{
+			{"Board8GT1SFP", Board8GT1SFP, board.HRUI8GT1SFP},
+			{"Board4GT2SFP", Board4GT2SFP, board.HRUI4GT2SFP},
+			{"Board4GT2XGT", Board4GT2XGT, board.HRUI4GT2XGT},
+			{"Board5GT", Board5GT, board.HRUI5GT},
+		}
+		for _, p := range pairs {
+			if &p.got.FrontToChip[0] == &p.src.FrontToChip[0] {
+				t.Errorf("%s aliases backing array of pkg/board profile", p.name)
+			}
+		}
+	})
 }
 
 func TestReadConfigIPParity(t *testing.T) {

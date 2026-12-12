@@ -5,23 +5,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
-	"slices"
-)
 
-// Known RTL837x board port-map layouts shared by OEM board resolution and silicon board defaults.
-var (
-	BoardSpec8GT1SFP = BoardSpec{Name: "8GT+1SFP", FrontToChip: []uint8{0, 1, 2, 3, 4, 5, 6, 7, 8}}
-	BoardSpec4GT2SFP = BoardSpec{Name: "4GT+2SFP", FrontToChip: []uint8{4, 5, 6, 7, 8, 3}}
-	BoardSpec4GT2XGT = BoardSpec{Name: "4GT+2XGT", FrontToChip: []uint8{4, 5, 6, 7, 3, 8}}
-	BoardSpec5GT     = BoardSpec{Name: "5GT", FrontToChip: []uint8{4, 5, 6, 7, 3}}
+	"github.com/brennoo/rtl51/pkg/board"
+	"github.com/brennoo/rtl51/pkg/chip"
 )
-
-func (s BoardSpec) clone() BoardSpec {
-	return BoardSpec{
-		Name:        s.Name,
-		FrontToChip: slices.Clone(s.FrontToChip),
-	}
-}
 
 type oemProfile struct{}
 
@@ -51,7 +38,7 @@ func (p oemProfile) Match(_ []byte, _ ContainerKind, hdr *RuntimeHeader) bool {
 }
 
 func (oemProfile) PopulateInfo(data []byte, info *ImageInfo) {
-	info.ChipFamily = ChipFamilyRTL837x
+	info.ChipFamily = chip.FamilyRTL837x
 	if info.Container == ContainerUpdate {
 		info.Kind = ImageKindUpdate
 	} else {
@@ -95,23 +82,23 @@ func (oemProfile) ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, error)
 	return img, nil
 }
 
-func (oemProfile) ResolveBoard(info ImageInfo) (BoardSpec, bool) {
+func (oemProfile) ResolveBoard(info ImageInfo) (board.Profile, bool) {
 	if info.Header != nil {
 		switch info.Header.PayloadSum {
 		case 0x0477CC16: // Hasivo PoE
-			return BoardSpec4GT2SFP.clone(), true
+			return board.HRUI4GT2SFP.Clone(), true
 		case 0x04889A82: // Horaco ZX310S-4T2XH v200.2.5
-			return BoardSpec4GT2XGT.clone(), true
+			return board.HRUI4GT2XGT.Clone(), true
 		case 0x03D09468: // SWTG115AS v2.0
-			return BoardSpec5GT.clone(), true
+			return board.HRUI5GT.Clone(), true
 		case 0x041DC260, 0x04516487, 0x037BF5AD: // SWTG118AS v2.0, SWTG018AS v2.0.1, Sirivision S25G2109F
-			return BoardSpec8GT1SFP.clone(), true
+			return board.HRUI8GT1SFP.Clone(), true
 		}
 	}
 	if info.SerialPassword == "Hs2021cfgmg" {
-		return BoardSpec4GT2SFP.clone(), true
+		return board.HRUI4GT2SFP.Clone(), true
 	}
-	return BoardSpec{}, false
+	return board.Profile{}, false
 }
 
 func (oemProfile) ReadLiveIP(xdata, flash []byte) (ip [4]byte, dhcpPending, ok bool) {
@@ -140,18 +127,18 @@ func detectRTL837xChipID(data []byte) uint32 {
 	idx := bytes.Index(data, []byte{0xe4, 0x7f, 0x73, 0x7e, 0x83, 0xfd, 0xfc})
 	if idx >= 0 && idx+24 <= len(data) {
 		if bytes.Contains(data[idx:idx+24], []byte{0x70, 0x04, 0xfe, 0x7f, 0x10, 0x22}) {
-			return 0x83720000
+			return chip.IDRTL8372
 		}
 	}
 	// RTL8372 / RTL8372N builds initialize the valid front-port mask to 0x01F8 (chip ports 3..8):
 	// MOV A,#0x01; MOVX @DPTR,A; INC DPTR; MOV A,#0xF8; MOVX @DPTR,A; CLR A; MOV R7,#0xF8; MOV R6,#0x01; MOV R5,A; MOV R4,A
 	if bytes.Contains(data, []byte{0x74, 0x01, 0xf0, 0xa3, 0x74, 0xf8, 0xf0, 0xe4, 0x7f, 0xf8, 0x7e, 0x01, 0xfd, 0xfc}) {
-		return 0x83720000
+		return chip.IDRTL8372
 	}
 	if bytes.Contains(data, []byte("init_8372N_QC")) {
-		return 0x83720000
+		return chip.IDRTL8372
 	}
-	return 0x83730000
+	return chip.IDRTL8373
 }
 
 func detectSerialPassword(data []byte) string {

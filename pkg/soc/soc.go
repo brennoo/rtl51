@@ -1,6 +1,6 @@
 package soc
 
-import "github.com/brennoo/rtl51/pkg/firmware"
+import "github.com/brennoo/rtl51/pkg/board"
 
 // Stepper drives CPU instruction batches and real-time clock pacing.
 type Stepper interface {
@@ -24,13 +24,12 @@ type PortIO interface {
 	IngressFrame(port uint8, frame []byte)
 }
 
-// NetHost adds L2/L3 management identity for netbridge.Bridge without CPU/UART/pcap/flash coupling.
+// NetHost adds L2/L3 management identity for netbridge.Bridge without CPU/UART/pcap/flash/board coupling.
 type NetHost interface {
 	PortIO
-	ImageInfo() firmware.ImageInfo
-	BoardProfile() BoardProfile
 	SwitchMAC() [6]byte
 	CPUMAC() ([6]byte, bool)
+	DefaultIP() ([4]byte, bool)
 	ReadConfigIP() (ip [4]byte, dhcpPending bool, ok bool)
 }
 
@@ -53,6 +52,7 @@ type SoC interface {
 	NetHost
 	FlashExporter
 	PcapCapturer
-	SetBoard(BoardProfile)
+	BoardProfile() board.Profile
+	SetBoard(board.Profile)
 	ValidFrontPortMask() uint16
 }

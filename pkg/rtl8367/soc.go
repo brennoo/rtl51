@@ -3,10 +3,11 @@ package rtl8367
 import (
 	"bytes"
 	"io"
-	"slices"
 	"sync"
 	"sync/atomic"
 
+	"github.com/brennoo/rtl51/pkg/board"
+	"github.com/brennoo/rtl51/pkg/chip"
 	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
@@ -15,17 +16,11 @@ import (
 var _ soc.SoC = (*SoC)(nil)
 
 // DefaultBoard returns the board profile for a firmware image, falling back to silicon defaults.
-func DefaultBoard(info firmware.ImageInfo) soc.BoardProfile {
-	if spec, ok := firmware.ResolveBoard(info); ok {
-		return soc.BoardProfile{
-			Name:        spec.Name,
-			FrontToChip: slices.Clone(spec.FrontToChip),
-		}
+func DefaultBoard(info firmware.ImageInfo) board.Profile {
+	if prof, ok := firmware.ResolveBoard(info); ok {
+		return prof
 	}
-	if uint16(info.ExpectedChipID) == ChipIDRTL8367C {
-		return soc.BoardProfile{Name: "5GT", FrontToChip: []uint8{0, 1, 2, 3, 4}}
-	}
-	return soc.BoardProfile{Name: "8GT", FrontToChip: []uint8{0, 1, 2, 3, 4, 5, 6, 7}}
+	return board.DefaultForChip(chip.FamilyRTL8367, info.ExpectedChipID)
 }
 
 // SoC ties together the DW8051 CPU core, banked SPI NOR flash controller, 16-bit switchcore ASIC,
@@ -33,7 +28,7 @@ func DefaultBoard(info firmware.ImageInfo) soc.BoardProfile {
 type SoC struct {
 	CPU    *mcs51.CPU
 	Info   firmware.ImageInfo
-	Board  soc.BoardProfile
+	Board  board.Profile
 	Flash  *soc.FlashController
 	ASIC   *ASIC
 	NIC    *NIC
@@ -63,7 +58,13 @@ func NewSoC(rawImage []byte, info firmware.ImageInfo, serialOut io.Writer) (*SoC
 	if err != nil {
 		return nil, err
 	}
-	flashCtrl := soc.NewFlashControllerFromImage(flashImg)
+	flashCtrl := soc.NewFlashController(soc.FlashMedia{
+		Data:    flashImg.Data,
+		UID:     flashImg.UID,
+		OTP:     flashImg.OTP,
+		JEDECID: flashImg.JEDECID,
+		SFDP:    flashImg.SFDP,
+	})
 
 	asic := NewASIC(uint16(info.ExpectedChipID))
 	chipID := asic.ChipID()
@@ -184,14 +185,14 @@ func (s *SoC) ImageInfo() firmware.ImageInfo {
 }
 
 // BoardProfile returns the SoC's current front-panel to chip-port mapping.
-func (s *SoC) BoardProfile() soc.BoardProfile {
+func (s *SoC) BoardProfile() board.Profile {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return s.Board
 }
 
 // SetBoard overrides the SoC's front-panel to chip-port mapping.
-func (s *SoC) SetBoard(b soc.BoardProfile) {
+func (s *SoC) SetBoard(b board.Profile) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.Board = b
@@ -241,6 +242,11 @@ func (s *SoC) Reg(r uint16) uint16 {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return s.ASIC.Regs[r]
+}
+
+// DefaultIP returns the static/default IPv4 address extracted from firmware inspection, if valid.
+func (s *SoC) DefaultIP() ([4]byte, bool) {
+	return s.Info.IPv4()
 }
 
 // ReadConfigIP safely inspects the live 8051 XDATA config or SPI flash user config while serialized with StepBatch.

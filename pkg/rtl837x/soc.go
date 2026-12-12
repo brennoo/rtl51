@@ -62,7 +62,13 @@ func NewSoC(rawImage []byte, info firmware.ImageInfo, serialOut io.Writer) (*SoC
 	if err != nil {
 		return nil, err
 	}
-	flashCtrl := soc.NewFlashControllerFromImage(flashImg)
+	flashCtrl := soc.NewFlashController(soc.FlashMedia{
+		Data:    flashImg.Data,
+		UID:     flashImg.UID,
+		OTP:     flashImg.OTP,
+		JEDECID: flashImg.JEDECID,
+		SFDP:    flashImg.SFDP,
+	})
 
 	// Choose chip ID detected from the firmware image (0x83730000 or 0x83720000).
 	asic := NewASIC(info.ExpectedChipID)
@@ -188,6 +194,11 @@ func (s *SoC) StepBatch(n int) {
 			s.routeEgressLocked(s.Switch.RLDPTick())
 		}
 	}
+}
+
+// DefaultIP returns the static/default IPv4 address extracted from firmware inspection, if valid.
+func (s *SoC) DefaultIP() ([4]byte, bool) {
+	return s.Info.IPv4()
 }
 
 // ReadConfigIP safely inspects the live 8051 XDATA configCache (or SPI flash user config prior to boot)

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"testing"
+
+	"github.com/brennoo/rtl51/pkg/board"
 )
 
 func testEthFrame(dst, src [6]byte, vid int, etype uint16) []byte {
@@ -80,8 +82,8 @@ func TestPortMuxQueuesAndDrops(t *testing.T) {
 func TestPortMuxCPUMACAndPcap(t *testing.T) {
 	mux := NewPortMux(8, 7)
 	var pcapBuf bytes.Buffer
-	board := BoardProfile{Name: "test", FrontToChip: []uint8{0, 1, 2, 3}}
-	sink, err := NewPcapSink(&pcapBuf, nil, board, 8, 7)
+	b := board.Profile{Name: "test", FrontToChip: []uint8{0, 1, 2, 3}}
+	sink, err := NewPcapSink(&pcapBuf, nil, b, 8, 7)
 	if err != nil {
 		t.Fatalf("NewPcapSink: %v", err)
 	}

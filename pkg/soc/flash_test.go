@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
 
@@ -37,10 +36,7 @@ func TestFlashJEDECIDDefaultAndCustom(t *testing.T) {
 	}
 	for _, tc := range defaultCases {
 		t.Run("default/"+tc.name, func(t *testing.T) {
-			fc, err := NewFlashController(bytes.Repeat([]byte{0xFF}, tc.size), firmware.ImageInfo{})
-			if err != nil {
-				t.Fatalf("NewFlashController: %v", err)
-			}
+			fc := NewFlashController(FlashMedia{Data: bytes.Repeat([]byte{0xFF}, tc.size)})
 			cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
 			fc.AttachSFRs(cpu)
 
@@ -51,12 +47,12 @@ func TestFlashJEDECIDDefaultAndCustom(t *testing.T) {
 	}
 
 	customID := [3]byte{0x1C, 0x70, 0x15} // EON EN25QH16
-	img := firmware.FlashImage{
+	media := FlashMedia{
 		Data:    make([]byte, 0x200000),
 		JEDECID: &customID,
 	}
-	fc := NewFlashControllerFromImage(img)
-	customID[0] = 0x99 // Verify NewFlashControllerFromImage copied *JEDECID rather than aliasing it.
+	fc := NewFlashController(media)
+	customID[0] = 0x99 // Verify NewFlashController copied *JEDECID rather than aliasing it.
 	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
 	fc.AttachSFRs(cpu)
 
@@ -70,7 +66,7 @@ func TestFlashJEDECIDDefaultAndCustom(t *testing.T) {
 	}
 
 	t.Run("explicit_all_zero", func(t *testing.T) {
-		fcZero := NewFlashControllerFromImage(firmware.FlashImage{
+		fcZero := NewFlashController(FlashMedia{
 			Data:    make([]byte, 0x200000),
 			JEDECID: new([3]byte{}),
 		})
@@ -83,24 +79,28 @@ func TestFlashJEDECIDDefaultAndCustom(t *testing.T) {
 }
 
 func TestFlashReadSFDP(t *testing.T) {
-	// Default provisioned FlashImage has an erased all-0xFF SFDP table.
-	fcDefault, err := NewFlashController(make([]byte, 0x80000), firmware.ImageInfo{})
-	if err != nil {
-		t.Fatalf("NewFlashController: %v", err)
+	// Default FlashMedia with 0xFF SFDP table.
+	var defaultSFDP [256]byte
+	for i := range defaultSFDP {
+		defaultSFDP[i] = 0xFF
 	}
+	fcDefault := NewFlashController(FlashMedia{
+		Data: make([]byte, 0x80000),
+		SFDP: defaultSFDP,
+	})
 	cpuDefault := mcs51.NewCPU(func(uint16) byte { return 0 })
 	fcDefault.AttachSFRs(cpuDefault)
 	if got := execFlashRead(cpuDefault, 0x04, SPICmdReadSFDP, 0x08, 0); got != [4]byte{0xFF, 0xFF, 0xFF, 0xFF} {
 		t.Fatalf("default SFDP = %X, want FF FF FF FF", got)
 	}
 
-	var img firmware.FlashImage
-	img.Data = make([]byte, 0x200000)
-	copy(img.SFDP[:], []byte{'S', 'F', 'D', 'P', 0x06, 0x01, 0x01, 0xFF})
-	img.SFDP[0xFE] = 0xAA
-	img.SFDP[0xFF] = 0x55
+	var media FlashMedia
+	media.Data = make([]byte, 0x200000)
+	copy(media.SFDP[:], []byte{'S', 'F', 'D', 'P', 0x06, 0x01, 0x01, 0xFF})
+	media.SFDP[0xFE] = 0xAA
+	media.SFDP[0xFF] = 0x55
 
-	fc := NewFlashControllerFromImage(img)
+	fc := NewFlashController(media)
 	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
 	fc.AttachSFRs(cpu)
 

@@ -7,7 +7,8 @@ import (
 )
 
 func TestCloseStopsProxyWithoutCallerCancel(t *testing.T) {
-	b, err := NewBridge(newSyntheticSoC(t))
+	soc := newSyntheticSoC(t)
+	b, err := NewBridge(soc, frontChip(t, soc, 1))
 	if err != nil {
 		t.Fatalf("NewBridge: %v", err)
 	}

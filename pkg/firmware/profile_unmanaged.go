@@ -1,5 +1,7 @@
 package firmware
 
+import "github.com/brennoo/rtl51/pkg/chip"
+
 type unmanagedProfile struct{}
 
 func (unmanagedProfile) ID() ProfileID {
@@ -20,7 +22,7 @@ func (unmanagedProfile) Match(data []byte, kind ContainerKind, hdr *RuntimeHeade
 
 func (unmanagedProfile) PopulateInfo(data []byte, info *ImageInfo) {
 	info.Kind = ImageKindFullUnmanaged
-	info.ChipFamily = ChipFamilyRTL837x
+	info.ChipFamily = chip.FamilyRTL837x
 	info.OTPAlgo = detectOTPAlgo(data)
 	info.ExpectedChipID = detectRTL837xChipID(data)
 	info.SerialBaud = 9600

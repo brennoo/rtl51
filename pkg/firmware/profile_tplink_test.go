@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/brennoo/rtl51/internal/testfw"
+	"github.com/brennoo/rtl51/pkg/chip"
 )
 
 func makeSyntheticTPLinkUpdate(t *testing.T, magic, reserved uint32, b3Extra []byte) []byte {
@@ -108,7 +109,7 @@ func TestTPLinkInspectExpandUpdateAndOverrideMAC(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Inspect: %v", err)
 		}
-		if info.Profile != ProfileTPLinkEasySmart || info.ChipFamily != ChipFamilyRTL8367 || info.Kind != ImageKindUpdate {
+		if info.Profile != ProfileTPLinkEasySmart || info.ChipFamily != chip.FamilyRTL8367 || info.Kind != ImageKindUpdate {
 			t.Fatalf("unexpected info identity: %+v", info)
 		}
 		if !info.ChecksumValid || info.ExpectedChipID != 0x6367 || info.SerialBaud != 38400 || info.IP.String() != "192.168.0.1" {
@@ -414,7 +415,7 @@ func TestInspectAndProvisionTPLinkFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LoadReadOnly: %v", err)
 			}
-			if info.Container != tc.wantContainer || info.Profile != ProfileTPLinkEasySmart || info.ChipFamily != ChipFamilyRTL8367 {
+			if info.Container != tc.wantContainer || info.Profile != ProfileTPLinkEasySmart || info.ChipFamily != chip.FamilyRTL8367 {
 				t.Fatalf("unexpected container/profile/family: %+v", info)
 			}
 			if !info.ChecksumValid || info.Header == nil || info.Header.Magic != tc.wantMagic {

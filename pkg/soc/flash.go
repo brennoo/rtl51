@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"log"
 
-	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
 
@@ -50,6 +49,16 @@ const (
 	SPICmdBlockErase64 byte = 0xD8
 )
 
+// FlashMedia holds raw physical SPI NOR flash chip contents (memory, UID, OTP security sector, JEDEC ID, SFDP).
+// A nil JEDECID leaves FlashController to select its size-based Winbond default.
+type FlashMedia struct {
+	Data    []byte
+	UID     [8]byte
+	OTP     [1024]byte
+	JEDECID *[3]byte
+	SFDP    [256]byte
+}
+
 // FlashController emulates the Realtek SPI NOR flash controller + 64-bit Unique ID + 1KB OTP Security Sector.
 // All writes mutate only the in-memory copy-on-write buffer.
 type FlashController struct {
@@ -62,29 +71,20 @@ type FlashController struct {
 	unhandled map[[3]byte]bool // unmodelled commands already logged
 }
 
-// NewFlashControllerFromImage creates a copy-on-write FlashController taking ownership of img.Data
-// (callers passing raw slices without firmware.ProvisionFlash must clone img.Data first if aliasing is undesired).
-func NewFlashControllerFromImage(img firmware.FlashImage) *FlashController {
+// NewFlashController creates a copy-on-write FlashController taking ownership of media.Data.
+// Callers must clone media.Data beforehand if aliasing with an input buffer is undesired.
+func NewFlashController(media FlashMedia) *FlashController {
 	var jedecID *[3]byte
-	if img.JEDECID != nil {
-		jedecID = new(*img.JEDECID)
+	if media.JEDECID != nil {
+		jedecID = new(*media.JEDECID)
 	}
 	return &FlashController{
-		Data:    img.Data,
-		UID:     img.UID,
-		OTP:     img.OTP,
+		Data:    media.Data,
+		UID:     media.UID,
+		OTP:     media.OTP,
 		JEDECID: jedecID,
-		SFDP:    img.SFDP,
+		SFDP:    media.SFDP,
 	}
-}
-
-// NewFlashController creates an in-memory copy-on-write FlashController and pre-populates the UID and OTP Security Sector.
-func NewFlashController(rawImage []byte, info firmware.ImageInfo) (*FlashController, error) {
-	img, err := firmware.ProvisionFlash(rawImage, info)
-	if err != nil {
-		return nil, err
-	}
-	return NewFlashControllerFromImage(img), nil
 }
 
 // Reset clears volatile SPI flash controller state while preserving flash contents, UID, OTP, JEDEC ID, and SFDP.

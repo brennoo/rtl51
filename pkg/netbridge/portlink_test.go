@@ -296,9 +296,9 @@ func TestTwoSwitchesTunnelARPAndHTTP(t *testing.T) {
 	disconnect := ConnectPorts(t.Context(), socC, 2, peerSw, 2)
 	defer disconnect()
 
-	bridge, err := NewBridgeOnPort(peerSw, 1)
+	bridge, err := NewBridge(peerSw, 1)
 	if err != nil {
-		t.Fatalf("NewBridgeOnPort: %v", err)
+		t.Fatalf("NewBridge: %v", err)
 	}
 	defer bridge.Close()
 
@@ -443,9 +443,9 @@ func tcpSYN(src, dst [6]byte, srcIP, dstIP [4]byte) []byte {
 
 func TestBridgeSwitchHelpersIgnoreOtherHosts(t *testing.T) {
 	soc := newSyntheticSoC(t)
-	bridge, err := NewBridgeOnPort(soc, 1)
+	bridge, err := NewBridge(soc, 1)
 	if err != nil {
-		t.Fatalf("NewBridgeOnPort: %v", err)
+		t.Fatalf("NewBridge: %v", err)
 	}
 	defer bridge.Close()
 	host := soc.Attach(0)

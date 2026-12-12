@@ -90,7 +90,7 @@ func bootImage(t *testing.T, raw []byte, info firmware.ImageInfo) (*rtl837x.SoC,
 func bootBridge(t *testing.T, path string) (*rtl837x.SoC, *syncBuffer, *Bridge) {
 	t.Helper()
 	soc, log := bootFirmware(t, path)
-	bridge, err := NewBridge(soc)
+	bridge, err := NewBridge(soc, frontChip(t, soc, 1))
 	if err != nil {
 		t.Fatalf("NewBridge: %v", err)
 	}
@@ -361,7 +361,7 @@ func TestFirmwareRLDPDetectsSelfLoop(t *testing.T) {
 func configureTrunk(t *testing.T, raw []byte, info firmware.ImageInfo) (*rtl837x.SoC, *syncBuffer) {
 	t.Helper()
 	soc, log := bootImage(t, raw, info)
-	bridge, err := NewBridgeOnPort(soc, frontChip(t, soc, 3))
+	bridge, err := NewBridge(soc, frontChip(t, soc, 3))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +417,7 @@ func TestFirmwareLACPAggregates(t *testing.T) {
 		return members(a) == mask(a) && members(b) == mask(b)
 	})
 
-	bridge, err := NewBridgeOnPort(a, frontChip(t, a, 3))
+	bridge, err := NewBridge(a, frontChip(t, a, 3))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -239,12 +239,12 @@ func TestTwoSwitchesDualWebUISameImage(t *testing.T) {
 	socA, _ := bootImage(t, rawA, infoA)
 	socB, _ := bootImage(t, rawB, infoB)
 
-	bridgeA, err := NewBridge(socA)
+	bridgeA, err := NewBridge(socA, frontChip(t, socA, 1))
 	if err != nil {
 		t.Fatalf("NewBridge(A): %v", err)
 	}
 	t.Cleanup(bridgeA.Close)
-	bridgeB, err := NewBridge(socB)
+	bridgeB, err := NewBridge(socB, frontChip(t, socB, 1))
 	if err != nil {
 		t.Fatalf("NewBridge(B): %v", err)
 	}
@@ -299,7 +299,7 @@ func TestOverrideMACOnUpdateImage(t *testing.T) {
 		t.Fatalf("OverrideMAC: %v", err)
 	}
 	soc, _ := bootImage(t, patchedRaw, patchedInfo)
-	bridge, err := NewBridge(soc)
+	bridge, err := NewBridge(soc, frontChip(t, soc, 1))
 	if err != nil {
 		t.Fatalf("NewBridge: %v", err)
 	}

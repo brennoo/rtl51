@@ -1,6 +1,9 @@
 package rtl837x
 
-import "github.com/brennoo/rtl51/pkg/soc"
+import (
+	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/soc"
+)
 
 // PortSpeed is a simulated link partner speed for an attached front port.
 // Zero (SpeedAuto) advertises full multi-rate capability up to the port's native maximum.
@@ -73,7 +76,7 @@ func sdsLanePort(sdsID uint32) uint8 {
 // isRTL8372Port3 reports whether port is chip port 3 on an RTL8372/RTL8372N, where the port can
 // host either SDS 0 (SFP+) or an external 10GBASE-T PHY.
 func (a *ASIC) isRTL8372Port3(port uint8) bool {
-	return port == 3 && a.Regs[RegModelNameInfo]>>16 == 0x8372
+	return port == 3 && chip.ModelRTL8372.Matches(a.Regs[RegModelNameInfo])
 }
 
 // AdminEnabledMask returns the bitmask of chip ports that are not administratively disabled.

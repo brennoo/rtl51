@@ -1,0 +1,65 @@
+package chip
+
+// Silicon chip identifiers and default revision for the RTL8367C / RTL8370B family.
+const (
+	IDRTL8367C            uint16 = 0x6367
+	IDRTL8370B            uint16 = 0x6368
+	ChipVerRTL8367Default uint16 = 0x0020
+)
+
+// ModelRTL8367C describes the 5-port RTL8367C silicon topology (ports 0..4 + CPU port 7).
+var ModelRTL8367C = ModelSpec{
+	ID:            uint32(IDRTL8367C),
+	IDMask:        0xFFFFFFFF,
+	Name:          "RTL8367C",
+	FrontPorts:    5,
+	CPUPort:       7,
+	NumChipPorts:  8,
+	FrontPortMask: 0x001F,
+	MaxSpeedMbps:  1000,
+}
+
+// ModelRTL8370B describes the 8-port RTL8370B silicon topology (ports 0..7 + CPU port 10).
+var ModelRTL8370B = ModelSpec{
+	ID:            uint32(IDRTL8370B),
+	IDMask:        0xFFFFFFFF,
+	Name:          "RTL8370B",
+	FrontPorts:    8,
+	CPUPort:       10,
+	NumChipPorts:  11,
+	FrontPortMask: 0x00FF,
+	MaxSpeedMbps:  1000,
+}
+
+var specRTL8367 = Spec{
+	Family:       FamilyRTL8367,
+	DisplayName:  "RTL8367C / RTL8370B",
+	RegWidth:     16,
+	RegBusKind:   "16-bit split (0xA4:A5 wr, 0xA6:A7 rd)",
+	ReferenceDoc: "reference/rtl8367n-core-configuration.md",
+	models:       []ModelSpec{ModelRTL8367C, ModelRTL8370B},
+	Caps: CapTable{m: map[FeatureID]FeatureSupport{
+		FeatureDW8051Core:    {Status: StatusSupported, Notes: "4-clock core, dual DPTR, CKCON, Timers 0-2, INT0-5"},
+		FeatureCodeBanking:   {Status: StatusSupported, Notes: "16 KB common + banked code via PSBANK + SFR_BANK_RET"},
+		FeatureSPIFlash:      {Status: StatusSupported, Notes: "In-memory copy-on-write NOR, 0x4B UID, 0x48 SecReg, 0x5A SFDP, 0x9F JEDEC ID"},
+		FeatureUART:          {Status: StatusSupported, Notes: "UART0 polling console (SCON/SBUF)"},
+		FeatureRegBus:        {Status: StatusSupported, Notes: "16-bit split-staged switchcore SFR bus (0xA0..0xA7)"},
+		FeatureDynamicClock:  {Status: StatusSupported, Notes: "RegDW8051Rdy (0x1336) strap divider"},
+		FeaturePortLinkIRQ:   {Status: StatusUnsupported, Notes: "Switchcore port/link IRQ unmodeled"},
+		FeatureNICDMA:        {Status: StatusSupported, Notes: "0x1800 RX / 0x1000 TX rings, BE length desc, 0x8899 v4 tags, csum offload, EX1"},
+		FeaturePHYMDIO:       {Status: StatusSupported, Notes: "Indirect GPHY OCP bridge (0x1D15, 0x1F00..0x1F04) + patch_ready"},
+		FeatureSoftReset:     {Status: StatusSupported, Notes: "RegChipReset (0x1322) chip, switchcore, and DW8051 resets"},
+		FeatureMIB:           {Status: StatusSupported, Notes: "Per-port 0x7C-word MIB SRAM via 0x1000..0x1005"},
+		FeatureVLAN:          {Status: StatusUnsupported, Notes: "Milestone 1 pass-through; 4K CVLAN & member tables pending"},
+		FeaturePortIsolation: {Status: StatusUnsupported, Notes: "Pending Phase 2 L2 port"},
+		FeatureFDB:           {Status: StatusPartial, Notes: "Milestone 1 flat MAC learning map; hardware LUT/aging/flush pending"},
+		FeatureRSTP:          {Status: StatusUnsupported, Notes: "Control frames trap to CPU; per-port MSTI/RMA states pending"},
+		FeatureLACP:          {Status: StatusUnsupported, Notes: "Pending Phase 2 L2 port"},
+		FeatureIGMP:          {Status: StatusUnsupported, Notes: "Pending Phase 2 L2 port"},
+		FeatureRLDP:          {Status: StatusUnsupported, Notes: "Pending Phase 2 L2 port"},
+		FeatureSFPDDM:        {Status: StatusNotApplicable, Notes: "UTP copper family; no SFP+ I2C cages"},
+		FeaturePoE:           {Status: StatusUnsupported, Notes: "External PSE controller unmodeled"},
+		FeatureACL:           {Status: StatusUnsupported, Notes: "General hardware ACL engine unmodeled"},
+		FeatureQoS:           {Status: StatusUnsupported, Notes: "QoS queues and storm control unmodeled"},
+	}},
+}
