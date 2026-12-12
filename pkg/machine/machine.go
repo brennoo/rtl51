@@ -1,0 +1,362 @@
+package machine
+
+import (
+	"bytes"
+	"cmp"
+	"fmt"
+	"math/bits"
+	"sync"
+	"sync/atomic"
+
+	"github.com/brennoo/rtl51/pkg/board"
+	"github.com/brennoo/rtl51/pkg/fabric"
+	"github.com/brennoo/rtl51/pkg/firmware"
+	"github.com/brennoo/rtl51/pkg/mcs51"
+	"github.com/brennoo/rtl51/pkg/soc"
+)
+
+var _ soc.SoC = (*Machine)(nil)
+
+// Machine is the composition root tying together a DW8051 CPU, SPI NOR flash controller,
+// code banker, UART console, port multiplexer, board profile, and pluggable switchcore Fabric.
+type Machine struct {
+	CPU    *mcs51.CPU
+	Info   firmware.ImageInfo
+	Board  board.Profile
+	Flash  *soc.FlashController
+	Banker *soc.CodeBanker
+	UART   *soc.UARTConsole
+	Ports  *soc.PortMux
+	Fabric fabric.Fabric
+
+	// stateMu serializes StepBatch, softReset, port/board mutations, and fabric inspection.
+	stateMu        sync.Mutex
+	lastResetCycle uint64
+	resetCount     atomic.Uint64
+	secCycleAccum  uint64
+	secRate        uint64
+}
+
+// New constructs and wires an emulated switch Machine from a firmware image, metadata, and options.
+func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, error) {
+	if len(opts.MAC) > 0 {
+		var err error
+		rawImage, info, err = firmware.OverrideMAC(rawImage, info, opts.MAC)
+		if err != nil {
+			return nil, fmt.Errorf("apply MAC override: %w", err)
+		}
+	}
+	if info.Container == firmware.ContainerUpdate || info.Kind == firmware.ImageKindUpdate {
+		expanded, expandedInfo, err := firmware.ExpandUpdateToFull(rawImage)
+		if err != nil {
+			return nil, err
+		}
+		expandedInfo.Path = info.Path
+		rawImage = expanded
+		info = expandedInfo
+	}
+
+	desc, err := resolveFamily(opts, info)
+	if err != nil {
+		return nil, err
+	}
+
+	flashImg, err := firmware.ProvisionFlash(rawImage, info)
+	if err != nil {
+		return nil, err
+	}
+	flashCtrl := soc.NewFlashController(soc.FlashMedia{
+		Data:    flashImg.Data,
+		UID:     flashImg.UID,
+		OTP:     flashImg.OTP,
+		JEDECID: flashImg.JEDECID,
+		SFDP:    flashImg.SFDP,
+	})
+
+	banker := soc.NewCodeBanker(flashCtrl)
+	uart := soc.NewUARTConsole(opts.SerialOut, info.SerialIRQDrivenTX)
+	cpu := mcs51.NewCPU(banker.ReadCode)
+
+	m := &Machine{
+		CPU:    cpu,
+		Info:   info,
+		Flash:  flashCtrl,
+		Banker: banker,
+		UART:   uart,
+	}
+
+	fabCfg := fabric.Config{
+		ChipID: cmp.Or(opts.ChipID, info.ExpectedChipID),
+	}
+	if len(info.MAC) == 6 {
+		fabCfg.SwitchMAC = [6]byte(info.MAC)
+	}
+	fab, err := desc.FabricCtor(fabCfg, fabric.Callbacks{
+		OnSoftReset: m.softReset,
+		OnCPUTX:     m.handleCPUTX,
+	})
+	if err != nil {
+		return nil, err
+	}
+	topo := fab.Topology()
+	prof, err := resolveBoard(opts, info, desc, topo)
+	if err != nil {
+		return nil, err
+	}
+
+	m.Fabric = fab
+	m.Board = prof
+	m.Ports = soc.NewPortMux(topo.NumChipPorts, topo.CPUPort)
+	m.secRate = fab.CyclesPerSecond()
+
+	banker.AttachCPU(cpu)
+	flashCtrl.AttachSFRs(cpu)
+	fab.AttachCPU(cpu)
+	uart.AttachCPU(cpu)
+
+	return m, nil
+}
+
+// InspectFabric runs fn with exclusive stateMu synchronization over m.Fabric.
+func (m *Machine) InspectFabric(fn func(fabric.Fabric)) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	fn(m.Fabric)
+}
+
+func (m *Machine) softReset() {
+	m.Banker.Reset()
+	m.Flash.Reset()
+	m.Fabric.Reset()
+	m.Ports.Reset()
+	clear(m.CPU.IRAM[:])
+	clear(m.CPU.XDATA[:])
+	m.CPU.Reset()
+	m.Fabric.AttachCPU(m.CPU)
+	m.UART.Reset(m.CPU)
+	m.lastResetCycle = m.CPU.Cycles
+	m.secCycleAccum = 0
+	m.secRate = m.Fabric.CyclesPerSecond()
+	m.resetCount.Add(1)
+}
+
+// StepBatch drains queued ingress through the fabric, then steps up to n DW8051 instructions
+// while advancing the dynamic-clock 1 Hz SecondTick accumulator.
+func (m *Machine) StepBatch(n int) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.drainIngressLocked()
+	for range n {
+		m.UART.PumpRX(m.CPU)
+		m.Fabric.PumpIRQ(m.CPU)
+		dt := uint64(m.CPU.Step())
+		if cps := m.Fabric.CyclesPerSecond(); cps > 0 {
+			if cps != m.secRate {
+				if m.secRate > 0 && m.secCycleAccum > 0 {
+					hi, lo := bits.Mul64(m.secCycleAccum, cps)
+					m.secCycleAccum, _ = bits.Div64(hi, lo, m.secRate)
+				}
+				m.secRate = cps
+			}
+			m.secCycleAccum += dt
+			for m.secCycleAccum >= cps {
+				m.secCycleAccum -= cps
+				m.routeEgressLocked(m.Fabric.SecondTick())
+			}
+		}
+	}
+}
+
+// Cycles returns the total DW8051 instruction cycles executed since power-on.
+func (m *Machine) Cycles() uint64 {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.CPU.Cycles
+}
+
+// CyclesSinceReset returns the number of CPU cycles executed since power-on or the last soft reset.
+func (m *Machine) CyclesSinceReset() uint64 {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.CPU.Cycles - m.lastResetCycle
+}
+
+// CyclesPerSecond returns the switchcore's current DW8051 instruction cycle rate.
+func (m *Machine) CyclesPerSecond() uint64 {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.Fabric.CyclesPerSecond()
+}
+
+// ResetCount returns the number of chip/DW8051 soft resets executed since New.
+func (m *Machine) ResetCount() uint64 {
+	return m.resetCount.Load()
+}
+
+// FlashBytes returns a snapshot copy of the in-memory SPI NOR flash array.
+func (m *Machine) FlashBytes() []byte {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return bytes.Clone(m.Flash.Data)
+}
+
+// SendSerial queues input bytes for the 8051 UART receiver (SBUF / RI).
+func (m *Machine) SendSerial(data []byte) {
+	m.UART.Send(data)
+}
+
+// InputPending reports whether serial input or ingress frames are waiting.
+func (m *Machine) InputPending() bool {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.Ports.IngressPending() || m.UART.Pending()
+}
+
+// BoardProfile returns a cloned copy of the machine's current front-to-chip board mapping.
+func (m *Machine) BoardProfile() board.Profile {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.Board.Clone()
+}
+
+// SetBoard overrides the machine's front-to-chip board mapping.
+func (m *Machine) SetBoard(b board.Profile) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.Board = b.Clone()
+}
+
+// NumChipPorts returns the total number of chip ports including the CPU port.
+func (m *Machine) NumChipPorts() uint8 {
+	return m.Ports.NumChipPorts()
+}
+
+// CPUPort returns the switchcore chip port wired to the DW8051 NIC.
+func (m *Machine) CPUPort() uint8 {
+	return m.Ports.CPUPort()
+}
+
+// ValidFrontPortMask returns the bitmask of physical front-panel chip ports present on this silicon.
+func (m *Machine) ValidFrontPortMask() uint16 {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.Fabric.Topology().FrontPortMask
+}
+
+// Attach registers an external endpoint on chip port p and brings its link up when valid.
+func (m *Machine) Attach(port uint8) *soc.Attachment {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	att := m.Ports.Attach(port)
+	m.Fabric.SetPortAttached(port, true)
+	return att
+}
+
+// Detach removes port's attachment, if any, and brings its link down.
+func (m *Machine) Detach(port uint8) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.Ports.Detach(port)
+	m.Fabric.SetPortAttached(port, false)
+}
+
+// SetPortSpeed configures the simulated link partner speed for chip port p.
+func (m *Machine) SetPortSpeed(port uint8, speed soc.PortSpeed) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.Fabric.SetPortSpeed(port, speed)
+}
+
+// DefaultIP returns the static/default IPv4 address extracted from firmware inspection, if valid.
+func (m *Machine) DefaultIP() ([4]byte, bool) {
+	return m.Info.IPv4()
+}
+
+// ReadConfigIP safely inspects the live 8051 XDATA config or SPI flash user config while synchronized.
+func (m *Machine) ReadConfigIP() (ip [4]byte, dhcpPending bool, ok bool) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return firmware.ReadLiveIP(m.Info, m.CPU.XDATA[:], m.Flash.Data)
+}
+
+// SwitchMAC returns the switch's current MAC address.
+func (m *Machine) SwitchMAC() [6]byte {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.Fabric.SwitchMAC()
+}
+
+// CPUMAC returns the source MAC of the most recent ARP or IPv4 frame transmitted by the CPU.
+func (m *Machine) CPUMAC() ([6]byte, bool) {
+	return m.Ports.CPUMAC()
+}
+
+// SetPcap attaches or detaches a pcapng capture sink across all chip ports.
+func (m *Machine) SetPcap(p *soc.PcapSink) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.Ports.SetPcap(p)
+}
+
+// IngressDrops returns the number of ingress frames dropped on port due to a full queue.
+func (m *Machine) IngressDrops(port uint8) uint64 {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.Ports.IngressDrops(port)
+}
+
+// EgressDrops returns the number of frames dropped leaving port because its attachment RX was full.
+func (m *Machine) EgressDrops(port uint8) uint64 {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.Ports.EgressDrops(port)
+}
+
+// IngressQueueLen returns the number of frames waiting on port for the next StepBatch.
+func (m *Machine) IngressQueueLen(port uint8) int {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.Ports.IngressQueueLen(port)
+}
+
+// IngressFrame queues frame as arriving on front chip port p for the next StepBatch.
+func (m *Machine) IngressFrame(port uint8, frame []byte) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	if _, dropped := m.Ports.EnqueueIngress(port, frame); dropped && m.Fabric.IngressActive(port) {
+		m.Fabric.CountRXDrop(port)
+	}
+}
+
+func (m *Machine) drainIngressLocked() {
+	m.Ports.DrainIngress(func(port uint8, frame []byte) {
+		m.routeEgressLocked(m.Fabric.Ingress(port, frame))
+	})
+}
+
+func (m *Machine) handleCPUTX(eth []byte, tag soc.CPUTag, hasTag bool) {
+	if mac, ok := m.Ports.ObserveCPUTX(eth, tag, hasTag); ok {
+		m.Fabric.SetSwitchMAC(mac)
+	}
+	m.routeEgressLocked(m.Fabric.CPUTX(eth, tag, hasTag))
+}
+
+func (m *Machine) routeEgressLocked(out []soc.Egress) {
+	cpuPort := m.Ports.CPUPort()
+	for _, e := range out {
+		if e.Port == cpuPort {
+			if m.Fabric.InjectCPURX(e.Frame, e.SrcPort) {
+				m.Ports.RecordCPURX(e.Frame, e.SrcPort)
+				m.Fabric.CountTX(cpuPort, e.Frame)
+			} else {
+				m.Fabric.CountTXDrop(cpuPort)
+			}
+			continue
+		}
+		if sent, dropped := m.Ports.DeliverPort(e.Port, e.Frame); sent {
+			m.Fabric.CountTX(e.Port, e.Frame)
+		} else if dropped {
+			m.Fabric.CountTXDrop(e.Port)
+		}
+	}
+}

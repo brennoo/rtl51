@@ -19,7 +19,7 @@ While binary-compatible with standard 8051 object code (flags, arithmetic result
 
 ### Implementation
 
-- Source: [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`dwCycles`, `CPU.Step`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.StepTimersAndInterrupts`, `CPU.dispatchISR`), [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go) (`SystemClockHz`, `clocksPerCycle`, `CyclesPerSecond`, `SoC.StepBatch`)
+- Source: [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`dwCycles`, `CPU.Step`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.StepTimersAndInterrupts`, `CPU.dispatchISR`), [`pkg/fabric/rtl837x/fabric.go`](../../pkg/fabric/rtl837x/fabric.go) (`SystemClockHz`, `clocksPerCycle`, `CyclesPerSecond`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`Machine.StepBatch`)
 - Relevant constants: `clocksPerCycle = 4`, `movxBaseCycles = 2`, `ckconStretch = 0x07`, `vectorCycles = 4`, `cyclesPerClk12 = 3`
 
 `CPU.Step()` executes instructions atomically at instruction-cycle granularity rather than simulating individual `C1`–`C4` clock edges:
@@ -33,7 +33,7 @@ While binary-compatible with standard 8051 object code (flags, arithmetic result
 
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestDW8051InstructionCycles`, `TestOpcodeTable`, `TestArithmeticAndFlags`, `TestTimerTicksOncePerMachineCycle`
-  - [`pkg/rtl837x/regression_test.go`](../../pkg/rtl837x/regression_test.go): `TestSecondTicksOnEveryPeriodBoundary`
+  - [`pkg/machine/machine_test.go`](../../pkg/machine/machine_test.go): `TestSecondTicksOnEveryPeriodBoundary`
 - Needed:
   - Exhaustive table check asserting every non-`MOVX` entry in `dwCycles` against its instruction length/class if `dwCycles` is ever refactored.
 
@@ -174,18 +174,18 @@ Neither `por_n` nor `rst_in_n` clears external or internal RAM (`IRAM` contents 
 
 ### Applicability to RTL837x
 
-- **Confirmed:** Power-on boot starts at `0x0000` with `PSBANK = 0x01` (selecting Bank 1 above the 16 KB common window). RTL837x also supports software-triggered chip and NIC resets through switchcore register `RegReset` (`0x0024`), handled in [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go) (`SoC.softReset`) and [`pkg/rtl837x/asic.go`](../../pkg/rtl837x/asic.go).
+- **Confirmed:** Power-on boot starts at `0x0000` with `PSBANK = 0x01` (selecting Bank 1 above the 16 KB common window). RTL837x also supports software-triggered chip and NIC resets through switchcore register `RegReset` (`0x0024`), handled in [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`Machine.softReset`) and [`pkg/fabric/rtl837x/registers.go`](../../pkg/fabric/rtl837x/registers.go).
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.Reset`), [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go) (`SoC.softReset`, `SoC.resetSCON`)
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.Reset`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`Machine.softReset`), [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.Reset`)
 - Relevant constants: `VecReset = 0x0000`, `ckconReset = 0x01`
 
 ### Tests
 
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestDW8051InstructionCycles` (verifies `CKCON` reset value `0x01`)
-  - [`pkg/rtl837x/reset_test.go`](../../pkg/rtl837x/reset_test.go): `TestNICResetBitResetsOnlyNIC`, `TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments`, `TestStandaloneASICResetBits`
+  - [`pkg/machine/reset_rtl837x_test.go`](../../pkg/machine/reset_rtl837x_test.go): `TestNICResetBitResetsOnlyNIC`, `TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments`; [`pkg/fabric/rtl837x/registers_test.go`](../../pkg/fabric/rtl837x/registers_test.go): `TestStandaloneASICResetBits`
 - Needed:
   - Dedicated unit test in `pkg/mcs51` checking SFR reset defaults after mutating CPU state and calling `CPU.Reset()`.
 

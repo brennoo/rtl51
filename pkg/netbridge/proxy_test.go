@@ -15,7 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/brennoo/rtl51/pkg/rtl837x"
+	"github.com/brennoo/rtl51/pkg/machine"
+	"github.com/brennoo/rtl51/pkg/soc"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -348,13 +349,13 @@ func TestProxyRejectsOversizeRequestsWith413(t *testing.T) {
 type fakeSwitchHTTP struct {
 	stack  *stack.Stack
 	chanEP *channel.Endpoint
-	attach *rtl837x.Attachment
+	attach *soc.Attachment
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	reqs   chan string
 }
 
-func startFakeSwitchHTTP(t *testing.T, soc *rtl837x.SoC, chipPort uint8, initialIP [4]byte) *fakeSwitchHTTP {
+func startFakeSwitchHTTP(t *testing.T, soc *machine.Machine, chipPort uint8, initialIP [4]byte) *fakeSwitchHTTP {
 	t.Helper()
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},

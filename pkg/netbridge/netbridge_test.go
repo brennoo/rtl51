@@ -11,8 +11,9 @@ import (
 	"time"
 
 	"github.com/brennoo/rtl51/internal/testfw"
+	"github.com/brennoo/rtl51/pkg/fabric"
+	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
 	"github.com/brennoo/rtl51/pkg/firmware"
-	"github.com/brennoo/rtl51/pkg/rtl837x"
 )
 
 // httpClientTimeout is raised in netbridge_race_test.go, since -race slows the emulated CPU enough to need it.
@@ -231,7 +232,7 @@ func TestTwoSwitchesDualWebUISameImage(t *testing.T) {
 		t.Fatalf("LoadReadOnly: %v", err)
 	}
 	macB, _ := net.ParseMAC("02:00:00:00:00:02")
-	rawB, infoB, err := rtl837x.OverrideMAC(rawA, infoA, macB)
+	rawB, infoB, err := firmware.OverrideMAC(rawA, infoA, macB)
 	if err != nil {
 		t.Fatalf("OverrideMAC: %v", err)
 	}
@@ -294,7 +295,7 @@ func TestOverrideMACOnUpdateImage(t *testing.T) {
 	}
 	const wantMAC = "02:00:00:00:00:11"
 	mac, _ := net.ParseMAC(wantMAC)
-	patchedRaw, patchedInfo, err := rtl837x.OverrideMAC(raw, info, mac)
+	patchedRaw, patchedInfo, err := firmware.OverrideMAC(raw, info, mac)
 	if err != nil {
 		t.Fatalf("OverrideMAC: %v", err)
 	}
@@ -385,7 +386,11 @@ func TestRebootCGIRecoversCleanly(t *testing.T) {
 		t.Fatalf("expected reset post-reboot Port 1 counters below pre-reboot (pre tx=%d rx=%d, post tx=%d rx=%d)",
 			preTx, preRx, postTx, postRx)
 	}
-	if resyncs := soc.NIC.TXResyncs(); resyncs != 0 {
+	var resyncs uint64
+	soc.InspectFabric(func(f fabric.Fabric) {
+		resyncs = f.(*rtl837x.Fabric).NIC.TXResyncs()
+	})
+	if resyncs != 0 {
 		t.Fatalf("NIC TXResyncs = %d across reboot, want 0", resyncs)
 	}
 	checkMacFwdTable(t, newWebClient(t, bridge, bridge.SwitchIP().String()), bridge.HostMAC())

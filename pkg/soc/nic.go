@@ -1,12 +1,345 @@
 package soc
 
+import (
+	"encoding/binary"
+	"slices"
+	"sync"
+	"sync/atomic"
+
+	"github.com/brennoo/rtl51/pkg/mcs51"
+)
+
+// Shared DW8051 NIC ring buffer DMA SFR addresses.
+const (
+	SFR_NIC_DATA_L byte = 0xB3
+	SFR_NIC_DATA_H byte = 0xB4
+	SFR_NIC_RING_L byte = 0xB5
+	SFR_NIC_RING_H byte = 0xB6
+	SFR_NIC_CTRL   byte = 0xB7
+)
+
+const (
+	// MaxNICRXQueueDepth bounds pending CPU RX packets before frames are dropped.
+	MaxNICRXQueueDepth = 256
+	// NICRXControlHeadroom reserves tail capacity in the CPU RX queue for link-local control frames.
+	NICRXControlHeadroom = 32
+)
+
+// NICConfig parameterizes the silicon-specific differences of the shared DW8051 NIC DMA engine.
+type NICConfig struct {
+	RXRingBytes        int
+	TXRingBytes        int
+	DescLenOffset      int  // byte offset of 16-bit frame length inside 8-byte RX/TX descriptors (4 or 6)
+	DescLenBigEndian   bool // false on RTL837x (LE), true on RTL8367 (BE)
+	MinRXTaggedLen     int  // baseline minimum padded tagged frame length on CPU RX (68 or 72)
+	MinRXTaggedLenFunc func() int
+	RXIntBit           uint32 // RXIS interrupt bit mask (0x02 on RTL837x, 0x80 on RTL8367)
+}
+
+// NICTXFrame is a single frame extracted from the DW8051 NIC TX DMA ring.
+type NICTXFrame struct {
+	Eth    []byte
+	Tag    CPUTag
+	HasTag bool
+}
+
+// NICCore implements the shared DW8051 SFR 0xB3..0xB7 RX/TX circular ring DMA engine,
+// 0x8899 v4 CPU tag wrapping/parsing, control-frame RX preemption, and IPv4/TCP/UDP checksum offload.
+type NICCore struct {
+	mu        sync.Mutex
+	cfg       NICConfig
+	rxQueue   [][]byte
+	rxRing    []byte
+	txRing    []byte
+	txSlot    uint16
+	txHead    uint16
+	txSlots   uint16
+	rxSeq     byte
+	rxIntSts  atomic.Uint32
+	txResyncs uint64
+}
+
+// NewNICCore constructs a shared DW8051 NIC DMA core parameterized by cfg.
+func NewNICCore(cfg NICConfig) *NICCore {
+	if cfg.RXRingBytes <= 0 {
+		panic("soc.NewNICCore: RXRingBytes must be > 0")
+	}
+	if cfg.TXRingBytes <= 0 || cfg.TXRingBytes%8 != 0 {
+		panic("soc.NewNICCore: TXRingBytes must be > 0 and a multiple of 8")
+	}
+	if cfg.DescLenOffset < 0 || cfg.DescLenOffset > 6 {
+		panic("soc.NewNICCore: DescLenOffset must be in 0..6")
+	}
+	return &NICCore{
+		cfg:     cfg,
+		rxRing:  make([]byte, cfg.RXRingBytes),
+		txRing:  make([]byte, cfg.TXRingBytes),
+		txSlots: uint16(cfg.TXRingBytes / 8),
+	}
+}
+
+// Reset clears queued RX frames, DMA rings, ring pointers, and interrupt status to power-on state.
+func (n *NICCore) Reset() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.rxQueue = nil
+	clear(n.rxRing)
+	clear(n.txRing)
+	n.txSlot = 0
+	n.txHead = 0
+	n.rxSeq = 0
+	n.rxIntSts.Store(0)
+}
+
+// AttachSFRs hooks SFR_NIC_CTRL (0xB7) onto cpu for synchronous XDATA <-> NIC ring DMA transfers.
+func (n *NICCore) AttachSFRs(cpu *mcs51.CPU) {
+	cpu.SetSFRHooks(SFR_NIC_CTRL, func(c *mcs51.CPU, addr byte) byte {
+		return 0 // DMA completes synchronously
+	}, func(c *mcs51.CPU, addr, words8 byte) {
+		c.SetRawSFR(SFR_NIC_CTRL, 0)
+		if words8 == 0 {
+			return
+		}
+		xdataAddr := (uint16(c.RawSFR(SFR_NIC_DATA_H)) << 8) | uint16(c.RawSFR(SFR_NIC_DATA_L))
+		ringPtr := (uint16(c.RawSFR(SFR_NIC_RING_H)) << 8) | uint16(c.RawSFR(SFR_NIC_RING_L))
+		byteCount := int(words8) * 8
+
+		if ringPtr&0x8000 != 0 {
+			n.WriteTXDMA(int(ringPtr&0x7FFF), c.XDATA[:], xdataAddr, byteCount)
+			return
+		}
+		n.ReadRXDMA(int(ringPtr&0x3FFF), c.XDATA[:], xdataAddr, byteCount)
+	})
+}
+
+// WriteTXDMA copies count bytes from xdata[addr:] into the TX ring at ringOff and advances txHead.
+func (n *NICCore) WriteTXDMA(ringOff int, xdata []byte, addr uint16, count int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	newHead, resync := WriteTXRingDMA(n.txRing, n.txSlot, n.txHead, ringOff, xdata, addr, count)
+	if resync {
+		n.txResyncs++
+		return
+	}
+	n.txHead = newHead
+}
+
+// ReadRXDMA copies count bytes circularly from the staged RX ring at ringOff into xdata[addr:].
+func (n *NICCore) ReadRXDMA(ringOff int, xdata []byte, addr uint16, count int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	avail := len(xdata) - int(addr)
+	if count <= 0 || avail <= 0 {
+		return
+	}
+	copyFromRing(xdata[int(addr):int(addr)+min(count, avail)], n.rxRing, ringOff)
+}
+
+// InjectRXFrame wraps ethFrame in an 8-byte 0x8899 v4 CPU tag and 8-byte RX ring descriptor
+// and stages or queues it for DW8051 consumption. It returns false when dropped.
+func (n *NICCore) InjectRXFrame(ethFrame []byte, srcPort byte) bool {
+	if len(ethFrame) < 14 {
+		return false
+	}
+	minRXLen := n.cfg.MinRXTaggedLen
+	if n.cfg.MinRXTaggedLenFunc != nil {
+		minRXLen = n.cfg.MinRXTaggedLenFunc()
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	ctrl := IsControlFrame(ethFrame)
+	limit := MaxNICRXQueueDepth - NICRXControlHeadroom
+	if ctrl {
+		limit = MaxNICRXQueueDepth
+	}
+	if len(n.rxQueue) >= limit {
+		return false
+	}
+
+	n.rxSeq++
+	taggedLen := max(len(ethFrame)+8, minRXLen)
+
+	pkt := make([]byte, 8+taggedLen)
+	pkt[0] = n.rxSeq
+	pkt[3] = srcPort & 0x0F
+	if n.cfg.DescLenBigEndian {
+		binary.BigEndian.PutUint16(pkt[n.cfg.DescLenOffset:], uint16(taggedLen))
+	} else {
+		binary.LittleEndian.PutUint16(pkt[n.cfg.DescLenOffset:], uint16(taggedLen))
+	}
+	WriteCPUTaggedFrame(pkt[8:], ethFrame, 0, uint16(srcPort))
+
+	if ctrl && len(n.rxQueue) > 1 {
+		// Deliver link-local control frames ahead of queued data floods without disturbing rxQueue[0] in rxRing.
+		pos := 1
+		for pos < len(n.rxQueue) && IsControlFrame(n.rxQueue[pos][8:]) {
+			pos++
+		}
+		n.rxQueue = slices.Insert(n.rxQueue, pos, pkt)
+	} else {
+		n.rxQueue = append(n.rxQueue, pkt)
+		if len(n.rxQueue) == 1 {
+			n.stageNextRXLocked()
+		}
+	}
+	n.rxIntSts.Or(n.cfg.RXIntBit)
+	return true
+}
+
+// ConsumeRX retires the staged RX packet, stages the next queued packet if any, and updates RXIS.
+func (n *NICCore) ConsumeRX() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.rxQueue) > 0 {
+		n.rxQueue = n.rxQueue[1:]
+		n.stageNextRXLocked()
+	}
+	if len(n.rxQueue) > 0 {
+		n.rxIntSts.Or(n.cfg.RXIntBit)
+	} else {
+		n.rxIntSts.And(^n.cfg.RXIntBit)
+	}
+}
+
+// DrainTX extracts every complete packet from txSlot up to txHead, resyncing on bad descriptors.
+func (n *NICCore) DrainTX() []NICTXFrame {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var out []NICTXFrame
+	for n.txSlot != n.txHead {
+		f, ok := n.extractTXFrameLocked()
+		if !ok {
+			n.txSlot = n.txHead
+			n.txResyncs++
+			break
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// RXAvailableBytes returns the byte length of the currently staged RX packet, or 0 if empty.
+func (n *NICCore) RXAvailableBytes() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.rxQueue) == 0 {
+		return 0
+	}
+	return len(n.rxQueue[0])
+}
+
+// RXQueueLen returns the number of packets waiting in the CPU RX queue.
+func (n *NICCore) RXQueueLen() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.rxQueue)
+}
+
+// TXSlots returns the total number of 8-byte TX ring slots.
+func (n *NICCore) TXSlots() uint16 {
+	return n.txSlots
+}
+
+// TXSlot returns the current consumer TX ring slot index (in 8-byte units).
+func (n *NICCore) TXSlot() uint16 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.txSlot
+}
+
+// TXResyncs returns the count of TX ring resyncs triggered by invalid descriptors or writes behind txSlot.
+func (n *NICCore) TXResyncs() uint64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.txResyncs
+}
+
+// IntStatus returns the current raw interrupt status flags.
+func (n *NICCore) IntStatus() uint32 {
+	return n.rxIntSts.Load()
+}
+
+// ClearIntStatus clears interrupt status bits indicated by mask (write-1-to-clear).
+func (n *NICCore) ClearIntStatus(mask uint32) {
+	n.rxIntSts.And(^mask)
+}
+
+// PumpIRQ asserts External Interrupt 1 (TCON.3 / IE1) when rxIEEnabled and RXIS are both set.
+func (n *NICCore) PumpIRQ(cpu *mcs51.CPU, rxIEEnabled bool) {
+	PumpEX1IRQ(cpu, rxIEEnabled, (n.rxIntSts.Load()&n.cfg.RXIntBit) != 0)
+}
+
+func (n *NICCore) stageNextRXLocked() {
+	clear(n.rxRing)
+	if len(n.rxQueue) == 0 {
+		return
+	}
+	copy(n.rxRing, n.rxQueue[0])
+}
+
+func (n *NICCore) extractTXFrameLocked() (NICTXFrame, bool) {
+	ringLen := len(n.txRing)
+	start := int(n.txSlot) * 8
+	offloadFlags := n.txRing[(start+1)%ringLen]
+	b0 := n.txRing[(start+n.cfg.DescLenOffset)%ringLen]
+	b1 := n.txRing[(start+n.cfg.DescLenOffset+1)%ringLen]
+	var frameLen int
+	if n.cfg.DescLenBigEndian {
+		frameLen = (int(b0) << 8) | int(b1)
+	} else {
+		frameLen = int(b0) | (int(b1) << 8)
+	}
+
+	slots := uint16((frameLen + 8 + 7) / 8)
+	if frameLen < 14 || frameLen > 1600 || slots > (n.txHead-n.txSlot)%n.txSlots {
+		return NICTXFrame{}, false
+	}
+	n.txSlot = (n.txSlot + slots) % n.txSlots
+	raw := make([]byte, frameLen)
+	copyFromRing(raw, n.txRing, start+8)
+
+	eth, tag, hasTag := ParseCPUTag(raw)
+	if offloadFlags&0x07 != 0 {
+		ComputeChecksums(eth)
+	}
+	return NICTXFrame{Eth: eth, Tag: tag, HasTag: hasTag}, true
+}
+
+func copyFromRing(dst, ring []byte, ringOff int) {
+	ringLen := len(ring)
+	off := ((ringOff % ringLen) + ringLen) % ringLen
+	for len(dst) > 0 {
+		n := copy(dst, ring[off:])
+		dst = dst[n:]
+		off = 0
+	}
+}
+
+func copyToRing(ring, src []byte, ringOff int) {
+	ringLen := len(ring)
+	off := ((ringOff % ringLen) + ringLen) % ringLen
+	for len(src) > 0 {
+		n := copy(ring[off:], src)
+		src = src[n:]
+		off = 0
+	}
+}
+
 // WriteTXRingDMA copies count bytes from xdata[addr:] into an 8-byte-slot circular TX ring
 // at ringOff and returns the updated producer slot head. If the write starts more than half a
 // ring ahead of txSlot beyond pending slots, it returns resync=true instead of advancing txHead.
 func WriteTXRingDMA(ring []byte, txSlot, txHead uint16, ringOff int, xdata []byte, addr uint16, count int) (newHead uint16, resync bool) {
 	slots := uint16(len(ring) / 8)
-	for i := range count {
-		ring[(ringOff+i)%len(ring)] = xdata[addr+uint16(i)]
+	if count > 0 {
+		if int(addr)+count <= len(xdata) {
+			copyToRing(ring, xdata[int(addr):int(addr)+count], ringOff)
+		} else {
+			tail := len(xdata) - int(addr)
+			copyToRing(ring, xdata[int(addr):], ringOff)
+			copyToRing(ring, xdata[:min(count-tail, len(xdata))], ringOff+tail)
+		}
 	}
 	pending := (txHead - txSlot) % slots
 	if start := (uint16(ringOff/8) - txSlot) % slots; start > pending && start > slots/2 {

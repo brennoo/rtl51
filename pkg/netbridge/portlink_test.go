@@ -16,8 +16,11 @@ import (
 	"time"
 
 	"github.com/brennoo/rtl51/internal/testfw"
+	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
 	"github.com/brennoo/rtl51/pkg/firmware"
-	"github.com/brennoo/rtl51/pkg/rtl837x"
+	"github.com/brennoo/rtl51/pkg/machine"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 type memAddr string
@@ -98,7 +101,7 @@ func (c *memPacketConn) SetDeadline(t time.Time) error      { return nil }
 func (c *memPacketConn) SetReadDeadline(t time.Time) error  { return nil }
 func (c *memPacketConn) SetWriteDeadline(t time.Time) error { return nil }
 
-func newSyntheticSoC(t *testing.T) *rtl837x.SoC {
+func newSyntheticSoC(t *testing.T) *machine.Machine {
 	t.Helper()
 	raw := make([]byte, 0x80000)
 	for i := range raw {
@@ -106,11 +109,14 @@ func newSyntheticSoC(t *testing.T) *rtl837x.SoC {
 	}
 	raw[0], raw[1] = 0x00, 0x40
 	copy(raw[2:], []byte{0x80, 0xFE}) // SJMP $
-	s, err := rtl837x.NewSoC(raw, firmware.ImageInfo{Kind: firmware.ImageKindFullUnmanaged}, nil)
+	m, err := machine.New(raw, firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.FamilyRTL837x,
+	}, machine.Options{})
 	if err != nil {
-		t.Fatalf("NewSoC: %v", err)
+		t.Fatalf("machine.New: %v", err)
 	}
-	a := s.ASIC
+	a := m.Fabric.(*rtl837x.Fabric).ASIC
 	a.VLANTable[1] = 0x0207FFFF
 	a.Regs[rtl837x.RegVLANCtrl] = 1 << 2
 	a.Regs[rtl837x.RegVLANPortIgrFltr] = 0x3FF
@@ -126,7 +132,7 @@ func newSyntheticSoC(t *testing.T) *rtl837x.SoC {
 		a.Regs[r] = 0x1FF
 	}
 	a.Regs[rtl837x.RegL2PortLimitAct] = 1
-	return s
+	return m
 }
 
 func buildFrame(dst, src [6]byte, etype uint16, payloadLen int) []byte {
@@ -150,10 +156,10 @@ func TestParsePortSpec(t *testing.T) {
 		{"4=0.0.0.0:9006,peer=9007", PortSpec{FrontPort: 4, BindAddr: "0.0.0.0:9006", PeerAddr: "127.0.0.1:9007"}},
 		{"4=[::]:9006,peer=9007", PortSpec{FrontPort: 4, BindAddr: "[::]:9006", PeerAddr: "[::1]:9007"}},
 		{"5=:00", PortSpec{FrontPort: 5, BindAddr: "127.0.0.1:0"}},
-		{"2=:9002,speed=1G", PortSpec{FrontPort: 2, BindAddr: "127.0.0.1:9002", Speed: rtl837x.Speed1000M}},
-		{"2=9002,peer=9003,speed=2.5G", PortSpec{FrontPort: 2, BindAddr: "127.0.0.1:9002", PeerAddr: "127.0.0.1:9003", Speed: rtl837x.Speed2500M}},
-		{"6=:9006,speed=10g,peer=9007", PortSpec{FrontPort: 6, BindAddr: "127.0.0.1:9006", PeerAddr: "127.0.0.1:9007", Speed: rtl837x.Speed10G}},
-		{"7=:9007,speed=auto", PortSpec{FrontPort: 7, BindAddr: "127.0.0.1:9007", Speed: rtl837x.SpeedAuto}},
+		{"2=:9002,speed=1G", PortSpec{FrontPort: 2, BindAddr: "127.0.0.1:9002", Speed: soc.Speed1000M}},
+		{"2=9002,peer=9003,speed=2.5G", PortSpec{FrontPort: 2, BindAddr: "127.0.0.1:9002", PeerAddr: "127.0.0.1:9003", Speed: soc.Speed2500M}},
+		{"6=:9006,speed=10g,peer=9007", PortSpec{FrontPort: 6, BindAddr: "127.0.0.1:9006", PeerAddr: "127.0.0.1:9007", Speed: soc.Speed10G}},
+		{"7=:9007,speed=auto", PortSpec{FrontPort: 7, BindAddr: "127.0.0.1:9007", Speed: soc.SpeedAuto}},
 	}
 	for _, tc := range cases {
 		got, err := ParsePortSpec(tc.in)
@@ -280,9 +286,9 @@ func TestTwoSwitchesTunnelARPAndHTTP(t *testing.T) {
 		t.Fatalf("LoadReadOnly: %v", err)
 	}
 	var serialLog bytes.Buffer
-	socC, err := rtl837x.NewSoC(raw, info, &serialLog)
+	socC, err := machine.New(raw, info, machine.Options{SerialOut: &serialLog})
 	if err != nil {
-		t.Fatalf("NewSoC: %v", err)
+		t.Fatalf("machine.New: %v", err)
 	}
 	for range 1500 {
 		socC.StepBatch(100_000)
@@ -338,22 +344,22 @@ func TestTwoSwitchesTunnelARPAndHTTP(t *testing.T) {
 }
 
 func TestLoopbackStormStaysBounded(t *testing.T) {
-	soc := newSyntheticSoC(t)
+	sw := newSyntheticSoC(t)
 	// Cables 1<->2 and 3<->4 on one switch: each broadcast multiplies on every pass through the fabric.
-	defer ConnectPorts(t.Context(), soc, 1, soc, 2)()
-	defer ConnectPorts(t.Context(), soc, 3, soc, 4)()
+	defer ConnectPorts(t.Context(), sw, 1, sw, 2)()
+	defer ConnectPorts(t.Context(), sw, 3, sw, 4)()
 	looped := []uint8{1, 2, 3, 4}
 	drops := func() (n uint64) {
 		for _, p := range looped {
-			n += soc.IngressDrops(p) + soc.EgressDrops(p)
+			n += sw.IngressDrops(p) + sw.EgressDrops(p)
 		}
 		return n
 	}
 	step := func() {
-		soc.StepBatch(10)
+		sw.StepBatch(10)
 		for _, p := range looped {
-			if q := soc.IngressQueueLen(p); q > rtl837x.MaxPortQueueDepth {
-				t.Fatalf("port %d ingress queue = %d, exceeds %d", p, q, rtl837x.MaxPortQueueDepth)
+			if q := sw.IngressQueueLen(p); q > soc.MaxPortQueueDepth {
+				t.Fatalf("port %d ingress queue = %d, exceeds %d", p, q, soc.MaxPortQueueDepth)
 			}
 		}
 		time.Sleep(100 * time.Microsecond)
@@ -362,7 +368,7 @@ func TestLoopbackStormStaysBounded(t *testing.T) {
 	bcast := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 	mac := [6]byte{0x02, 0, 0, 0, 0, 0x01}
 	for range 4 {
-		soc.IngressFrame(0, buildFrame(bcast, mac, 0x0806, 46))
+		sw.IngressFrame(0, buildFrame(bcast, mac, 0x0806, 46))
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for drops() == 0 {
@@ -371,8 +377,8 @@ func TestLoopbackStormStaysBounded(t *testing.T) {
 		}
 		step()
 	}
-	if soc.IngressDrops(0) != 0 {
-		t.Fatalf("injection port 0 dropped %d frames", soc.IngressDrops(0))
+	if sw.IngressDrops(0) != 0 {
+		t.Fatalf("injection port 0 dropped %d frames", sw.IngressDrops(0))
 	}
 
 	// The storm keeps circulating while staying bounded.
@@ -385,10 +391,10 @@ func TestLoopbackStormStaysBounded(t *testing.T) {
 	}
 
 	// Single-port self-loopback also terminates cleanly on disconnect.
-	disconnectSelf := ConnectPorts(t.Context(), soc, 5, soc, 5)
-	soc.IngressFrame(0, buildFrame(bcast, mac, 0x0806, 46))
+	disconnectSelf := ConnectPorts(t.Context(), sw, 5, sw, 5)
+	sw.IngressFrame(0, buildFrame(bcast, mac, 0x0806, 46))
 	for range 20 {
-		soc.StepBatch(100)
+		sw.StepBatch(100)
 	}
 	disconnectSelf()
 }

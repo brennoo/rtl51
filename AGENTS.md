@@ -2,7 +2,7 @@
 
 ## DW8051 & RTL837x Hardware Reference
 
-Before changing DW8051 CPU, timer, interrupt, serial (UART), or memory/SFR-bus behavior in `pkg/mcs51` or `pkg/rtl837x`, consult [`docs/reference/README.md`](docs/reference/README.md):
+Before changing DW8051 CPU, timer, interrupt, serial (UART), or memory/SFR-bus behavior in `pkg/mcs51`, `pkg/soc`, `pkg/machine`, `pkg/fabric/rtl837x`, or `pkg/fabric/rtl8367`, consult [`docs/reference/README.md`](docs/reference/README.md):
 
 1. Check [`docs/reference/rtl837x-core-configuration.md`](docs/reference/rtl837x-core-configuration.md) first to verify whether a DW8051 synthesis option or custom SFR exists on the RTL837x target.
 2. Treat the Synopsys *DW8051 MacroCell Solution Databook* (v3.2a) notes in `docs/reference/` as the behavioral specification for implemented core features; do not substitute generic 12-clock 8051 timing assumptions.

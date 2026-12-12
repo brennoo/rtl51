@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/brennoo/rtl51/pkg/firmware"
+	"github.com/brennoo/rtl51/pkg/machine"
 )
 
 func main() {
@@ -211,19 +212,25 @@ func cmdBoot(args []string) {
 		fmt.Fprintf(os.Stderr, "Error loading firmware: %v\n", err)
 		os.Exit(1)
 	}
-	raw, info, err = firmware.OverrideMAC(raw, info, overrideMAC)
+	if len(overrideMAC) > 0 {
+		raw, info, err = firmware.OverrideMAC(raw, info, overrideMAC)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error applying -mac: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	emuSoc, err := machine.New(raw, info, machine.Options{
+		SerialOut: os.Stdout,
+		PortMap:   opts.portMap,
+	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error applying -mac: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error initializing machine: %v\n", err)
 		os.Exit(1)
 	}
 
-	emuSoc, err := newSoCForImage(raw, info, os.Stdout)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error initializing SoC: %v\n", err)
-		os.Exit(1)
-	}
-
-	opts.info = info
+	opts.portMap = ""
+	opts.info = emuSoc.Info
 	if err := bootEmulator(emuSoc, opts); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)

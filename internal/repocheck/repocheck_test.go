@@ -17,6 +17,7 @@ import (
 
 	"github.com/brennoo/rtl51/internal/compatgen"
 	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/machine"
 )
 
 const modulePrefix = "github.com/brennoo/rtl51/"
@@ -196,21 +197,34 @@ func TestPackageImportDAG(t *testing.T) {
 		"pkg/netbridge": {
 			"pkg/soc": true,
 		},
-		"pkg/rtl837x": {
-			"pkg/mcs51":       true,
-			"pkg/chip":        true,
-			"pkg/chip/regmap": true,
-			"pkg/board":       true,
-			"pkg/firmware":    true,
-			"pkg/soc":         true,
+		"pkg/fabric": {
+			"pkg/mcs51": true,
+			"pkg/chip":  true,
+			"pkg/soc":   true,
 		},
-		"pkg/rtl8367": {
+		"pkg/fabric/rtl837x": {
 			"pkg/mcs51":       true,
 			"pkg/chip":        true,
 			"pkg/chip/regmap": true,
-			"pkg/board":       true,
-			"pkg/firmware":    true,
 			"pkg/soc":         true,
+			"pkg/fabric":      true,
+		},
+		"pkg/fabric/rtl8367": {
+			"pkg/mcs51":       true,
+			"pkg/chip":        true,
+			"pkg/chip/regmap": true,
+			"pkg/soc":         true,
+			"pkg/fabric":      true,
+		},
+		"pkg/machine": {
+			"pkg/mcs51":          true,
+			"pkg/chip":           true,
+			"pkg/board":          true,
+			"pkg/firmware":       true,
+			"pkg/soc":            true,
+			"pkg/fabric":         true,
+			"pkg/fabric/rtl837x": true,
+			"pkg/fabric/rtl8367": true,
 		},
 		"internal/compatgen": {
 			"pkg/chip":     true,
@@ -220,6 +234,16 @@ func TestPackageImportDAG(t *testing.T) {
 		"internal/compatgen/cmd/compatgen": {
 			"internal/compatgen": true,
 		},
+		"internal/conformance/soc": {
+			"pkg/soc":       true,
+			"pkg/board":     true,
+			"pkg/netbridge": true,
+		},
+		"internal/conformance/fabric": {
+			"pkg/fabric": true,
+			"pkg/soc":    true,
+			"pkg/chip":   true,
+		},
 		"internal/testfw": {},
 		"cmd/rtl51": {
 			"pkg/chip":      true,
@@ -227,8 +251,7 @@ func TestPackageImportDAG(t *testing.T) {
 			"pkg/firmware":  true,
 			"pkg/soc":       true,
 			"pkg/netbridge": true,
-			"pkg/rtl837x":   true,
-			"pkg/rtl8367":   true,
+			"pkg/machine":   true,
 		},
 	}
 
@@ -294,6 +317,7 @@ func TestNoGlobalInitRegistries(t *testing.T) {
 	dirs := []string{
 		"cmd",
 		"internal/compatgen",
+		"internal/conformance",
 		"internal/testfw",
 		"pkg/chip",
 		"pkg/board",
@@ -301,8 +325,8 @@ func TestNoGlobalInitRegistries(t *testing.T) {
 		"pkg/mcs51",
 		"pkg/soc",
 		"pkg/netbridge",
-		"pkg/rtl837x",
-		"pkg/rtl8367",
+		"pkg/fabric",
+		"pkg/machine",
 	}
 	for _, rel := range dirs {
 		for _, path := range nonTestGoFiles(t, filepath.Join(root, rel)) {
@@ -510,24 +534,6 @@ func scanVendorPurityFile(fset *token.FileSet, f *ast.File) []string {
 	return violations
 }
 
-func firmwareExportsFunc(t *testing.T, fwDir, funcName string) bool {
-	t.Helper()
-	fset := token.NewFileSet()
-	for _, path := range nonTestGoFiles(t, fwDir) {
-		f, err := parser.ParseFile(fset, path, nil, 0)
-		if err != nil {
-			t.Fatalf("parse %s: %v", path, err)
-		}
-		for _, decl := range f.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if ok && fn.Recv == nil && fn.Name.Name == funcName {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func TestSiliconVendorPurity(t *testing.T) {
 	root := repoRoot(t)
 	fset := token.NewFileSet()
@@ -545,13 +551,10 @@ func TestSiliconVendorPurity(t *testing.T) {
 		}
 	}
 
-	for _, rel := range []string{"pkg/chip", "pkg/board", "pkg/soc", "pkg/rtl8367"} {
+	for _, rel := range []string{"pkg/chip", "pkg/board", "pkg/soc", "pkg/fabric"} {
 		if _, err := os.Stat(filepath.Join(root, rel)); err == nil {
 			checkDir(rel)
 		}
-	}
-	if firmwareExportsFunc(t, filepath.Join(root, "pkg", "firmware"), "ReadLiveIP") {
-		checkDir("pkg/rtl837x")
 	}
 }
 
@@ -645,6 +648,14 @@ func TestChipFamilyCoverage(t *testing.T) {
 			if !c.Status.Valid() {
 				t.Errorf("family %q feature %q has invalid status %q", fam, feat.ID, c.Status)
 			}
+		}
+		if desc, ok := machine.DescriptorForFamily(fam); !ok || desc.FabricCtor == nil {
+			t.Errorf("machine.DescriptorForFamily(%q) missing or has nil FabricCtor", fam)
+		}
+	}
+	for desc := range machine.FamilyDescriptors() {
+		if !slices.Contains(declared, desc.Family) {
+			t.Errorf("machine.FamilyDescriptors() returned undeclared family %q", desc.Family)
 		}
 	}
 }

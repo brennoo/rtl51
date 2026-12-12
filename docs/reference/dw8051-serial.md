@@ -1,6 +1,6 @@
 # DW8051 Serial Interfaces (UART)
 
-This note documents the Synopsys DW8051 serial port modules (`DW8051_serial`), serial operating modes, `SCON`/`SBUF` flags, baud-rate equations, and the UART console emulation in [`pkg/soc`](../../pkg/soc), [`pkg/rtl837x`](../../pkg/rtl837x), and [`pkg/mcs51`](../../pkg/mcs51).
+This note documents the Synopsys DW8051 serial port modules (`DW8051_serial`), serial operating modes, `SCON`/`SBUF` flags, baud-rate equations, and the UART console emulation in [`pkg/soc`](../../pkg/soc), [`pkg/machine`](../../pkg/machine), and [`pkg/mcs51`](../../pkg/mcs51).
 
 ---
 
@@ -38,7 +38,7 @@ Unlike the DS80C320, the DW8051 does **not** implement framing-error detection o
 
 ### Implementation
 
-- Source: [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.AttachCPU`, `UARTConsole.Send`, `UARTConsole.PumpRX`, `UARTConsole.Reset`), [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go) (`SoC.SendSerial`, `SoC.StepBatch`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_SCON`, `SFR_SBUF`, `CPU.SetSerialTIPending`, `CPU.tryDispatchPriorityLevel`), [`pkg/firmware/image.go`](../../pkg/firmware/image.go) (`ImageInfo.SerialBaud`, `ImageInfo.SerialIRQDrivenTX`)
+- Source: [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.AttachCPU`, `UARTConsole.Send`, `UARTConsole.PumpRX`, `UARTConsole.Reset`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`Machine.SendSerial`, `Machine.StepBatch`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_SCON`, `SFR_SBUF`, `CPU.SetSerialTIPending`, `CPU.tryDispatchPriorityLevel`), [`pkg/firmware/image.go`](../../pkg/firmware/image.go) (`ImageInfo.SerialBaud`, `ImageInfo.SerialIRQDrivenTX`)
 - Relevant registers/constants: `SFR_SCON` (`0x98`), `SFR_SBUF` (`0x99`), `VecSerial` (`0x0023`)
 
 How `UARTConsole` models `Serial Port 0`:
@@ -54,7 +54,7 @@ How `UARTConsole` models `Serial Port 0`:
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestInterruptLatency` (persistent `RI` re-entry after `RETI + 1`), `TestSerialTXInterruptOneShot`
   - [`pkg/soc/uart_test.go`](../../pkg/soc/uart_test.go): `TestUARTConsolePolledAndIRQDrivenTX`, `TestUARTConsoleRXCooldownAndReset`
-  - [`pkg/rtl837x/soc_test.go`](../../pkg/rtl837x/soc_test.go): `TestSoCInterruptDrivenUARTTX`, plus non-`-short` boot tests `TestBootSWTG118ASV2` and `TestBootRTLPlayground`
+  - [`pkg/machine/machine_rtl837x_test.go`](../../pkg/machine/machine_rtl837x_test.go): `TestSoCInterruptDrivenUARTTX`, plus non-`-short` boot tests `TestBootSWTG118ASV2` and `TestBootRTLPlayground`
 - Needed: None.
 
 ### References
@@ -121,7 +121,7 @@ All four baud-rate equations below are directly specified by the Synopsys databo
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.advanceTimers`, Timer 2 baud-generator path), [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go) (`SystemClockHz`)
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.advanceTimers`, Timer 2 baud-generator path), [`pkg/fabric/rtl837x/fabric.go`](../../pkg/fabric/rtl837x/fabric.go) (`SystemClockHz`)
 
 ### Tests
 

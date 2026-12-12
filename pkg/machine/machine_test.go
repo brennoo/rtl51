@@ -1,0 +1,324 @@
+package machine
+
+import (
+	"bytes"
+	"net"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/brennoo/rtl51/pkg/board"
+	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/fabric"
+	"github.com/brennoo/rtl51/pkg/fabric/rtl8367"
+	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
+	"github.com/brennoo/rtl51/pkg/firmware"
+	"github.com/brennoo/rtl51/pkg/mcs51"
+	"github.com/brennoo/rtl51/pkg/soc"
+)
+
+func minimalLoopImage() []byte {
+	raw := bytes.Repeat([]byte{0xFF}, 0x80000)
+	raw[0], raw[1] = 0x00, 0x40
+	// NOP; SJMP $-2 (keeps CPU.Cycles odd across steps)
+	copy(raw[2:], []byte{0x00, 0x80, 0xFE})
+	return raw
+}
+
+func TestConfigPrecedenceAndErrors(t *testing.T) {
+	raw := minimalLoopImage()
+
+	// 1. Unknown family fails loudly instead of silently picking a fallback.
+	if _, err := New(raw, firmware.ImageInfo{}, Options{}); err == nil {
+		t.Fatal("New with empty/unknown family succeeded, want error")
+	}
+	if _, err := New(raw, firmware.ImageInfo{ChipFamily: "unknown"}, Options{}); err == nil {
+		t.Fatal("New with unknown ChipFamily succeeded, want error")
+	}
+
+	// 2. Options.PortMap > Options.Board > firmware.ResolveBoard > chip default.
+	overrideBoard := board.Profile{
+		Name:        "override-board",
+		Family:      chip.FamilyRTL837x,
+		FrontToChip: []uint8{8, 7, 6, 5},
+	}
+	fwInfo := firmware.ImageInfo{
+		ChipFamily:     chip.FamilyRTL837x,
+		ExpectedChipID: chip.IDRTL8372,
+		BoardName:      "fw-board",
+		BoardPortMap:   []uint8{3, 4, 5, 6},
+	}
+
+	mPortMap, err := New(raw, fwInfo, Options{
+		Board:   &overrideBoard,
+		PortMap: "4,5,6",
+	})
+	if err != nil {
+		t.Fatalf("New(PortMap): %v", err)
+	}
+	if got := mPortMap.BoardProfile(); got.Name != "custom" || !slices.Equal(got.FrontToChip, []uint8{4, 5, 6}) {
+		t.Fatalf("PortMap precedence failed: got %+v", got)
+	}
+	// Caller mutating returned BoardProfile must not mutate Machine's stored profile.
+	cloned := mPortMap.BoardProfile()
+	cloned.FrontToChip[0] = 99
+	if mPortMap.BoardProfile().FrontToChip[0] != 4 {
+		t.Fatal("mutating BoardProfile() leaked into Machine")
+	}
+
+	// Invalid PortMap fails loudly even if Board and firmware are valid.
+	if _, err := New(raw, fwInfo, Options{Board: &overrideBoard, PortMap: "0,4,5"}); err == nil {
+		t.Fatal("invalid RTL8372 PortMap succeeded, want error")
+	}
+
+	mBoard, err := New(raw, fwInfo, Options{Board: &overrideBoard})
+	if err != nil {
+		t.Fatalf("New(Board): %v", err)
+	}
+	if got := mBoard.BoardProfile(); got.Name != "override-board" || !slices.Equal(got.FrontToChip, []uint8{8, 7, 6, 5}) {
+		t.Fatalf("Board precedence failed: got %+v", got)
+	}
+
+	mFW, err := New(raw, fwInfo, Options{})
+	if err != nil {
+		t.Fatalf("New(firmware board): %v", err)
+	}
+	if got := mFW.BoardProfile(); got.Name != "fw-board" || !slices.Equal(got.FrontToChip, []uint8{3, 4, 5, 6}) {
+		t.Fatalf("firmware board precedence failed: got %+v", got)
+	}
+
+	mDefault, err := New(raw, firmware.ImageInfo{
+		ChipFamily:     chip.FamilyRTL837x,
+		ExpectedChipID: chip.IDRTL8372,
+	}, Options{})
+	if err != nil {
+		t.Fatalf("New(chip default): %v", err)
+	}
+	if got := mDefault.BoardProfile(); got.Name != board.HRUI4GT2SFP.Name {
+		t.Fatalf("chip default = %q, want %q", got.Name, board.HRUI4GT2SFP.Name)
+	}
+
+	// 3. Options.ChipFamily + Options.ChipID override ImageInfo.
+	mOverrideFam, err := New(raw, firmware.ImageInfo{ChipFamily: chip.FamilyRTL837x}, Options{
+		ChipFamily: chip.FamilyRTL8367,
+		ChipID:     uint32(chip.IDRTL8367C),
+	})
+	if err != nil {
+		t.Fatalf("New(ChipFamily override): %v", err)
+	}
+	if topo := mOverrideFam.Fabric.Topology(); topo.Family != chip.FamilyRTL8367 || topo.ChipID != uint32(chip.IDRTL8367C) {
+		t.Fatalf("topology override = %+v", topo)
+	}
+	if got := mOverrideFam.BoardProfile(); got.Name != board.TPLink5GT.Name {
+		t.Fatalf("RTL8367C default board = %q, want %q", got.Name, board.TPLink5GT.Name)
+	}
+}
+
+func TestSecondTicksOnEveryPeriodBoundary(t *testing.T) {
+	m, err := New(minimalLoopImage(), firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.FamilyRTL837x,
+	}, Options{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	f := m.Fabric.(*rtl837x.Fabric)
+	a := f.ASIC
+	a.Regs[rtl837x.RegL2AgeCtrl] = 1
+	rec := rtl837x.EncodeL2Unicast([6]byte{2, 0, 0, 0, 0, 1}, 1, 2, false, 7)
+	a.Regs[rtl837x.RegTblDataInA], a.Regs[rtl837x.RegTblDataInB], a.Regs[rtl837x.RegTblDataInC] = rec[0], rec[1], rec[2]
+	a.WriteReg(rtl837x.RegTblCtrl, (0x04<<8)|0x03)
+
+	const periods = 3
+	for m.Cycles() < periods*rtl837x.CyclesPerSecond {
+		m.StepBatch(100_000)
+	}
+	want := 7 - uint32(m.Cycles()/rtl837x.CyclesPerSecond)
+	if got := (a.L2Table[0][2] >> 2) & 0x07; got != want {
+		t.Fatalf("L2 entry age = %d after %d cycles, want %d", got, m.Cycles(), want)
+	}
+	if got := a.Regs[rtl837x.RegSecCounter]; got != 0 {
+		t.Fatalf("RegSecCounter = %d, want 0: only firmware writes it", got)
+	}
+}
+
+type fakeClockFabric struct {
+	cps         uint64
+	secondTicks int
+	cpuPort     uint8
+}
+
+func (f *fakeClockFabric) Topology() fabric.Topology {
+	return fabric.Topology{Family: "fake", NumChipPorts: 4, CPUPort: f.cpuPort, FrontPortMask: 0x7}
+}
+func (f *fakeClockFabric) AttachCPU(*mcs51.CPU)                        {}
+func (f *fakeClockFabric) PumpIRQ(*mcs51.CPU)                          {}
+func (f *fakeClockFabric) CyclesPerSecond() uint64                     { return f.cps }
+func (f *fakeClockFabric) SecondTick() []soc.Egress                    { f.secondTicks++; return nil }
+func (f *fakeClockFabric) Reset()                                      {}
+func (f *fakeClockFabric) SetPortAttached(uint8, bool)                 {}
+func (f *fakeClockFabric) SetPortSpeed(uint8, soc.PortSpeed)           {}
+func (f *fakeClockFabric) IngressActive(uint8) bool                    { return true }
+func (f *fakeClockFabric) Ingress(uint8, []byte) []soc.Egress          { return nil }
+func (f *fakeClockFabric) CPUTX([]byte, soc.CPUTag, bool) []soc.Egress { return nil }
+func (f *fakeClockFabric) InjectCPURX([]byte, uint8) bool              { return true }
+func (f *fakeClockFabric) SwitchMAC() [6]byte                          { return [6]byte{} }
+func (f *fakeClockFabric) SetSwitchMAC([6]byte)                        {}
+func (f *fakeClockFabric) CountTX(uint8, []byte)                       {}
+func (f *fakeClockFabric) CountRXDrop(uint8)                           {}
+func (f *fakeClockFabric) CountTXDrop(uint8)                           {}
+
+func TestDynamicClockFractionalAccumulator(t *testing.T) {
+	// NOP; NOP; SJMP $-2 -> cycles per Step() = 1, 1, 3 (or simple NOP loop: 0x00, 0x00, ...).
+	raw := bytes.Repeat([]byte{0x00}, 0x80000) // all NOPs so each CPU.Step() takes 1 cycle
+	raw[0], raw[1] = 0x00, 0x40
+	fc := soc.NewFlashController(soc.FlashMedia{Data: raw})
+	banker := soc.NewCodeBanker(fc)
+	cpu := mcs51.NewCPU(banker.ReadCode)
+	fake := &fakeClockFabric{cps: 100, cpuPort: 3}
+	m := &Machine{
+		CPU:     cpu,
+		Flash:   fc,
+		Banker:  banker,
+		UART:    soc.NewUARTConsole(nil, false),
+		Ports:   soc.NewPortMux(4, 3),
+		Fabric:  fake,
+		secRate: fake.CyclesPerSecond(),
+	}
+
+	// Half a second at 100 cycles/s (50 cycles -> 0 ticks), then switch to 200 cycles/s
+	// and step 100 cycles (another 0.5 s -> should total exactly 1 tick).
+	m.StepBatch(50)
+	if fake.secondTicks != 0 {
+		t.Fatalf("after 0.5 s: secondTicks = %d, want 0", fake.secondTicks)
+	}
+	fake.cps = 200
+	m.StepBatch(100)
+	if fake.secondTicks != 1 {
+		t.Fatalf("after 0.5s@100Hz + 0.5s@200Hz: secondTicks = %d, want 1", fake.secondTicks)
+	}
+
+	// Drop to 40 cycles/s and step 120 cycles -> +3 ticks (total 4).
+	fake.cps = 40
+	m.StepBatch(120)
+	if fake.secondTicks != 4 {
+		t.Fatalf("after +3.0s@40Hz: secondTicks = %d, want 4", fake.secondTicks)
+	}
+
+	// Soft reset resets fractional accumulator.
+	fake.cps = 100
+	m.StepBatch(90) // 0.9 s accumulated
+	m.softReset()
+	m.StepBatch(20) // only 0.2 s since reset -> must NOT tick prematurely
+	if fake.secondTicks != 4 {
+		t.Fatalf("after softReset + 0.2s: secondTicks = %d, want 4", fake.secondTicks)
+	}
+}
+
+func TestCPURXOverflowCountsTXDropAcrossFamilies(t *testing.T) {
+	frame := bytes.Repeat([]byte{0xFF}, 60)
+	copy(frame[6:12], []byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55})
+	frame[12], frame[13] = 0x08, 0x06
+
+	t.Run("rtl837x", func(t *testing.T) {
+		m, err := New(minimalLoopImage(), firmware.ImageInfo{
+			Kind:           firmware.ImageKindFullUnmanaged,
+			ChipFamily:     chip.FamilyRTL837x,
+			ExpectedChipID: chip.IDRTL8373,
+		}, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		f := m.Fabric.(*rtl837x.Fabric)
+		cpuPort := m.CPUPort()
+		limit := soc.MaxNICRXQueueDepth - soc.NICRXControlHeadroom
+		for range limit + 3 {
+			m.routeEgressLocked([]soc.Egress{{Port: cpuPort, SrcPort: 1, Frame: frame}})
+		}
+		if got := f.ASIC.MIB[cpuPort][rtl837x.MIBTxGoodCnt]; got != uint64(limit) {
+			t.Fatalf("RTL837x CPU MIBTxGoodCnt = %d, want %d", got, limit)
+		}
+		if got := f.ASIC.MIB[cpuPort][rtl837x.MIBOutDiscards] >> 32; got != 3 {
+			t.Fatalf("RTL837x CPU ifOutDiscards = %d, want 3", got)
+		}
+	})
+
+	t.Run("rtl8367", func(t *testing.T) {
+		m, err := New(minimalLoopImage(), firmware.ImageInfo{
+			Kind:           firmware.ImageKindFullManaged,
+			ChipFamily:     chip.FamilyRTL8367,
+			ExpectedChipID: uint32(chip.IDRTL8367C),
+		}, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		f := m.Fabric.(*rtl8367.Fabric)
+		cpuPort := m.CPUPort()
+		limit := soc.MaxNICRXQueueDepth - soc.NICRXControlHeadroom
+		for range limit + 2 {
+			m.routeEgressLocked([]soc.Egress{{Port: cpuPort, SrcPort: 0, Frame: frame}})
+		}
+		const mibOffIfOutDiscards = 74
+		const mibOffIfOutBroadcastPkts = 86
+		readMIB32 := func(wordOff int) uint32 {
+			mibOff := int(cpuPort)*0x7C + wordOff
+			f.ASIC.WriteReg16(rtl8367.RegMIBAddress, uint16(mibOff>>2))
+			base := mibOff & 3
+			lo := uint32(f.ASIC.ReadReg16(rtl8367.RegMIBCounter0 + uint16(base)))
+			hi := uint32(f.ASIC.ReadReg16(rtl8367.RegMIBCounter0 + uint16(base+1)))
+			return (hi << 16) | lo
+		}
+		if got := readMIB32(mibOffIfOutBroadcastPkts); got != uint32(limit) {
+			t.Fatalf("RTL8367 CPU ifOutBroadcastPkts = %d, want %d", got, limit)
+		}
+		if got := readMIB32(mibOffIfOutDiscards); got != 2 {
+			t.Fatalf("RTL8367 CPU ifOutDiscards = %d, want 2", got)
+		}
+	})
+}
+
+func TestNewWithMACOverrideOption(t *testing.T) {
+	raw := bytes.Repeat([]byte{0xFF}, 0x80000)
+	raw[0], raw[1] = 0x00, 0x40
+	info := firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.FamilyRTL837x,
+	}
+	mac, _ := net.ParseMAC("02:11:22:33:44:55")
+	if _, err := New(raw, info, Options{MAC: mac}); err == nil || !strings.Contains(err.Error(), "unmanaged") {
+		t.Fatalf("expected unmanaged MAC override error, got %v", err)
+	}
+}
+
+func TestResolveBoardUnknownModelFallsBackToFamilyDefault(t *testing.T) {
+	raw := minimalLoopImage()
+
+	m837x, err := New(raw, firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.FamilyRTL837x,
+	}, Options{ChipID: 0x83790000})
+	if err != nil {
+		t.Fatalf("New(RTL837x unknown model): %v", err)
+	}
+	if got := m837x.BoardProfile(); got.Name != board.HRUI8GT1SFP.Name || !slices.Equal(got.FrontToChip, board.HRUI8GT1SFP.FrontToChip) {
+		t.Fatalf("RTL837x fallback board = %+v, want %+v", got, board.HRUI8GT1SFP)
+	}
+
+	m8367, err := New(raw, firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.FamilyRTL8367,
+	}, Options{ChipID: 0x9999})
+	if err != nil {
+		t.Fatalf("New(RTL8367 unknown model): %v", err)
+	}
+	if got := m8367.BoardProfile(); got.Name != board.TPLink8GT.Name || !slices.Equal(got.FrontToChip, board.TPLink8GT.FrontToChip) {
+		t.Fatalf("RTL8367 fallback board = %+v, want %+v", got, board.TPLink8GT)
+	}
+
+	if _, err := New(raw, firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.Family("rtl9999"),
+	}, Options{}); err == nil || !strings.Contains(err.Error(), "unsupported chip family") {
+		t.Fatalf("expected unsupported chip family error, got %v", err)
+	}
+}

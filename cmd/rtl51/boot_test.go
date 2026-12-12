@@ -9,9 +9,11 @@ import (
 	"time"
 
 	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/fabric"
+	"github.com/brennoo/rtl51/pkg/fabric/rtl8367"
+	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
 	"github.com/brennoo/rtl51/pkg/firmware"
-	"github.com/brennoo/rtl51/pkg/rtl8367"
-	"github.com/brennoo/rtl51/pkg/rtl837x"
+	"github.com/brennoo/rtl51/pkg/machine"
 )
 
 func TestBootEmulatorReturnsAtMaxCycles(t *testing.T) {
@@ -22,15 +24,18 @@ func TestBootEmulatorReturnsAtMaxCycles(t *testing.T) {
 	}
 	raw[0], raw[1] = 0x00, 0x40
 	copy(raw[2:], []byte{0x80, 0xFE})
-	soc, err := rtl837x.NewSoC(raw, firmware.ImageInfo{Kind: firmware.ImageKindFullUnmanaged}, nil)
+	m, err := machine.New(raw, firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.FamilyRTL837x,
+	}, machine.Options{})
 	if err != nil {
-		t.Fatalf("NewSoC: %v", err)
+		t.Fatalf("machine.New: %v", err)
 	}
 
 	pcapPath := t.TempDir() + "/capture.pcapng"
 	done := make(chan error, 1)
 	go func() {
-		done <- bootEmulator(soc, bootOptions{
+		done <- bootEmulator(m, bootOptions{
 			httpAddr:  "127.0.0.1:0",
 			maxCycles: 1_000_000,
 			pcapPath:  pcapPath,
@@ -74,11 +79,14 @@ func TestBootEmulatorReturnsAtMaxCycles(t *testing.T) {
 	}
 	img[0], img[1] = 0x00, 0x40
 	copy(img[2:], []byte{0x80, 0xFE})
-	soc2, err := rtl837x.NewSoC(img, firmware.ImageInfo{Kind: firmware.ImageKindFullUnmanaged}, nil)
+	m2, err := machine.New(img, firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.FamilyRTL837x,
+	}, machine.Options{})
 	if err != nil {
-		t.Fatalf("NewSoC: %v", err)
+		t.Fatalf("machine.New: %v", err)
 	}
-	if err := bootEmulator(soc2, bootOptions{
+	if err := bootEmulator(m2, bootOptions{
 		mgmtFrontPort: 1,
 		portSpecs:     []string{"2=127.0.0.1:0,speed=1G"},
 		maxCycles:     100,
@@ -87,14 +95,18 @@ func TestBootEmulatorReturnsAtMaxCycles(t *testing.T) {
 	}
 	// After bootEmulator returns, its deferred link.Close() detached port 2, so re-attaching
 	// chip port 1 should still reflect the configured 1000M simulated link speed.
-	chip2, _ := soc2.Board.ChipPort(2)
-	soc2.Attach(chip2)
-	if got := (soc2.Reg(rtl837x.RegLinks) >> (4 * chip2)) & 0xF; got != 0x2 {
-		t.Fatalf("port 2 speed nibble = 0x%X, want 0x2 (1000M)", got)
+	chip2, _ := m2.BoardProfile().ChipPort(2)
+	m2.Attach(chip2)
+	var nibble uint32
+	m2.InspectFabric(func(f fabric.Fabric) {
+		nibble = (f.(*rtl837x.Fabric).ASIC.Regs[rtl837x.RegLinks] >> (4 * chip2)) & 0xF
+	})
+	if nibble != 0x2 {
+		t.Fatalf("port 2 speed nibble = 0x%X, want 0x2 (1000M)", nibble)
 	}
 
 	// Reject a -port tunnel on the same front port as -mgmt-port.
-	if err := bootEmulator(soc, bootOptions{
+	if err := bootEmulator(m, bootOptions{
 		mgmtFrontPort: 1,
 		portSpecs:     []string{"1=127.0.0.1:0"},
 		maxCycles:     100,
@@ -116,8 +128,6 @@ func TestBatchDurationIsEmulatedTime(t *testing.T) {
 }
 
 func TestBootEmulatorRearmsFastBootAfterSoftReset(t *testing.T) {
-	// Nested DJNZ loop (~512,000 cycles, well past fastBootCycles = 150,000) followed by a chip soft
-	// reset write (RegReset <= ResetChipBit) so reset fires while the loop is actively pacing.
 	code := []byte{
 		0x7A, 0x0A, // MOV R2, #10
 		0x79, 0x64, // MOV R1, #100
@@ -141,9 +151,12 @@ func TestBootEmulatorRearmsFastBootAfterSoftReset(t *testing.T) {
 	raw[0], raw[1] = 0x00, 0x40
 	copy(raw[2:], code)
 
-	soc, err := rtl837x.NewSoC(raw, firmware.ImageInfo{Kind: firmware.ImageKindFullUnmanaged}, nil)
+	m, err := machine.New(raw, firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.FamilyRTL837x,
+	}, machine.Options{})
 	if err != nil {
-		t.Fatalf("NewSoC: %v", err)
+		t.Fatalf("machine.New: %v", err)
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -151,17 +164,15 @@ func TestBootEmulatorRearmsFastBootAfterSoftReset(t *testing.T) {
 
 	const fastBoot uint64 = 150_000
 	var pacedBeforeReset, pacedDuringPostResetBoot, pacedAfterPostResetBoot atomic.Int64
-	// The wall clock is faked and only sleeping advances it, so a batch never outlasts its emulated
-	// time and the pacing sleeps happen however slow the host is.
 	wall := time.Unix(0, 0)
 	done := make(chan error, 1)
 	go func() {
-		done <- bootEmulatorWithContext(ctx, soc, bootOptions{
+		done <- bootEmulatorWithContext(ctx, m, bootOptions{
 			fastBootCycles: fastBoot,
 			sleep: func(d time.Duration) {
-				if soc.ResetCount() == 0 {
+				if m.ResetCount() == 0 {
 					pacedBeforeReset.Add(1)
-				} else if soc.CyclesSinceReset() < fastBoot {
+				} else if m.CyclesSinceReset() < fastBoot {
 					pacedDuringPostResetBoot.Add(1)
 				} else {
 					pacedAfterPostResetBoot.Add(1)
@@ -172,13 +183,11 @@ func TestBootEmulatorRearmsFastBootAfterSoftReset(t *testing.T) {
 		})
 	}()
 
-	// Wait until the emulator paces, resets once, runs unpaced through the re-armed fast-boot window,
-	// and resumes pacing afterward.
 	deadline := time.Now().Add(10 * time.Second)
 	for pacedAfterPostResetBoot.Load() == 0 {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for post-reset pacing (resets=%d before=%d during=%d after=%d)",
-				soc.ResetCount(), pacedBeforeReset.Load(), pacedDuringPostResetBoot.Load(), pacedAfterPostResetBoot.Load())
+				m.ResetCount(), pacedBeforeReset.Load(), pacedDuringPostResetBoot.Load(), pacedAfterPostResetBoot.Load())
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -195,7 +204,7 @@ func TestBootEmulatorRearmsFastBootAfterSoftReset(t *testing.T) {
 	}
 }
 
-func TestNewSoCForImageDispatchAndRTL8367Boot(t *testing.T) {
+func TestMachineDispatchAndRTL8367Boot(t *testing.T) {
 	raw := make([]byte, 0x80000)
 	for i := range raw {
 		raw[i] = 0xFF
@@ -203,31 +212,30 @@ func TestNewSoCForImageDispatchAndRTL8367Boot(t *testing.T) {
 	raw[0], raw[1] = 0x00, 0x40
 	copy(raw[2:], []byte{0x80, 0xFE})
 
-	s837x, err := newSoCForImage(raw, firmware.ImageInfo{ChipFamily: chip.FamilyRTL837x}, nil)
+	m837x, err := machine.New(raw, firmware.ImageInfo{ChipFamily: chip.FamilyRTL837x}, machine.Options{})
 	if err != nil {
-		t.Fatalf("newSoCForImage(rtl837x): %v", err)
+		t.Fatalf("machine.New(rtl837x): %v", err)
 	}
-	if _, ok := s837x.(*rtl837x.SoC); !ok {
-		t.Fatalf("newSoCForImage(rtl837x) type = %T, want *rtl837x.SoC", s837x)
+	if _, ok := m837x.Fabric.(*rtl837x.Fabric); !ok {
+		t.Fatalf("machine.New(rtl837x) Fabric type = %T, want *rtl837x.Fabric", m837x.Fabric)
 	}
 
-	s8367, err := newSoCForImage(raw, firmware.ImageInfo{
+	m8367, err := machine.New(raw, firmware.ImageInfo{
 		ChipFamily:     chip.FamilyRTL8367,
 		ExpectedChipID: uint32(rtl8367.ChipIDRTL8370B),
-	}, nil)
+	}, machine.Options{})
 	if err != nil {
-		t.Fatalf("newSoCForImage(rtl8367): %v", err)
+		t.Fatalf("machine.New(rtl8367): %v", err)
 	}
-	if _, err := newSoCForImage(raw, firmware.ImageInfo{ChipFamily: chip.FamilyUnknown}, nil); err == nil {
-		t.Fatal("newSoCForImage(FamilyUnknown) succeeded, want error")
+	if _, err := machine.New(raw, firmware.ImageInfo{ChipFamily: chip.FamilyUnknown}, machine.Options{}); err == nil {
+		t.Fatal("machine.New(FamilyUnknown) succeeded, want error")
 	}
-	emu8367, ok := s8367.(*rtl8367.SoC)
-	if !ok {
-		t.Fatalf("newSoCForImage(rtl8367) type = %T, want *rtl8367.SoC", s8367)
+	if _, ok := m8367.Fabric.(*rtl8367.Fabric); !ok {
+		t.Fatalf("machine.New(rtl8367) Fabric type = %T, want *rtl8367.Fabric", m8367.Fabric)
 	}
 
 	pcapPath := t.TempDir() + "/rtl8367.pcapng"
-	if err := bootEmulator(emu8367, bootOptions{
+	if err := bootEmulator(m8367, bootOptions{
 		mgmtFrontPort: 1,
 		portSpecs:     []string{"2=127.0.0.1:0,speed=100M"},
 		maxCycles:     1_000,
@@ -251,20 +259,24 @@ func TestNewSoCForImageDispatchAndRTL8367Boot(t *testing.T) {
 		}
 		off += blen
 	}
-	if idbs != int(emu8367.NumChipPorts()) || idbs != 11 {
+	if idbs != int(m8367.NumChipPorts()) || idbs != 11 {
 		t.Fatalf("rtl8367 pcap IDBs = %d, want 11", idbs)
 	}
 }
 
-func TestAllChipFamiliesHaveSoCFactory(t *testing.T) {
+func TestAllChipFamiliesHaveMachineDescriptor(t *testing.T) {
 	count := 0
 	for f := range chip.AllFamilies() {
 		count++
-		if _, ok := socFactories[f]; !ok {
-			t.Errorf("socFactories missing chip family %q", f)
+		if desc, ok := machine.DescriptorForFamily(f); !ok || desc.FabricCtor == nil {
+			t.Errorf("machine.DescriptorForFamily missing or nil FabricCtor for chip family %q", f)
 		}
 	}
-	if len(socFactories) != count {
-		t.Errorf("len(socFactories) = %d, want %d matching chip.AllFamilies()", len(socFactories), count)
+	regCount := 0
+	for range machine.FamilyDescriptors() {
+		regCount++
+	}
+	if regCount != count {
+		t.Errorf("len(machine.FamilyDescriptors) = %d, want %d matching chip.AllFamilies()", regCount, count)
 	}
 }
