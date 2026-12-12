@@ -134,6 +134,9 @@ const (
 // RegPort0Status (0x1352 + port) link status fields.
 const (
 	PortStatusSpeedMask  = regmap.RTL8367PortStatusSpeedMask // 0=10M, 1=100M, 2=1G
+	PortStatusSpeed10M   = regmap.RTL8367PortStatusSpeed10M
+	PortStatusSpeed100M  = regmap.RTL8367PortStatusSpeed100M
+	PortStatusSpeed1000M = regmap.RTL8367PortStatusSpeed1000M
 	PortStatusDuplexBit  = regmap.RTL8367PortStatusDuplexBit
 	PortStatusNWayBit    = regmap.RTL8367PortStatusNWayBit
 	PortStatusLinkBit    = regmap.RTL8367PortStatusLinkBit
@@ -141,10 +144,13 @@ const (
 	PortStatusRXPauseBit = regmap.RTL8367PortStatusRXPauseBit
 )
 
-// GPHY indirect OCP bridge (0x1D15, 0x1F00..0x1F04) and key GPHY OCP registers.
+// GPHY OCP direct window (0x2000..0x2FFF), indirect bridge (0x1D15, 0x1F00..0x1F04), and OCP addresses.
 const (
-	GPHYOCPMSB0Mask    = regmap.RTL8367GPHYOCPMSB0Mask    // bits [11:6] hold OCP addr [15:10]
-	GPHYOCPMSB0Default = regmap.RTL8367GPHYOCPMSB0Default // default prefix 0xA400
+	GPHYOCPMSB0Mask       = regmap.RTL8367GPHYOCPMSB0Mask       // bits [11:6] hold indirect OCP addr [15:10]
+	GPHYOCPMSB0DirectMask = regmap.RTL8367GPHYOCPMSB0DirectMask // bits [5:0] hold direct OCP addr [15:10]
+	GPHYOCPMSB0Default    = regmap.RTL8367GPHYOCPMSB0Default    // default prefix 0xA400 on both windows
+	GPHYDirectBase        = regmap.RTL8367GPHYDirectBase
+	GPHYDirectEnd         = regmap.RTL8367GPHYDirectEnd
 
 	IndrectAccessCmdBit     = regmap.RTL8367IndrectAccessCmdBit
 	IndrectAccessRWBit      = regmap.RTL8367IndrectAccessRWBit // 1=write, 0=read
@@ -153,8 +159,12 @@ const (
 	IndrectAccessPHYNumMask = regmap.RTL8367IndrectAccessPHYNumMask
 	IndrectAccessOCP5_1Mask = regmap.RTL8367IndrectAccessOCP5_1Mask
 
+	OCPMIIBMCR   = regmap.RTL8367OCPMIIBMCR
+	OCPMIIBMSR   = regmap.RTL8367OCPMIIBMSR
 	OCPMIIPHYID1 = regmap.RTL8367OCPMIIPHYID1 // MII PHYID1 (0x001C)
 	OCPMIIPHYID2 = regmap.RTL8367OCPMIIPHYID2 // MII PHYID2 (0xC942)
+	OCPMIIANAR   = regmap.RTL8367OCPMIIANAR
+	OCPMIIGBCR   = regmap.RTL8367OCPMIIGBCR
 	OCPPHYStatus = regmap.RTL8367OCPPHYStatus // PHY status (3 = LAN_ON)
 
 	OCPPatchStatus   = regmap.RTL8367OCPPatchStatus
@@ -194,9 +204,11 @@ type ASIC struct {
 	PHYOCP map[uint32]uint16 // key: (phy << 16) | ocpAddr
 	MIB    [mibMaxPorts][mibPortStride]uint16
 
-	portPeerSpeed   [mibMaxPorts]soc.PortSpeed
-	attachedMask    uint16
-	cyclesPerSecond atomic.Uint64
+	portPeerSpeed      [mibMaxPorts]soc.PortSpeed
+	attachedMask       uint16
+	portAdminDisabled  uint16
+	bmsrLinkLatchedLow uint8
+	cyclesPerSecond    atomic.Uint64
 
 	tracer      atomic.Pointer[soc.Tracer]
 	unsupported soc.UnsupportedReporter
@@ -249,6 +261,7 @@ func (a *ASIC) Reset() {
 	clear(a.Regs[:])
 	clear(a.PHYOCP)
 	clear(a.MIB[:])
+	a.portAdminDisabled = 0
 	a.initDefaults()
 	a.refreshAllFrontPorts()
 }
@@ -262,12 +275,11 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegGPIOIn2] = 0xFFFF
 	a.Regs[RegGPIOIn3] = 0xFFFF
 
-	a.Regs[RegPort0Status+uint16(a.cpuPort)] = 2 | PortStatusDuplexBit | PortStatusLinkBit
+	a.Regs[RegPort0Status+uint16(a.cpuPort)] = PortStatusSpeed1000M | PortStatusDuplexBit | PortStatusLinkBit
+	a.bmsrLinkLatchedLow = 0xFF
 
-	for phy := range uint32(maxFrontPorts) {
-		a.PHYOCP[(phy<<16)|uint32(OCPMIIPHYID1)] = 0x001C
-		a.PHYOCP[(phy<<16)|uint32(OCPMIIPHYID2)] = 0xC942
-		a.PHYOCP[(phy<<16)|uint32(OCPPHYStatus)] = 0x0003
+	for phy := range uint8(maxFrontPorts) {
+		a.initPHYDefaults(phy)
 	}
 }
 
@@ -276,68 +288,16 @@ func (a *ASIC) AttachSFRs(cpu *mcs51.CPU) {
 	soc.AttachSplitRegBus16(cpu, a)
 }
 
-// SetPortAttached sets whether an external peer is attached to front chip port p and refreshes link status.
-func (a *ASIC) SetPortAttached(port uint8, attached bool) {
-	if !a.isValidFrontPort(port) {
-		return
-	}
-	if attached {
-		a.attachedMask |= 1 << port
-	} else {
-		a.attachedMask &^= 1 << port
-	}
-	a.refreshPortStatus(port)
-}
-
-// AttachedFrontMask returns the bitmask of physical front chip ports currently attached.
-func (a *ASIC) AttachedFrontMask() uint16 {
-	return a.attachedMask
-}
-
-// SetPortPeerSpeed configures the simulated link partner speed for front chip port p.
-func (a *ASIC) SetPortPeerSpeed(port uint8, speed soc.PortSpeed) {
-	if !a.isValidFrontPort(port) {
-		return
-	}
-	a.portPeerSpeed[port] = speed
-	a.refreshPortStatus(port)
-}
-
-func (a *ASIC) isValidFrontPort(port uint8) bool {
-	return port < 16 && (a.frontPortMask>>port)&1 != 0
-}
-
-func (a *ASIC) refreshAllFrontPorts() {
-	for p := range uint8(maxFrontPorts) {
-		if (a.frontPortMask>>p)&1 != 0 {
-			a.refreshPortStatus(p)
-		}
-	}
-}
-
-func (a *ASIC) refreshPortStatus(port uint8) {
-	if (a.attachedMask>>port)&1 == 0 {
-		a.Regs[RegPort0Status+uint16(port)] = 0
-		return
-	}
-	var speedCode uint16
-	switch a.portPeerSpeed[port] {
-	case soc.Speed10M:
-		speedCode = 0
-	case soc.Speed100M:
-		speedCode = 1
-	default:
-		speedCode = 2 // 1000M max UTP speed
-	}
-	a.Regs[RegPort0Status+uint16(port)] = speedCode | PortStatusDuplexBit | PortStatusNWayBit | PortStatusLinkBit
-}
-
 // ReadReg16 reads a 16-bit switchcore register.
 func (a *ASIC) ReadReg16(reg uint16) uint16 {
 	if a.OnRegRead != nil {
 		if v, ok := a.OnRegRead(reg); ok {
 			return v
 		}
+	}
+	if reg >= GPHYDirectBase && reg <= GPHYDirectEnd {
+		phy, ocpAddr := a.decodeDirectPHYAddr(reg)
+		return a.readPHYOCP(phy, ocpAddr)
 	}
 	switch reg {
 	case RegChipID:
@@ -356,8 +316,11 @@ func (a *ASIC) ReadReg16(reg uint16) uint16 {
 
 // WriteReg16 writes a 16-bit switchcore register and runs reset/clock/OCP/MIB handlers.
 func (a *ASIC) WriteReg16(reg uint16, val uint16) {
-	switch reg {
-	case RegChipReset:
+	switch {
+	case reg >= GPHYDirectBase && reg <= GPHYDirectEnd:
+		phy, ocpAddr := a.decodeDirectPHYAddr(reg)
+		a.writePHYOCP(phy, ocpAddr, val)
+	case reg == RegChipReset:
 		a.Regs[RegChipReset] = val &^ (ChipResetBit | SwitchResetBit | DW8051ResetBit)
 		if val&(ChipResetBit|DW8051ResetBit) != 0 {
 			if a.OnSoftReset != nil {
@@ -370,21 +333,21 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 		if val&SwitchResetBit != 0 && a.OnSwitchReset != nil {
 			a.OnSwitchReset()
 		}
-	case RegGPIOIn0, RegGPIOIn1, RegGPIOIn2, RegGPIOIn3:
+	case reg == RegGPIOIn0 || reg == RegGPIOIn1 || reg == RegGPIOIn2 || reg == RegGPIOIn3:
 		// GPIO input registers are hardware-driven and read-only to firmware writes.
-	case RegDW8051Rdy:
+	case reg == RegDW8051Rdy:
 		a.Regs[RegDW8051Rdy] = val
 		a.cyclesPerSecond.Store(CyclesPerSecondFromStrap(val))
-	case RegMIBAddress:
+	case reg == RegMIBAddress:
 		a.Regs[RegMIBAddress] = val
 		base := uint32(val) * 4
 		for i := range 4 {
 			a.Regs[RegMIBCounter0+uint16(i)] = a.mibWord(base + uint32(i))
 		}
-	case RegMIBCtrl0:
+	case reg == RegMIBCtrl0:
 		a.Regs[RegMIBCtrl0] = 0
 		a.resetMIBs(val)
-	case RegIndrectAccessCtrl:
+	case reg == RegIndrectAccessCtrl:
 		if val&IndrectAccessCmdBit != 0 {
 			a.Regs[RegIndrectAccessCtrl] = 0
 			a.Regs[RegIndrectAccessStatus] = 0
@@ -407,22 +370,12 @@ func (a *ASIC) execIndirectPHY(ctrl uint16) {
 	ocpAddr := ((a.Regs[RegGPHYOCPMSB0] & GPHYOCPMSB0Mask) << 4) |
 		((addrReg & IndrectAccessOCP9_6Mask) >> 2) |
 		((addrReg & IndrectAccessOCP5_1Mask) << 1)
-	key := (uint32(phy) << 16) | uint32(ocpAddr)
 
 	if ctrl&IndrectAccessRWBit != 0 {
-		wdata := a.Regs[RegIndrectAccessWriteData]
-		a.PHYOCP[key] = wdata
-		if ocpAddr == OCPPatchCtrl {
-			statusKey := (uint32(phy) << 16) | uint32(OCPPatchStatus)
-			if wdata&OCPPatchReqBit != 0 {
-				a.PHYOCP[statusKey] |= OCPPatchReadyBit
-			} else {
-				a.PHYOCP[statusKey] &^= OCPPatchReadyBit
-			}
-		}
+		a.writePHYOCP(phy, ocpAddr, a.Regs[RegIndrectAccessWriteData])
 		return
 	}
-	a.Regs[RegIndrectAccessReadData] = a.PHYOCP[key]
+	a.Regs[RegIndrectAccessReadData] = a.readPHYOCP(phy, ocpAddr)
 }
 
 func (a *ASIC) mibWord(idx uint32) uint16 {
