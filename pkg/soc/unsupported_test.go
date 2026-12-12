@@ -17,6 +17,9 @@ func TestUnsupportedTrackerNilSafety(t *testing.T) {
 	if got := tracker.Snapshot(); got != nil {
 		t.Fatalf("nil Snapshot = %v, want nil", got)
 	}
+	if ev, ok := tracker.First(); ok {
+		t.Fatalf("nil First = (%+v, true), want false", ev)
+	}
 	if tracker.Len() != 0 || tracker.TotalHits() != 0 || tracker.FormatSummary() != "" {
 		t.Fatal("nil UnsupportedTracker returned non-zero state")
 	}
@@ -77,6 +80,20 @@ func TestUnsupportedTrackerDeduplicationSortingAndCallback(t *testing.T) {
 	tracker.Reset()
 	if tracker.Len() != 0 || tracker.TotalHits() != 0 || tracker.FormatSummary() != "" {
 		t.Fatal("Reset did not clear events")
+	}
+	if _, ok := tracker.First(); ok {
+		t.Fatal("Reset did not clear First()")
+	}
+
+	// First() must track chronological order, not alphabetical Snapshot() order.
+	tracker.ReportUnsupported("switch", "first-in-time", "", nil)
+	tracker.ReportUnsupported("acl", "sorts-first-alpha", "", nil)
+	firstEv, ok := tracker.First()
+	if !ok || firstEv.Subsystem != "switch" || firstEv.Key != "first-in-time" {
+		t.Fatalf("First() = (%+v, %v), want switch/first-in-time", firstEv, ok)
+	}
+	if snap := tracker.Snapshot(); len(snap) != 2 || snap[0].Subsystem != "acl" {
+		t.Fatalf("expected Snapshot() sorted alphabetically first, got %+v", snap)
 	}
 }
 

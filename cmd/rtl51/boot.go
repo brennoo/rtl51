@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -16,6 +17,62 @@ import (
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
+type obsOptions struct {
+	explainL2         bool
+	trace             string
+	traceFile         string
+	traceJSON         bool
+	warnUnsupported   bool
+	strictUnsupported bool
+}
+
+func buildObservability(cfg obsOptions, errOut io.Writer) (*soc.Tracer, *soc.UnsupportedTracker, io.Closer, error) {
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	mask, err := soc.ParseTraceMask(cfg.trace)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("invalid -trace: %w", err)
+	}
+	if cfg.explainL2 {
+		mask |= soc.TraceSwitch
+	}
+
+	var tracer *soc.Tracer
+	var traceCloser io.Closer
+	if mask == 0 {
+		if cfg.traceFile != "" {
+			return nil, nil, nil, fmt.Errorf("-trace-file requires -trace or -explain-l2")
+		}
+		if cfg.traceJSON {
+			return nil, nil, nil, fmt.Errorf("-trace-json requires -trace or -explain-l2")
+		}
+	} else {
+		out := errOut
+		if cfg.traceFile != "" {
+			f, err := os.Create(cfg.traceFile)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("create -trace-file %q: %w", cfg.traceFile, err)
+			}
+			out = f
+			traceCloser = f
+		}
+		format := soc.TraceText
+		if cfg.traceJSON {
+			format = soc.TraceJSONL
+		}
+		tracer = soc.NewTracer(out, mask, format)
+	}
+
+	var tracker *soc.UnsupportedTracker
+	if cfg.warnUnsupported || cfg.strictUnsupported {
+		tracker = soc.NewUnsupportedTracker(func(ev soc.UnsupportedEvent) {
+			fmt.Fprintf(errOut, "[rtl51] unsupported: %s\n", soc.FormatUnsupportedEvent(ev))
+		})
+	}
+	return tracer, tracker, traceCloser, nil
+}
+
 type bootOptions struct {
 	info           firmware.ImageInfo
 	httpAddr       string
@@ -26,6 +83,9 @@ type bootOptions struct {
 	mgmtFrontPort  int
 	portSpecs      []string
 	turbo          bool
+	obs            obsOptions
+	unsupported    *soc.UnsupportedTracker
+	errOut         io.Writer
 	fastBootCycles uint64              // 0 uses defaultFastBootCycles
 	sleep          func(time.Duration) // nil uses time.Sleep
 	now            func() time.Time    // nil uses time.Now
@@ -165,13 +225,24 @@ func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) e
 	if now == nil {
 		now = time.Now
 	}
+	errOut := opts.errOut
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	defer func() {
+		if (opts.obs.warnUnsupported || opts.obs.strictUnsupported) && opts.unsupported != nil {
+			if summary := opts.unsupported.FormatSummary(); summary != "" {
+				fmt.Fprint(errOut, summary)
+			}
+		}
+	}()
+
 	// Idle emulation is paced to real time unless -turbo or -max-cycles asks for full speed. HTTP, serial
 	// and front-port input lifts the pacing until inputBoost after the last of it.
 	const inputBoost = 100 * time.Millisecond
 	// A paced stretch that starts, or has fallen this far behind, paces from now instead of catching up.
 	const maxPaceLag = 100 * time.Millisecond
 	paced := !opts.turbo && opts.maxCycles == 0
-	cyclesPerSec := s.CyclesPerSecond()
 	var boostUntil time.Time
 	var due time.Time // when the wall clock catches up with the emulated clock
 	for ctx.Err() == nil {
@@ -184,6 +255,11 @@ func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) e
 			s.StepBatch(100_000)
 		} else {
 			s.StepBatch(stepChunk)
+		}
+		if opts.obs.strictUnsupported && opts.unsupported != nil {
+			if first, ok := opts.unsupported.First(); ok {
+				return fmt.Errorf("strict-unsupported triggered: %s", soc.FormatUnsupportedEvent(first))
+			}
 		}
 		curCycles := s.Cycles()
 		if opts.maxCycles > 0 && curCycles >= opts.maxCycles {
@@ -200,7 +276,7 @@ func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) e
 			if start.Sub(due) > maxPaceLag {
 				due = start
 			}
-			due = due.Add(batchDuration(curCycles-before, cyclesPerSec))
+			due = due.Add(batchDuration(curCycles-before, s.CyclesPerSecond()))
 			for now().Before(due) && ctx.Err() == nil && !bridge.Busy() && !s.InputPending() {
 				sleep(100 * time.Microsecond)
 			}

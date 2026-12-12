@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 
 	"github.com/brennoo/rtl51/pkg/board"
 	"github.com/brennoo/rtl51/pkg/chip"
@@ -79,6 +81,20 @@ func tplinkModelAndHWRev(info ImageInfo) (model string, hwRev uint32) {
 	return model, hwRev
 }
 
+func readFactoryString(b []byte) string {
+	end := len(b)
+	for i, c := range b {
+		if c == 0x00 || c == 0xFF {
+			end = i
+			break
+		}
+		if c < 0x20 || c > 0x7E {
+			return ""
+		}
+	}
+	return strings.TrimSpace(string(b[:end]))
+}
+
 func (tplinkProfile) PopulateInfo(data []byte, info *ImageInfo) {
 	info.ChipFamily = chip.FamilyRTL8367
 	if info.Container == ContainerUpdate {
@@ -101,6 +117,49 @@ func (tplinkProfile) PopulateInfo(data []byte, info *ImageInfo) {
 		if ip, _, ok := readFlashConfigIP(tplinkConfigMagicBytes, data, tplinkUserConfigOffset, true, true); ok {
 			info.IP = net.IPv4(ip[0], ip[1], ip[2], ip[3])
 		}
+	}
+
+	if len(data) >= tplinkFactoryOffset+tplinkFactorySize {
+		model := readFactoryString(data[tplinkFactoryOffset : tplinkFactoryOffset+0x40])
+		hwVer := readFactoryString(data[tplinkFactoryOffset+0x40 : tplinkFactoryOffset+0x80])
+		fwVer := readFactoryString(data[tplinkFactoryOffset+0x80 : tplinkFactoryOffset+tplinkFactorySize])
+		if model != "" || hwVer != "" || fwVer != "" {
+			info.Factory = &FactoryInfo{
+				Model:           model,
+				HardwareVersion: hwVer,
+				FirmwareVersion: fwVer,
+			}
+		}
+	}
+
+	blobs := findPublicKeyBlobs(data)
+	hasFullSignSlot := len(data) >= tplinkSignOffset+tplinkSignLength
+	var sigPresent bool
+	var sigVerified bool
+	if hasFullSignSlot {
+		sig := data[tplinkSignOffset : tplinkSignOffset+tplinkSignLength]
+		sigPresent = slices.ContainsFunc(sig, func(b byte) bool { return b != 0xFF && b != 0x00 })
+		if len(blobs) > 0 {
+			sigVerified = verifySignCheckSignature(blobs[0].pub, defaultFlashImage(nil).UID, sig)
+		}
+	}
+	var status string
+	switch {
+	case len(blobs) == 0:
+		status = "not-present"
+	case sigVerified:
+		status = "valid"
+	case sigPresent:
+		status = "present (re-signed on boot)"
+	case hasFullSignSlot:
+		status = "unsigned (re-signed on boot)"
+	default:
+		status = "pubkey-present (re-signed on boot)"
+	}
+	info.SignCheck = &SignCheckInfo{
+		PublicKeyBlobs:   len(blobs),
+		SignaturePresent: sigPresent,
+		Status:           status,
 	}
 }
 

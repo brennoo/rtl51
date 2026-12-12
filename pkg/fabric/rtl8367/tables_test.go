@@ -1,6 +1,9 @@
 package rtl8367
 
 import (
+	"bytes"
+	"encoding/json/v2"
+	"strings"
 	"testing"
 
 	"github.com/brennoo/rtl51/pkg/fabric"
@@ -147,5 +150,57 @@ func TestSwitchL2ForwardingAndTrapping(t *testing.T) {
 					len(f.Switch.macTable), f.NIC.Core().RXQueueLen(), softResets)
 			}
 		})
+	}
+}
+
+func TestSwitchCPUTXExplainActions(t *testing.T) {
+	macA := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0A}
+	macB := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0B}
+	swMAC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x99}
+
+	var buf bytes.Buffer
+	tr := soc.NewTracer(&buf, soc.TraceSwitch, soc.TraceJSONL)
+	f, err := New(fabric.Config{
+		ChipID:    uint32(ChipIDRTL8370B),
+		SwitchMAC: swMAC,
+		Tracer:    tr,
+	}, fabric.Callbacks{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	f.SetPortAttached(0, true)
+	f.SetPortAttached(1, true)
+	// Learn macA on port 0 so Allow=true can forward directly to port 0.
+	f.Ingress(0, makeEthFrame(swMAC, macA, 0x0800))
+	buf.Reset()
+
+	readAction := func() fabric.Action {
+		var rec struct {
+			Fields fabric.Explain `json:"fields"`
+		}
+		line := strings.TrimSpace(buf.String())
+		buf.Reset()
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("json.Unmarshal(%q): %v", line, err)
+		}
+		return rec.Fields.Action
+	}
+
+	// 1. hasTag && !tag.Allow floods exact port mask -> must explain as flood.
+	f.CPUTX(makeEthFrame(macA, swMAC, 0x0800), soc.CPUTag{PortMask: (1 << 0) | (1 << 1), Allow: false}, true)
+	if got := readAction(); got != fabric.ActionFlood {
+		t.Fatalf("CPUTX(!Allow) action = %q, want %q", got, fabric.ActionFlood)
+	}
+
+	// 2. hasTag && tag.Allow with unknown DA floods -> ActionFlood.
+	f.CPUTX(makeEthFrame(macB, swMAC, 0x0800), soc.CPUTag{PortMask: (1 << 0) | (1 << 1), Allow: true}, true)
+	if got := readAction(); got != fabric.ActionFlood {
+		t.Fatalf("CPUTX(Allow, unknown) action = %q, want %q", got, fabric.ActionFlood)
+	}
+
+	// 3. hasTag && tag.Allow with learned DA forwards -> ActionForward.
+	f.CPUTX(makeEthFrame(macA, swMAC, 0x0800), soc.CPUTag{PortMask: (1 << 0) | (1 << 1), Allow: true}, true)
+	if got := readAction(); got != fabric.ActionForward {
+		t.Fatalf("CPUTX(Allow, known) action = %q, want %q", got, fabric.ActionForward)
 	}
 }

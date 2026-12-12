@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
@@ -37,6 +38,7 @@ var _ UnsupportedReporter = (*UnsupportedTracker)(nil)
 type UnsupportedTracker struct {
 	mu      sync.Mutex
 	events  map[unsupportedKey]*UnsupportedEvent
+	first   atomic.Pointer[UnsupportedEvent]
 	onFirst func(UnsupportedEvent)
 }
 
@@ -80,8 +82,10 @@ func (t *UnsupportedTracker) ReportUnsupported(subsystem, key, detail string, cp
 			ev.HasCPU = true
 		}
 		t.events[k] = ev
+		evCopy := new(*ev)
+		t.first.CompareAndSwap(nil, evCopy)
 		if t.onFirst != nil {
-			firstCopy = new(*ev)
+			firstCopy = evCopy
 		}
 	}
 	t.mu.Unlock()
@@ -89,6 +93,18 @@ func (t *UnsupportedTracker) ReportUnsupported(subsystem, key, detail string, cp
 	if firstCopy != nil {
 		t.onFirst(*firstCopy)
 	}
+}
+
+// First returns the chronologically first unsupported event observed since creation or the last Reset.
+// Safe to call on a nil receiver without locking.
+func (t *UnsupportedTracker) First() (UnsupportedEvent, bool) {
+	if t == nil {
+		return UnsupportedEvent{}, false
+	}
+	if ev := t.first.Load(); ev != nil {
+		return *ev, true
+	}
+	return UnsupportedEvent{}, false
 }
 
 // Snapshot returns value copies of all recorded events sorted deterministically by (Subsystem, Key).
@@ -143,6 +159,7 @@ func (t *UnsupportedTracker) Reset() {
 	}
 	t.mu.Lock()
 	clear(t.events)
+	t.first.Store(nil)
 	t.mu.Unlock()
 }
 
