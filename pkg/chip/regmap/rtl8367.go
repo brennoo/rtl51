@@ -58,14 +58,20 @@ const (
 	RTL8367MagicIDUnlock    uint16 = 0x0249
 
 	RTL8367PortStatusSpeedMask  uint16 = 0x0003
+	RTL8367PortStatusSpeed10M   uint16 = 0
+	RTL8367PortStatusSpeed100M  uint16 = 1
+	RTL8367PortStatusSpeed1000M uint16 = 2
 	RTL8367PortStatusDuplexBit  uint16 = 1 << 2
 	RTL8367PortStatusNWayBit    uint16 = 1 << 3
 	RTL8367PortStatusLinkBit    uint16 = 1 << 4
 	RTL8367PortStatusTXPauseBit uint16 = 1 << 5
 	RTL8367PortStatusRXPauseBit uint16 = 1 << 6
 
-	RTL8367GPHYOCPMSB0Mask    uint16 = 0x0FC0
-	RTL8367GPHYOCPMSB0Default uint16 = 0x0A40
+	RTL8367GPHYOCPMSB0Mask       uint16 = 0x0FC0
+	RTL8367GPHYOCPMSB0DirectMask uint16 = 0x003F
+	RTL8367GPHYOCPMSB0Default    uint16 = 0x0A69
+	RTL8367GPHYDirectBase        uint16 = 0x2000
+	RTL8367GPHYDirectEnd         uint16 = 0x2FFF
 
 	RTL8367IndrectAccessCmdBit     uint16 = 1 << 0
 	RTL8367IndrectAccessRWBit      uint16 = 1 << 1
@@ -74,8 +80,12 @@ const (
 	RTL8367IndrectAccessPHYNumMask uint16 = 0x00E0
 	RTL8367IndrectAccessOCP5_1Mask uint16 = 0x001F
 
+	RTL8367OCPMIIBMCR   uint16 = 0xA400
+	RTL8367OCPMIIBMSR   uint16 = 0xA402
 	RTL8367OCPMIIPHYID1 uint16 = 0xA404
 	RTL8367OCPMIIPHYID2 uint16 = 0xA406
+	RTL8367OCPMIIANAR   uint16 = 0xA408
+	RTL8367OCPMIIGBCR   uint16 = 0xA412
 	RTL8367OCPPHYStatus uint16 = 0xA420
 
 	RTL8367OCPPatchStatus   uint16 = 0xB800

@@ -103,9 +103,9 @@ func (f *Fabric) SetPortSpeed(port uint8, speed soc.PortSpeed) {
 	f.ASIC.SetPortPeerSpeed(port, speed)
 }
 
-// IngressActive reports whether port is a valid front chip port on this silicon.
+// IngressActive reports whether port is an existing, admin-enabled front chip port.
 func (f *Fabric) IngressActive(port uint8) bool {
-	return f.ASIC.isValidFrontPort(port)
+	return f.ASIC.isValidFrontPort(port) && (f.ASIC.AdminEnabledMask()>>port)&1 != 0
 }
 
 // Ingress switches a frame received on front chip port p.

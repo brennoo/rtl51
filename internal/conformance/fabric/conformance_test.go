@@ -8,6 +8,7 @@ import (
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl8367"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 func prepareRTL837xVendorL2(f fabric.Fabric) {
@@ -31,6 +32,85 @@ func prepareRTL837xVendorL2(f fabric.Fabric) {
 	a.WriteReg(rtl837x.RegTblCtrl, (0x04<<8)|0x03)
 }
 
+func setRTL837xPortAdmin(f fabric.Fabric, port uint8, enabled bool) {
+	a := f.(*rtl837x.Fabric).ASIC
+	val := uint16(0x2058)
+	if !enabled {
+		val = 0x2858
+	}
+	a.WriteSMI(1<<port, 31, 0xA610, val)
+}
+
+func readRTL837xPortLink(f fabric.Fabric, port uint8) fabricconf.PortLinkState {
+	a := f.(*rtl837x.Fabric).ASIC
+	bit := uint32(1) << port
+	up := a.Regs[rtl837x.RegLinksSts]&bit != 0
+	if !up {
+		return fabricconf.PortLinkState{}
+	}
+	spdReg, shift := rtl837x.RegLinks, 4*uint32(port)
+	if port >= 8 {
+		spdReg, shift = rtl837x.RegLinks89, 4*uint32(port-8)
+	}
+	var spd soc.PortSpeed
+	switch (a.Regs[spdReg] >> shift) & 0xF {
+	case 0:
+		spd = soc.Speed10M
+	case 1:
+		spd = soc.Speed100M
+	case 2:
+		spd = soc.Speed1000M
+	case 5:
+		spd = soc.Speed2500M
+	case 6:
+		spd = soc.Speed5G
+	case 4:
+		spd = soc.Speed10G
+	}
+	return fabricconf.PortLinkState{
+		Up:         true,
+		Speed:      spd,
+		FullDuplex: a.Regs[rtl837x.RegLinksDuplex]&bit != 0,
+		TXPause:    a.Regs[rtl837x.RegLinksPause]&bit != 0,
+		RXPause:    a.Regs[rtl837x.RegLinksPause]&(bit<<16) != 0,
+	}
+}
+
+func setRTL8367PortAdmin(f fabric.Fabric, port uint8, enabled bool) {
+	a := f.(*rtl8367.Fabric).ASIC
+	a.WriteReg16(rtl8367.RegGPHYOCPMSB0, rtl8367.GPHYOCPMSB0Default)
+	bmcrReg := rtl8367.GPHYDirectBase | (uint16(port) << 5)
+	val := uint16(0x1140)
+	if !enabled {
+		val |= fabric.BMCRPowerDown
+	}
+	a.WriteReg16(bmcrReg, val)
+}
+
+func readRTL8367PortLink(f fabric.Fabric, port uint8) fabricconf.PortLinkState {
+	a := f.(*rtl8367.Fabric).ASIC
+	st := a.ReadReg16(rtl8367.RegPort0Status + uint16(port))
+	if st&rtl8367.PortStatusLinkBit == 0 {
+		return fabricconf.PortLinkState{}
+	}
+	var spd soc.PortSpeed
+	switch st & rtl8367.PortStatusSpeedMask {
+	case rtl8367.PortStatusSpeed10M:
+		spd = soc.Speed10M
+	case rtl8367.PortStatusSpeed100M:
+		spd = soc.Speed100M
+	case rtl8367.PortStatusSpeed1000M:
+		spd = soc.Speed1000M
+	}
+	return fabricconf.PortLinkState{
+		Up:         true,
+		Speed:      spd,
+		FullDuplex: st&rtl8367.PortStatusDuplexBit != 0,
+		TXPause:    st&rtl8367.PortStatusTXPauseBit != 0,
+		RXPause:    st&rtl8367.PortStatusRXPauseBit != 0,
+	}
+}
+
 func TestFabricConformance(t *testing.T) {
 	targets := []fabricconf.Target{
 		{
@@ -48,7 +128,9 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			PrepareL2: prepareRTL837xVendorL2,
+			PrepareL2:    prepareRTL837xVendorL2,
+			SetPortAdmin: setRTL837xPortAdmin,
+			ReadPortLink: readRTL837xPortLink,
 		},
 		{
 			Name:   "RTL8372",
@@ -65,7 +147,9 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			PrepareL2: prepareRTL837xVendorL2,
+			PrepareL2:    prepareRTL837xVendorL2,
+			SetPortAdmin: setRTL837xPortAdmin,
+			ReadPortLink: readRTL837xPortLink,
 		},
 		{
 			Name:   "RTL8370B",
@@ -82,6 +166,8 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
+			SetPortAdmin: setRTL8367PortAdmin,
+			ReadPortLink: readRTL8367PortLink,
 		},
 		{
 			Name:   "RTL8367C",
@@ -98,6 +184,8 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
+			SetPortAdmin: setRTL8367PortAdmin,
+			ReadPortLink: readRTL8367PortLink,
 		},
 	}
 

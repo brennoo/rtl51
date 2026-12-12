@@ -2,6 +2,7 @@ package rtl837x
 
 import (
 	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
@@ -158,12 +159,19 @@ func (a *ASIC) refreshPortStatus(port uint8) {
 		return
 	}
 
-	var adminEnabled, linkOK, fullDuplex, flowCtrl bool
+	var adminEnabled, linkOK, fullDuplex, txPause, rxPause bool
 	var speed uint32
 	if sdsID, isSDS := a.portSDSID(port); isSDS {
+		var flowCtrl bool
 		adminEnabled, linkOK, speed, fullDuplex, flowCtrl = a.resolveSDSConfig(port, sdsID)
+		txPause, rxPause = flowCtrl, flowCtrl
 	} else {
-		adminEnabled, linkOK, speed, fullDuplex, flowCtrl = a.resolveCopperConfig(port)
+		res := a.resolveCopperConfig(port)
+		adminEnabled, linkOK, fullDuplex = res.AdminEnabled, res.LinkOK, res.FullDuplex
+		txPause, rxPause = res.TXPause, res.RXPause
+		if linkOK {
+			speed = linkSpeedForPeer(res.Speed)
+		}
 	}
 
 	if adminEnabled {
@@ -181,10 +189,14 @@ func (a *ASIC) refreshPortStatus(port uint8) {
 		} else {
 			a.Regs[RegLinksDuplex] &^= bit
 		}
-		if flowCtrl && fullDuplex {
-			a.Regs[RegLinksPause] |= bit | bit<<16
-		} else {
-			a.Regs[RegLinksPause] &^= bit | bit<<16
+		a.Regs[RegLinksPause] &^= bit | bit<<16
+		if fullDuplex {
+			if txPause {
+				a.Regs[RegLinksPause] |= bit
+			}
+			if rxPause {
+				a.Regs[RegLinksPause] |= bit << 16
+			}
 		}
 	} else {
 		a.Regs[RegLinksSts] &^= bit | bit<<16
@@ -230,7 +242,7 @@ func (a *ASIC) resolveSDSConfig(port uint8, sdsID uint32) (adminEnabled, linkOK 
 	return true, true, speed, true, flowCtrl
 }
 
-func (a *ASIC) resolveCopperConfig(port uint8) (adminEnabled, linkOK bool, speed uint32, fullDuplex, flowCtrl bool) {
+func (a *ASIC) resolveCopperConfig(port uint8) fabric.LinkResult {
 	phy := uint32(port)
 	phycr := a.PHYRegs[(phy<<24)|(31<<16)|0xA610]
 	bmcr := a.PHYRegs[(phy<<24)|(31<<16)|0xA400]
@@ -240,59 +252,20 @@ func (a *ASIC) resolveCopperConfig(port uint8) (adminEnabled, linkOK bool, speed
 	anAdv := a.PHYRegs[(phy<<24)|(7<<16)|0x0010]
 	mgAdv := a.PHYRegs[(phy<<24)|(7<<16)|0x0020]
 
-	if (phycr|bmcr|pma)&0x0800 != 0 {
-		return false, false, 0, false, false
+	maxSpeed := Speed2500M
+	if a.isRTL8372Port3(port) {
+		maxSpeed = Speed10G
 	}
-
-	// Forced mode (AN disabled in MMD 7 reg 0x0000). IEEE 802.3 AN pause advertisement
-	// (MMD 7 reg 0x0010) does not apply while Auto-Negotiation is disabled.
-	if hasAN && anCtrl&0x1000 == 0 {
-		fullDuplex = bmcr&0x0100 != 0
-		switch (pma | bmcr) & 0x2040 {
-		case 0x0040:
-			speed = linkSpeed1000M
-		case 0x2000:
-			speed = linkSpeed100M
-		default:
-			speed = linkSpeed10M
-		}
-		return true, true, speed, fullDuplex, false
-	}
-
-	peer := a.portPeerSpeed[port]
-	flow := anAdv&0x0C00 != 0
-	// Only chip port 3 on RTL8372 can host an external 10GBASE-T copper PHY; internal and RTL8224
-	// copper PHYs are 2.5GBASE-T and cannot negotiate 5G/10G even when firmware broadcasts 0x1180.
-	canMultiG10 := a.isRTL8372Port3(port)
-	hasAdv := (canMultiG10 && mgAdv&0x1100 != 0) || mgAdv&0x0080 != 0 || gbcr&0x0300 != 0 || anAdv&0x01E0 != 0
-	if !hasAdv {
-		if peer != SpeedAuto {
-			return true, true, linkSpeedForPeer(peer), true, flow
-		}
-		return true, true, linkSpeed2500M, true, flow
-	}
-
-	type advCap struct {
-		speed      PortSpeed
-		linkSpeed  uint32
-		fullDuplex bool
-		advertised bool
-	}
-	caps := []advCap{
-		{Speed10G, linkSpeed10G, true, canMultiG10 && mgAdv&0x1000 != 0},
-		{Speed5G, linkSpeed5G, true, canMultiG10 && mgAdv&0x0100 != 0},
-		{Speed2500M, linkSpeed2500M, true, mgAdv&0x0080 != 0},
-		{Speed1000M, linkSpeed1000M, true, gbcr&0x0200 != 0},
-		{Speed1000M, linkSpeed1000M, false, gbcr&0x0100 != 0},
-		{Speed100M, linkSpeed100M, true, anAdv&0x0100 != 0},
-		{Speed100M, linkSpeed100M, false, anAdv&0x0080 != 0},
-		{Speed10M, linkSpeed10M, true, anAdv&0x0040 != 0},
-		{Speed10M, linkSpeed10M, false, anAdv&0x0020 != 0},
-	}
-	for _, c := range caps {
-		if c.advertised && (peer == SpeedAuto || c.speed <= peer) {
-			return true, true, c.linkSpeed, c.fullDuplex, c.fullDuplex && flow
-		}
-	}
-	return true, false, 0, false, false
+	return fabric.ResolveCopperLink(fabric.CopperConfig{
+		PowerDown:        (phycr|bmcr|pma)&fabric.BMCRPowerDown != 0,
+		ForcedMode:       hasAN && anCtrl&fabric.BMCRANEnable == 0,
+		ForcedSpeedBits:  pma | bmcr,
+		ForcedFullDuplex: bmcr&fabric.BMCRFullDuplex != 0,
+		ANAR:             anAdv,
+		GBCR:             gbcr,
+		MGAdv:            mgAdv,
+		MaxSpeed:         maxSpeed,
+		DefaultSpeed:     Speed2500M,
+		PeerSpeed:        a.portPeerSpeed[port],
+	})
 }

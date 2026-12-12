@@ -42,6 +42,8 @@ type Fabric interface {
 	Reset()
 	SetPortAttached(port uint8, attached bool)
 	SetPortSpeed(port uint8, speed soc.PortSpeed)
+	// IngressActive reports whether port is a valid, admin-enabled front chip port for switchcore
+	// ingress and hardware RX-drop MIB accounting (PortMux software queue drops are tracked separately).
 	IngressActive(port uint8) bool
 	Ingress(port uint8, frame []byte) []soc.Egress
 	CPUTX(frame []byte, tag soc.CPUTag, hasTag bool) []soc.Egress

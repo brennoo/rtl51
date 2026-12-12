@@ -9,16 +9,27 @@ import (
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
+// PortLinkState describes the normalized external link status observed from switchcore registers.
+type PortLinkState struct {
+	Up         bool
+	Speed      soc.PortSpeed
+	FullDuplex bool
+	TXPause    bool
+	RXPause    bool
+}
+
 // Target parameterizes a switchcore fabric implementation under conformance testing.
 type Target struct {
-	Name      string
-	Family    chip.Family
-	Model     chip.ModelSpec
-	PortA     uint8
-	PortB     uint8
-	PortC     uint8
-	New       func(t *testing.T, switchMAC [6]byte) fabric.Fabric
-	PrepareL2 func(f fabric.Fabric)
+	Name         string
+	Family       chip.Family
+	Model        chip.ModelSpec
+	PortA        uint8
+	PortB        uint8
+	PortC        uint8
+	New          func(t *testing.T, switchMAC [6]byte) fabric.Fabric
+	PrepareL2    func(f fabric.Fabric)
+	SetPortAdmin func(f fabric.Fabric, port uint8, enabled bool)
+	ReadPortLink func(f fabric.Fabric, port uint8) PortLinkState
 }
 
 // Run executes the cross-family L2 fabric conformance suite against target.
@@ -221,6 +232,77 @@ func Run(t *testing.T, target Target) {
 			wantMask := uint16(1<<target.PortA) | uint16(1<<target.PortC)
 			if mask := egressPortMask(out); mask&wantMask != wantMask || mask&(1<<target.PortB) != 0 {
 				t.Fatalf("post-reset unknown unicast flood = 0x%04X, want at least 0x%04X (preserves attachments, clears FDB)", mask, wantMask)
+			}
+		})
+
+		t.Run("PortAdminDisableAndLinkSpeed", func(t *testing.T) {
+			if target.SetPortAdmin == nil || target.ReadPortLink == nil {
+				t.Fatal("target missing SetPortAdmin or ReadPortLink hook")
+			}
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			// Verify SetPortSpeed reflects in switchcore link status registers.
+			for _, spd := range []soc.PortSpeed{soc.Speed10M, soc.Speed100M, soc.Speed1000M} {
+				f.SetPortSpeed(target.PortA, spd)
+				st := target.ReadPortLink(f, target.PortA)
+				if !st.Up || st.Speed != spd {
+					t.Fatalf("SetPortSpeed(%v): link state = %+v", spd, st)
+				}
+			}
+
+			// Learn macA on PortA while enabled, then admin-disable PortA.
+			f.Ingress(target.PortA, makeFrame(bcast, macA, 0x0806))
+			target.SetPortAdmin(f, target.PortA, false)
+
+			if f.IngressActive(target.PortA) {
+				t.Fatalf("IngressActive(%d) = true while admin-disabled", target.PortA)
+			}
+			if st := target.ReadPortLink(f, target.PortA); st.Up {
+				t.Fatalf("disabled port %d still reports link up: %+v", target.PortA, st)
+			}
+			if out := f.Ingress(target.PortA, makeFrame(bcast, macB, 0x0806)); len(out) != 0 {
+				t.Fatalf("disabled port %d forwarded broadcast: %+v", target.PortA, out)
+			}
+			if out := f.Ingress(target.PortA, makeFrame(bpdu, macB, 0x0026)); len(out) != 0 {
+				t.Fatalf("disabled port %d trapped BPDU: %+v", target.PortA, out)
+			}
+			if out := f.Ingress(target.PortB, makeFrame(macA, macB, 0x0800)); len(out) != 0 {
+				t.Fatalf("unicast to disabled port %d = %+v, want empty", target.PortA, out)
+			}
+			if mask := egressPortMask(f.Ingress(target.PortB, makeFrame(bcast, macB, 0x0806))); mask&(1<<target.PortA) != 0 {
+				t.Fatalf("broadcast flooded to disabled port %d: mask=0x%04X", target.PortA, mask)
+			}
+			if out := f.CPUTX(makeFrame(macA, swMAC, 0x0800), soc.CPUTag{PortMask: 1 << target.PortA}, true); len(out) != 0 {
+				t.Fatalf("CPUTX explicit mask egressed disabled port %d: %+v", target.PortA, out)
+			}
+			if mask := egressPortMask(f.CPUTX(makeFrame(bcast, swMAC, 0x0806), soc.CPUTag{}, false)); mask&(1<<target.PortA) != 0 {
+				t.Fatalf("untagged CPUTX egressed disabled port %d: mask=0x%04X", target.PortA, mask)
+			}
+
+			// Re-enabling restores link and IngressActive.
+			target.SetPortAdmin(f, target.PortA, true)
+			if !f.IngressActive(target.PortA) {
+				t.Fatalf("IngressActive(%d) = false after re-enable", target.PortA)
+			}
+			if st := target.ReadPortLink(f, target.PortA); !st.Up {
+				t.Fatalf("re-enabled port %d link down: %+v", target.PortA, st)
+			}
+
+			// Reset clears admin-disable and preserves attachment + simulated peer speed.
+			target.SetPortAdmin(f, target.PortA, false)
+			f.SetPortSpeed(target.PortA, soc.Speed100M)
+			f.Reset()
+			if target.PrepareL2 != nil {
+				target.PrepareL2(f)
+			}
+			if !f.IngressActive(target.PortA) {
+				t.Fatalf("IngressActive(%d) = false after Reset", target.PortA)
+			}
+			if st := target.ReadPortLink(f, target.PortA); !st.Up || st.Speed != soc.Speed100M {
+				t.Fatalf("post-Reset link state = %+v, want Up 100M", st)
 			}
 		})
 	})

@@ -117,15 +117,25 @@ func TestCopperPHYConfigReflection(t *testing.T) {
 	a.writePHY(uint32(p), 31, 0xA400, 0x0100)
 	checkPort(true, linkSpeed100M, true, false)
 
-	// AN restricted to 1000M Full with flow off, then flow on.
+	// AN restricted to 1000M Full with flow off, then sym/asym/both pause.
 	a.writePHY(uint32(p), 7, 0x0020, 0x0000)
 	a.writePHY(uint32(p), 31, 0xA412, 0x0200)
 	a.writePHY(uint32(p), 7, 0x0010, 0x0000)
 	a.writePHY(uint32(p), 7, 0x0000, 0x1200)
 	checkPort(true, linkSpeed1000M, true, false)
 
+	a.writePHY(uint32(p), 7, 0x0010, 0x0400)
+	checkPort(true, linkSpeed1000M, true, true)
+
 	a.writePHY(uint32(p), 7, 0x0010, 0x0C00)
 	checkPort(true, linkSpeed1000M, true, true)
+
+	// Asymmetric pause alone (0x0800) enables TX pause only (bit) while keeping RX pause (bit<<16) clear.
+	a.writePHY(uint32(p), 7, 0x0010, 0x0800)
+	bit := uint32(1) << p
+	if got := a.Regs[RegLinksPause] & (bit | bit<<16); got != bit {
+		t.Fatalf("asymmetric pause bits = 0x%08X, want TX-only 0x%08X", got, bit)
+	}
 
 	// RTL8372 port 3 supports 5G/10GBASE-T while ports 4..7 cap at 2.5G even if 0x1180 is broadcast.
 	a72 := NewASIC(chip8372)
