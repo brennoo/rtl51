@@ -20,16 +20,19 @@ type PortLinkState struct {
 
 // Target parameterizes a switchcore fabric implementation under conformance testing.
 type Target struct {
-	Name         string
-	Family       chip.Family
-	Model        chip.ModelSpec
-	PortA        uint8
-	PortB        uint8
-	PortC        uint8
-	New          func(t *testing.T, switchMAC [6]byte) fabric.Fabric
-	PrepareL2    func(f fabric.Fabric)
-	SetPortAdmin func(f fabric.Fabric, port uint8, enabled bool)
-	ReadPortLink func(f fabric.Fabric, port uint8) PortLinkState
+	Name             string
+	Family           chip.Family
+	Model            chip.ModelSpec
+	PortA            uint8
+	PortB            uint8
+	PortC            uint8
+	New              func(t *testing.T, switchMAC [6]byte) fabric.Fabric
+	PrepareL2        func(f fabric.Fabric)
+	SetPortAdmin     func(f fabric.Fabric, port uint8, enabled bool)
+	ReadPortLink     func(f fabric.Fabric, port uint8) PortLinkState
+	ConfigureVLAN    func(f fabric.Fabric, vid, mbr, untag uint16)
+	SetPortVLAN      func(f fabric.Fabric, port uint8, pvid uint16, aft fabric.AcceptFrameType, ingressFilter bool)
+	SetPortIsolation func(f fabric.Fabric, port uint8, allowedMask uint16)
 }
 
 // Run executes the cross-family L2 fabric conformance suite against target.
@@ -305,6 +308,83 @@ func Run(t *testing.T, target Target) {
 				t.Fatalf("post-Reset link state = %+v, want Up 100M", st)
 			}
 		})
+
+		t.Run("VLANForwardingTaggingAndFiltering", func(t *testing.T) {
+			if target.ConfigureVLAN == nil || target.SetPortVLAN == nil {
+				t.Fatal("target missing ConfigureVLAN or SetPortVLAN hook")
+			}
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			// VID 100: members A, B; A untagged, B tagged, C excluded.
+			mbr := uint16(1<<target.PortA) | uint16(1<<target.PortB)
+			target.ConfigureVLAN(f, 100, mbr, 1<<target.PortA)
+			target.SetPortVLAN(f, target.PortA, 100, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 100, fabric.AcceptTaggedOnly, true)
+			target.SetPortVLAN(f, target.PortC, 200, fabric.AcceptAll, true)
+
+			// 1. Untagged frame on A classifies to PVID 100 -> forwards tagged VID 100 to B, excludes C.
+			out := f.Ingress(target.PortA, makeFrame(macB, macA, 0x0800))
+			if len(out) != 1 || out[0].Port != target.PortB {
+				t.Fatalf("VID 100 flood from A = %+v, want [Port:%d]", out, target.PortB)
+			}
+			if binary.BigEndian.Uint16(out[0].Frame[12:14]) != 0x8100 || binary.BigEndian.Uint16(out[0].Frame[14:16]) != 100 {
+				t.Fatalf("tagged egress on B malformed: hdr=%x", out[0].Frame[:18])
+			}
+
+			// 2. Untagged frame on TaggedOnly port B is dropped before learning.
+			if drop := f.Ingress(target.PortB, makeFrame(macA, macC, 0x0800)); len(drop) != 0 {
+				t.Fatalf("AcceptTaggedOnly port %d forwarded untagged frame: %+v", target.PortB, drop)
+			}
+
+			// 3. Tagged VID 100 on non-member C is dropped by ingress filter.
+			if drop := f.Ingress(target.PortC, makeTaggedFrame(macB, macC, 100, 0x0800)); len(drop) != 0 {
+				t.Fatalf("ingress filter on port %d allowed non-member VID 100: %+v", target.PortC, drop)
+			}
+
+			// 4. Tagged VID 100 on B replies to A untagged (learned macA).
+			out = f.Ingress(target.PortB, makeTaggedFrame(macA, macB, 100, 0x0800))
+			if len(out) != 1 || out[0].Port != target.PortA {
+				t.Fatalf("VID 100 unicast B -> A = %+v, want [Port:%d]", out, target.PortA)
+			}
+			if binary.BigEndian.Uint16(out[0].Frame[12:14]) == 0x8100 {
+				t.Fatalf("untagged egress on A still has 0x8100 tag: %x", out[0].Frame[:18])
+			}
+		})
+
+		t.Run("PortIsolation", func(t *testing.T) {
+			if target.SetPortIsolation == nil {
+				t.Fatal("target missing SetPortIsolation hook")
+			}
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			// Isolate A <-> B while allowing both to communicate with uplink C and CPU.
+			cpuBit := uint16(1 << target.Model.CPUPort)
+			target.SetPortIsolation(f, target.PortA, (1<<target.PortC)|cpuBit)
+			target.SetPortIsolation(f, target.PortB, (1<<target.PortC)|cpuBit)
+			target.SetPortIsolation(f, target.PortC, (1<<target.PortA)|(1<<target.PortB)|cpuBit)
+
+			f.Ingress(target.PortB, makeFrame(bcast, macB, 0x0806))
+			out := f.Ingress(target.PortA, makeFrame(bcast, macA, 0x0806))
+			mask := egressPortMask(out)
+			if mask&(1<<target.PortB) != 0 || mask&(1<<target.PortC) == 0 {
+				t.Fatalf("isolated port A broadcast mask = 0x%04X, want port C without port B", mask)
+			}
+
+			// Known unicast A -> B (learned on B) must drop rather than leaking.
+			if drop := f.Ingress(target.PortA, makeFrame(macB, macA, 0x0800)); len(drop) != 0 {
+				t.Fatalf("isolated unicast A -> B leaked: %+v", drop)
+			}
+			// Uplink C -> B succeeds.
+			if up := f.Ingress(target.PortC, makeFrame(macB, macC, 0x0800)); len(up) != 1 || up[0].Port != target.PortB {
+				t.Fatalf("uplink C -> B = %+v, want [Port:%d]", up, target.PortB)
+			}
+		})
 	})
 }
 
@@ -313,6 +393,16 @@ func makeFrame(dst, src [6]byte, etype uint16) []byte {
 	copy(f[0:6], dst[:])
 	copy(f[6:12], src[:])
 	binary.BigEndian.PutUint16(f[12:14], etype)
+	return f
+}
+
+func makeTaggedFrame(dst, src [6]byte, vid, innerEtype uint16) []byte {
+	f := make([]byte, 64)
+	copy(f[0:6], dst[:])
+	copy(f[6:12], src[:])
+	binary.BigEndian.PutUint16(f[12:14], 0x8100)
+	binary.BigEndian.PutUint16(f[14:16], vid&0x0FFF)
+	binary.BigEndian.PutUint16(f[16:18], innerEtype)
 	return f
 }
 

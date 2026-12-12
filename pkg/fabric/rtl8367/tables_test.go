@@ -83,7 +83,7 @@ func TestSwitchL2ForwardingAndTrapping(t *testing.T) {
 				t.Fatalf("SwitchMAC trap = %+v, want [cpu=%d]", out, tc.cpuPort)
 			}
 			sw.Ingress(tc.frontA, makeEthFrame(macC, swMAC, 0x0800))
-			if _, learned := sw.macTable[swMAC]; learned {
+			if _, learned := sw.macTable[fdbKey{mac: swMAC}]; learned {
 				t.Fatal("switch's own MAC unexpectedly learned into macTable")
 			}
 

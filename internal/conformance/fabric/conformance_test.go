@@ -111,6 +111,67 @@ func readRTL8367PortLink(f fabric.Fabric, port uint8) fabricconf.PortLinkState {
 	}
 }
 
+func configureRTL837xVLAN(f fabric.Fabric, vid, mbr, untag uint16) {
+	a := f.(*rtl837x.Fabric).ASIC
+	a.VLANTable[vid&0x0FFF] = uint32(mbr&0x3FF) | (uint32(untag&0x3FF) << 10)
+}
+
+func setRTL837xPortVLAN(f fabric.Fabric, port uint8, pvid uint16, aft fabric.AcceptFrameType, ingressFilter bool) {
+	a := f.(*rtl837x.Fabric).ASIC
+	a.Regs[rtl837x.RegVLANCtrl] |= 1 << 2
+	pvidReg := rtl837x.RegVLANPortPVID + 4*uint16(port>>1)
+	shift := 12 * (port & 1)
+	a.Regs[pvidReg] = (a.Regs[pvidReg] &^ (0xFFF << shift)) | (uint32(pvid&0xFFF) << shift)
+	a.Regs[rtl837x.RegVLANPortAFT] = (a.Regs[rtl837x.RegVLANPortAFT] &^ (3 << (2 * port))) | (uint32(aft&3) << (2 * port))
+	if ingressFilter {
+		a.Regs[rtl837x.RegVLANPortIgrFltr] |= 1 << port
+	} else {
+		a.Regs[rtl837x.RegVLANPortIgrFltr] &^= 1 << port
+	}
+}
+
+func setRTL837xPortIsolation(f fabric.Fabric, port uint8, allowedMask uint16) {
+	f.(*rtl837x.Fabric).ASIC.Regs[rtl837x.RegPortIsolation+4*uint16(port)] = uint32(allowedMask)
+}
+
+func configureRTL8367VLAN(f fabric.Fabric, vid, mbr, untag uint16) {
+	a := f.(*rtl8367.Fabric).ASIC
+	w := rtl8367.EncodeCVLAN(mbr, untag, 0, true)
+	for i := range uint16(4) {
+		a.WriteReg16(rtl8367.RegTableWriteData0+i, w[i])
+	}
+	a.WriteReg16(rtl8367.RegTableAccessAddr, vid&0x0FFF)
+	a.WriteReg16(rtl8367.RegTableAccessCtrl, rtl8367.TableCmdWrite|rtl8367.TableTypeCVLAN)
+}
+
+func setRTL8367PortVLAN(f fabric.Fabric, port uint8, pvid uint16, aft fabric.AcceptFrameType, ingressFilter bool) {
+	a := f.(*rtl8367.Fabric).ASIC
+	a.WriteReg16(rtl8367.RegVLANCtrl, rtl8367.VLANCtrlEnableBit)
+	mcIdx := uint16(port)
+	a.WriteReg16(rtl8367.RegVLANMemberCfgBase+4*mcIdx+3, pvid&0x0FFF)
+	pvidReg := rtl8367.RegVLANPVIDCtrl0 + uint16(port>>1)
+	shift := 8 * (port & 1)
+	v := (a.ReadReg16(pvidReg) &^ (0x1F << shift)) | (mcIdx << shift)
+	a.WriteReg16(pvidReg, v)
+
+	aftReg := rtl8367.RegVLANAcceptFrameType0 + uint16(port>>3)
+	aftShift := 2 * (port & 7)
+	av := (a.ReadReg16(aftReg) &^ (3 << aftShift)) | (uint16(aft&3) << aftShift)
+	a.WriteReg16(aftReg, av)
+
+	igr := a.ReadReg16(rtl8367.RegVLANIngress)
+	if ingressFilter {
+		igr |= 1 << port
+	} else {
+		igr &^= 1 << port
+	}
+	a.WriteReg16(rtl8367.RegVLANIngress, igr)
+}
+
+func setRTL8367PortIsolation(f fabric.Fabric, port uint8, allowedMask uint16) {
+	f.(*rtl8367.Fabric).ASIC.WriteReg16(rtl8367.RegPortIsolationBase+uint16(port), allowedMask)
+}
+
 func TestFabricConformance(t *testing.T) {
 	targets := []fabricconf.Target{
 		{
@@ -128,9 +189,12 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			PrepareL2:    prepareRTL837xVendorL2,
-			SetPortAdmin: setRTL837xPortAdmin,
-			ReadPortLink: readRTL837xPortLink,
+			PrepareL2:        prepareRTL837xVendorL2,
+			SetPortAdmin:     setRTL837xPortAdmin,
+			ReadPortLink:     readRTL837xPortLink,
+			ConfigureVLAN:    configureRTL837xVLAN,
+			SetPortVLAN:      setRTL837xPortVLAN,
+			SetPortIsolation: setRTL837xPortIsolation,
 		},
 		{
 			Name:   "RTL8372",
@@ -147,9 +211,12 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			PrepareL2:    prepareRTL837xVendorL2,
-			SetPortAdmin: setRTL837xPortAdmin,
-			ReadPortLink: readRTL837xPortLink,
+			PrepareL2:        prepareRTL837xVendorL2,
+			SetPortAdmin:     setRTL837xPortAdmin,
+			ReadPortLink:     readRTL837xPortLink,
+			ConfigureVLAN:    configureRTL837xVLAN,
+			SetPortVLAN:      setRTL837xPortVLAN,
+			SetPortIsolation: setRTL837xPortIsolation,
 		},
 		{
 			Name:   "RTL8370B",
@@ -166,8 +233,11 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			SetPortAdmin: setRTL8367PortAdmin,
-			ReadPortLink: readRTL8367PortLink,
+			SetPortAdmin:     setRTL8367PortAdmin,
+			ReadPortLink:     readRTL8367PortLink,
+			ConfigureVLAN:    configureRTL8367VLAN,
+			SetPortVLAN:      setRTL8367PortVLAN,
+			SetPortIsolation: setRTL8367PortIsolation,
 		},
 		{
 			Name:   "RTL8367C",
@@ -184,8 +254,11 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			SetPortAdmin: setRTL8367PortAdmin,
-			ReadPortLink: readRTL8367PortLink,
+			SetPortAdmin:     setRTL8367PortAdmin,
+			ReadPortLink:     readRTL8367PortLink,
+			ConfigureVLAN:    configureRTL8367VLAN,
+			SetPortVLAN:      setRTL8367PortVLAN,
+			SetPortIsolation: setRTL8367PortIsolation,
 		},
 	}
 

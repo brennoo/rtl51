@@ -1,0 +1,83 @@
+package fabric
+
+import (
+	"encoding/binary"
+
+	"github.com/brennoo/rtl51/pkg/soc"
+)
+
+// AcceptFrameType configures which ingress Ethernet frames a port accepts based on 802.1Q tag presence.
+type AcceptFrameType uint8
+
+const (
+	AcceptAll          AcceptFrameType = 0
+	AcceptTaggedOnly   AcceptFrameType = 1
+	AcceptUntaggedOnly AcceptFrameType = 2
+)
+
+// AcceptsFrame reports whether a frame (with taggedVID indicating a non-zero 802.1Q VID) is accepted.
+func (aft AcceptFrameType) AcceptsFrame(taggedVID bool) bool {
+	switch aft {
+	case AcceptTaggedOnly:
+		return taggedVID
+	case AcceptUntaggedOnly:
+		return !taggedVID
+	default:
+		return true
+	}
+}
+
+// Frame is a parsed Ethernet frame with an optional outer IEEE 802.1Q tag (including priority tags, VID 0).
+type Frame struct {
+	Raw    []byte
+	Tagged bool
+	TCI    uint16
+	Etype  uint16 // EtherType after any 802.1Q tag
+	Body   []byte // EtherType onwards, after any 802.1Q tag
+}
+
+// ParseFrame decodes raw into an 802.1Q-aware Frame.
+func ParseFrame(raw []byte) (Frame, bool) {
+	etype, tci, tagged, body, ok := soc.ParseEthernet(raw)
+	if !ok {
+		return Frame{}, false
+	}
+	return Frame{
+		Raw:    raw,
+		Tagged: tagged,
+		TCI:    tci,
+		Etype:  etype,
+		Body:   body,
+	}, true
+}
+
+// Dst returns the 6-byte destination MAC slice.
+func (f *Frame) Dst() []byte { return f.Raw[0:6] }
+
+// Src returns the 6-byte source MAC slice.
+func (f *Frame) Src() []byte { return f.Raw[6:12] }
+
+// ClassifyVID resolves the frame's effective 12-bit VLAN ID and whether a non-zero 802.1Q VID was present.
+// Priority-tagged frames (VID 0) and untagged frames classify to pvid & 0x0FFF with taggedVID=false.
+func (f *Frame) ClassifyVID(pvid uint16) (vid uint16, taggedVID bool) {
+	if f.Tagged && f.TCI&0x0FFF != 0 {
+		return f.TCI & 0x0FFF, true
+	}
+	return pvid & 0x0FFF, false
+}
+
+// Encode rebuilds the frame untagged or 802.1Q-tagged with vid, preserving ingress PCP/DEI bits
+// and zero-padding to the 60-byte wire minimum (excluding Ethernet FCS).
+func (f *Frame) Encode(tagged bool, vid uint16) []byte {
+	out := make([]byte, 0, max(60, len(f.Body)+16))
+	out = append(out, f.Raw[:12]...)
+	if tagged {
+		out = binary.BigEndian.AppendUint16(out, 0x8100)
+		out = binary.BigEndian.AppendUint16(out, (f.TCI&0xF000)|(vid&0x0FFF))
+	}
+	out = append(out, f.Body...)
+	if len(out) < 60 {
+		out = append(out, make([]byte, 60-len(out))...)
+	}
+	return out
+}

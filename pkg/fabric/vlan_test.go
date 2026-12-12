@@ -1,0 +1,100 @@
+package fabric
+
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+)
+
+func TestFrameParseClassifyAndEncode(t *testing.T) {
+	dst := [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
+	src := [6]byte{0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE}
+
+	t.Run("UntaggedClassifyAndTagInsert", func(t *testing.T) {
+		raw := make([]byte, 20)
+		copy(raw[0:6], dst[:])
+		copy(raw[6:12], src[:])
+		binary.BigEndian.PutUint16(raw[12:14], 0x0800)
+
+		f, ok := ParseFrame(raw)
+		if !ok || f.Tagged || f.Etype != 0x0800 || !bytes.Equal(f.Dst(), dst[:]) || !bytes.Equal(f.Src(), src[:]) {
+			t.Fatalf("ParseFrame(untagged) = %+v, ok=%v", f, ok)
+		}
+		if vid, taggedVID := f.ClassifyVID(42); vid != 42 || taggedVID {
+			t.Fatalf("ClassifyVID = (%d, %v), want (42, false)", vid, taggedVID)
+		}
+
+		encTagged := f.Encode(true, 100)
+		if len(encTagged) != 60 || binary.BigEndian.Uint16(encTagged[12:14]) != 0x8100 || binary.BigEndian.Uint16(encTagged[14:16]) != 100 || binary.BigEndian.Uint16(encTagged[16:18]) != 0x0800 {
+			t.Fatalf("Encode(tagged, 100) malformed: len=%d hdr=%x", len(encTagged), encTagged[:20])
+		}
+		encUntagged := f.Encode(false, 100)
+		if len(encUntagged) != 60 || binary.BigEndian.Uint16(encUntagged[12:14]) != 0x0800 {
+			t.Fatalf("Encode(untagged) malformed: len=%d hdr=%x", len(encUntagged), encUntagged[:16])
+		}
+	})
+
+	t.Run("TaggedAndPriorityTagClassifyAndPCPPreservation", func(t *testing.T) {
+		buildTagged := func(tci uint16) []byte {
+			raw := make([]byte, 64)
+			copy(raw[0:6], dst[:])
+			copy(raw[6:12], src[:])
+			binary.BigEndian.PutUint16(raw[12:14], 0x8100)
+			binary.BigEndian.PutUint16(raw[14:16], tci)
+			binary.BigEndian.PutUint16(raw[16:18], 0x0806)
+			return raw
+		}
+
+		// Priority tag (VID 0, PCP 5 = 0xA000) classifies to PVID with taggedVID=false and preserves PCP on Encode.
+		prio, ok := ParseFrame(buildTagged(0xA000))
+		if !ok || !prio.Tagged || prio.Etype != 0x0806 {
+			t.Fatalf("ParseFrame(prio) = %+v, ok=%v", prio, ok)
+		}
+		if vid, taggedVID := prio.ClassifyVID(7); vid != 7 || taggedVID {
+			t.Fatalf("ClassifyVID(prio) = (%d, %v), want (7, false)", vid, taggedVID)
+		}
+		reencoded := prio.Encode(true, 7)
+		if gotTCI := binary.BigEndian.Uint16(reencoded[14:16]); gotTCI != 0xA007 {
+			t.Fatalf("Encode(prio -> VID 7) TCI = 0x%04X, want 0xA007", gotTCI)
+		}
+		stripped := prio.Encode(false, 7)
+		if len(stripped) != 60 || binary.BigEndian.Uint16(stripped[12:14]) != 0x0806 {
+			t.Fatalf("Encode(untag) malformed: len=%d hdr=%x", len(stripped), stripped[:16])
+		}
+
+		// Explicit tagged VID > 0.
+		tagged, ok := ParseFrame(buildTagged(0x4123))
+		if !ok {
+			t.Fatal("ParseFrame(tagged) failed")
+		}
+		if vid, taggedVID := tagged.ClassifyVID(7); vid != 0x123 || !taggedVID {
+			t.Fatalf("ClassifyVID(tagged) = (%d, %v), want (0x123, true)", vid, taggedVID)
+		}
+	})
+
+	t.Run("RuntRejected", func(t *testing.T) {
+		if _, ok := ParseFrame(make([]byte, 13)); ok {
+			t.Fatal("expected runt < 14 bytes to be rejected")
+		}
+		truncTag := make([]byte, 16)
+		binary.BigEndian.PutUint16(truncTag[12:14], 0x8100)
+		if _, ok := ParseFrame(truncTag); ok {
+			t.Fatal("expected truncated 802.1Q tag < 18 bytes to be rejected")
+		}
+	})
+
+	t.Run("AcceptFrameType", func(t *testing.T) {
+		if !AcceptAll.AcceptsFrame(false) || !AcceptAll.AcceptsFrame(true) {
+			t.Fatal("AcceptAll rejected a frame")
+		}
+		if AcceptTaggedOnly.AcceptsFrame(false) || !AcceptTaggedOnly.AcceptsFrame(true) {
+			t.Fatal("AcceptTaggedOnly wrong decision")
+		}
+		if !AcceptUntaggedOnly.AcceptsFrame(false) || AcceptUntaggedOnly.AcceptsFrame(true) {
+			t.Fatal("AcceptUntaggedOnly wrong decision")
+		}
+		if !AcceptFrameType(3).AcceptsFrame(false) || !AcceptFrameType(3).AcceptsFrame(true) {
+			t.Fatal("out-of-range AcceptFrameType did not default to AcceptAll")
+		}
+	})
+}
