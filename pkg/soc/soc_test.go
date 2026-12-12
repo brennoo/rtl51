@@ -4,11 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net"
-	"slices"
 	"strings"
 	"testing"
 
-	"github.com/brennoo/rtl51/pkg/firmware"
+	"github.com/brennoo/rtl51/pkg/board"
 )
 
 func TestParsePortSpeedAndString(t *testing.T) {
@@ -37,35 +36,6 @@ func TestParsePortSpeedAndString(t *testing.T) {
 	}
 	if _, err := ParsePortSpeed("40G"); err == nil {
 		t.Fatal("ParsePortSpeed(40G) succeeded, want error")
-	}
-}
-
-func TestParsePortMapAndBoardProfile(t *testing.T) {
-	const mask8372 = 0x01F8 // chip ports 3..8
-	b, err := ParsePortMap("4,5,6,7,8,3", mask8372)
-	if err != nil {
-		t.Fatalf("ParsePortMap: %v", err)
-	}
-	if b.Name != "custom" || !slices.Equal(b.FrontToChip, []uint8{4, 5, 6, 7, 8, 3}) {
-		t.Fatalf("BoardProfile = %+v", b)
-	}
-	if cp, ok := b.ChipPort(1); !ok || cp != 4 {
-		t.Fatalf("ChipPort(1) = (%d, %v), want (4, true)", cp, ok)
-	}
-	if _, ok := b.ChipPort(0); ok {
-		t.Fatal("ChipPort(0) = true, want false")
-	}
-	if fp, ok := b.FrontPort(3); !ok || fp != 6 {
-		t.Fatalf("FrontPort(3) = (%d, %v), want (6, true)", fp, ok)
-	}
-	if _, ok := b.FrontPort(0); ok {
-		t.Fatal("FrontPort(0) = true, want false")
-	}
-
-	for _, bad := range []string{"", "0,4,5", "4,4", "9", "16", "abc"} {
-		if _, err := ParsePortMap(bad, mask8372); err == nil {
-			t.Fatalf("ParsePortMap(%q) succeeded, want error", bad)
-		}
 	}
 }
 
@@ -170,8 +140,8 @@ func TestNewPcapSinkGenericTopology(t *testing.T) {
 
 	t.Run("rtl837x_10_ports_cpu9", func(t *testing.T) {
 		var buf bytes.Buffer
-		board := BoardProfile{Name: "8GT+1SFP", FrontToChip: []uint8{0, 1, 2, 3, 4, 5, 6, 7, 8}}
-		sink, err := NewPcapSink(&buf, nil, board, 10, 9)
+		b := board.Profile{Name: "8GT+1SFP", FrontToChip: []uint8{0, 1, 2, 3, 4, 5, 6, 7, 8}}
+		sink, err := NewPcapSink(&buf, nil, b, 10, 9)
 		if err != nil {
 			t.Fatalf("NewPcapSink: %v", err)
 		}
@@ -189,8 +159,8 @@ func TestNewPcapSinkGenericTopology(t *testing.T) {
 
 	t.Run("rtl8370b_11_ports_cpu10", func(t *testing.T) {
 		var buf bytes.Buffer
-		board := BoardProfile{Name: "8GT", FrontToChip: []uint8{0, 1, 2, 3, 4, 5, 6, 7}}
-		sink, err := NewPcapSink(&buf, nil, board, 11, 10)
+		b := board.Profile{Name: "8GT", FrontToChip: []uint8{0, 1, 2, 3, 4, 5, 6, 7}}
+		sink, err := NewPcapSink(&buf, nil, b, 11, 10)
 		if err != nil {
 			t.Fatalf("NewPcapSink: %v", err)
 		}
@@ -261,15 +231,12 @@ func TestParseEthernet(t *testing.T) {
 	})
 }
 
-func TestNewFlashControllerFromImageOwnership(t *testing.T) {
+func TestNewFlashControllerOwnership(t *testing.T) {
 	raw := []byte{0x00, 0x40, 0x80, 0xFE}
-	img, err := firmware.ProvisionFlash(raw, firmware.ImageInfo{Profile: firmware.ProfileUnmanaged})
-	if err != nil {
-		t.Fatalf("ProvisionFlash: %v", err)
-	}
-	fc := NewFlashControllerFromImage(img)
-	if &fc.Data[0] != &img.Data[0] {
-		t.Fatal("NewFlashControllerFromImage re-copied img.Data instead of taking ownership")
+	media := FlashMedia{Data: bytes.Clone(raw)}
+	fc := NewFlashController(media)
+	if &fc.Data[0] != &media.Data[0] {
+		t.Fatal("NewFlashController re-copied media.Data instead of taking ownership")
 	}
 	fc.Data[0] = 0xAA
 	if raw[0] != 0x00 {

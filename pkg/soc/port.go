@@ -2,8 +2,6 @@ package soc
 
 import (
 	"fmt"
-	"slices"
-	"strconv"
 	"strings"
 	"sync/atomic"
 )
@@ -74,51 +72,4 @@ func ParsePortSpeed(s string) (PortSpeed, error) {
 	default:
 		return SpeedAuto, fmt.Errorf("invalid link speed %q (want auto, 10M, 100M, 1G, 2.5G, 5G, or 10G)", s)
 	}
-}
-
-// BoardProfile maps 1-based front-panel ports (1..len(FrontToChip)) to physical switchcore chip ports.
-type BoardProfile struct {
-	Name        string
-	FrontToChip []uint8
-}
-
-// ParsePortMap parses a comma-separated list of chip ports (e.g. "4,5,6,7,8,3") for front ports 1..N.
-func ParsePortMap(spec string, validFrontMask uint16) (BoardProfile, error) {
-	spec = strings.TrimSpace(spec)
-	if spec == "" {
-		return BoardProfile{}, fmt.Errorf("empty portmap")
-	}
-	var ports []uint8
-	for part := range strings.SplitSeq(spec, ",") {
-		part = strings.TrimSpace(part)
-		v, err := strconv.ParseUint(part, 10, 8)
-		if err != nil {
-			return BoardProfile{}, fmt.Errorf("invalid chip port %q: %w", part, err)
-		}
-		p := uint8(v)
-		if p >= 16 || validFrontMask>>p&1 == 0 {
-			return BoardProfile{}, fmt.Errorf("chip port %d is not a valid front port (valid mask 0x%04X)", p, validFrontMask)
-		}
-		if slices.Contains(ports, p) {
-			return BoardProfile{}, fmt.Errorf("duplicate chip port %d in portmap", p)
-		}
-		ports = append(ports, p)
-	}
-	return BoardProfile{Name: "custom", FrontToChip: ports}, nil
-}
-
-// ChipPort converts a 1-based front-panel port number to its physical switchcore chip port.
-func (b BoardProfile) ChipPort(front int) (uint8, bool) {
-	if front < 1 || front > len(b.FrontToChip) {
-		return 0, false
-	}
-	return b.FrontToChip[front-1], true
-}
-
-// FrontPort converts a physical switchcore chip port to its 1-based front-panel port number.
-func (b BoardProfile) FrontPort(chip uint8) (int, bool) {
-	if idx := slices.Index(b.FrontToChip, chip); idx >= 0 {
-		return idx + 1, true
-	}
-	return 0, false
 }

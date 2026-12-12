@@ -4,14 +4,10 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
-	"io"
 	"net"
 	"os"
 
 	"github.com/brennoo/rtl51/pkg/firmware"
-	"github.com/brennoo/rtl51/pkg/rtl8367"
-	"github.com/brennoo/rtl51/pkg/rtl837x"
-	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 func main() {
@@ -227,15 +223,9 @@ func cmdBoot(args []string) {
 		os.Exit(1)
 	}
 
+	opts.info = info
 	if err := bootEmulator(emuSoc, opts); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
-}
-
-func newSoCForImage(raw []byte, info firmware.ImageInfo, serialOut io.Writer) (soc.SoC, error) {
-	if info.ChipFamily == firmware.ChipFamilyRTL8367 {
-		return rtl8367.NewSoC(raw, info, serialOut)
-	}
-	return rtl837x.NewSoC(raw, info, serialOut)
 }

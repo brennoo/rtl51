@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+
+	"github.com/brennoo/rtl51/pkg/chip"
 )
 
 const (
@@ -52,7 +54,7 @@ type ImageInfo struct {
 	ActiveFlashSize    int // e.g., 0x200000 when upper 2MB of a 4MB dump is 0xFF
 	Container          ContainerKind
 	Profile            ProfileID
-	ChipFamily         ChipFamily
+	ChipFamily         chip.Family
 	Kind               ImageKind
 	Header             *RuntimeHeader
 	ComputedHeaderSum  uint32
@@ -69,6 +71,14 @@ type ImageInfo struct {
 	WebDumbMode        *[2]byte
 	BoardName          string  // optional board name from RTLPlayground struct machine
 	BoardPortMap       []uint8 // optional 1-based front-to-chip port map from RTLPlayground struct machine
+}
+
+// IPv4 returns the 4-byte IPv4 address from Info.IP when set and valid.
+func (i ImageInfo) IPv4() ([4]byte, bool) {
+	if ip4 := i.IP.To4(); len(ip4) == 4 {
+		return [4]byte(ip4), true
+	}
+	return [4]byte{}, false
 }
 
 // LoadReadOnly reads a firmware file into memory and returns it with its parsed ImageInfo.

@@ -2,19 +2,13 @@ package firmware
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/hex"
 	"fmt"
+	"iter"
 	"slices"
-)
 
-// ChipFamily identifies the switch SoC silicon architecture targeted by a firmware image.
-type ChipFamily string
-
-const (
-	ChipFamilyUnknown ChipFamily = ""
-	ChipFamilyRTL837x ChipFamily = "rtl837x"
-	ChipFamilyRTL8367 ChipFamily = "rtl8367"
+	"github.com/brennoo/rtl51/pkg/board"
+	"github.com/brennoo/rtl51/pkg/chip"
 )
 
 // ProfileID identifies the vendor firmware profile matched during image inspection.
@@ -61,15 +55,59 @@ type FlashProvisioner interface {
 	ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, error)
 }
 
-// BoardSpec describes a switch's front-panel to chip-port layout.
-type BoardSpec struct {
-	Name        string
-	FrontToChip []uint8
+// BoardResolver maps a firmware image's signatures or metadata to its physical board profile.
+type BoardResolver interface {
+	ResolveBoard(info ImageInfo) (board.Profile, bool)
 }
 
-// BoardResolver maps a firmware image's signatures or metadata to its BoardSpec.
-type BoardResolver interface {
-	ResolveBoard(info ImageInfo) (BoardSpec, bool)
+// ProfileSpec describes a vendor firmware profile for compatibility reporting.
+type ProfileSpec struct {
+	ID         ProfileID
+	Name       string
+	ChipFamily chip.Family
+	Containers string
+	Security   string
+	NVRAM      string
+}
+
+var profileSpecs = []ProfileSpec{
+	{
+		ID:         ProfileRealtekOEM,
+		Name:       "Realtek OEM Managed (HRUI / Horaco / Hasivo / Sirivision)",
+		ChipFamily: chip.FamilyRTL837x,
+		Containers: "0x0040 full dump + 0x12345678 / 0x332255FF runtime header",
+		Security:   "SPI 0x48 OTP (v1-1, v1-2, v2-1, v2-2)",
+		NVRAM:      "MAC @ 0x1FC000, Hasivo PSE @ 0x1FC028, 0x23792379 IP @ 0x1FE000",
+	},
+	{
+		ID:         ProfileRTLPlayground,
+		Name:       "RTLPlayground Open-Source Firmware",
+		ChipFamily: chip.FamilyRTL837x,
+		Containers: "0x0040 full dump (162-byte struct machine in Bank 0)",
+		Security:   "None (optional SPI 0x48 OTP if present)",
+		NVRAM:      "Text config @ 0x06F000 / 0x070000, optional MAC offset from struct machine",
+	},
+	{
+		ID:         ProfileUnmanaged,
+		Name:       "Unmanaged Switch Firmware",
+		ChipFamily: chip.FamilyRTL837x,
+		Containers: "0x0040 full dump (no runtime header)",
+		Security:   "SPI 0x48 OTP if detected",
+		NVRAM:      "None (compiled-in defaults)",
+	},
+	{
+		ID:         ProfileTPLinkEasySmart,
+		Name:       "TP-Link Easy Smart",
+		ChipFamily: chip.FamilyRTL8367,
+		Containers: "0x0040 full dump + 0x123410xx/0x332255FF or 0x504510xx/0x332256FF",
+		Security:   "RSA-1024 SignCheck (PUBLICKEYBLOB + sig @ 0x1FC026..0x1FC0A5)",
+		NVRAM:      "MAC @ 0x1FC000, factory strings @ 0x1FD000, 0x23892389 IP @ 0x1FF000",
+	},
+}
+
+// ProfileSpecs yields metadata for all built-in vendor firmware profiles without allocating.
+func ProfileSpecs() iter.Seq[ProfileSpec] {
+	return slices.Values(profileSpecs)
 }
 
 // LiveIPReader extracts the configured management IPv4 address from live XDATA or flash NVRAM.
@@ -232,19 +270,16 @@ func ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, error) {
 }
 
 // ResolveBoard returns the board port layout for info when known from image metadata or profile signatures.
-func ResolveBoard(info ImageInfo) (BoardSpec, bool) {
+func ResolveBoard(info ImageInfo) (board.Profile, bool) {
 	if len(info.BoardPortMap) > 0 {
-		return BoardSpec{
-			Name:        cmp.Or(info.BoardName, "rtlplayground"),
-			FrontToChip: slices.Clone(info.BoardPortMap),
-		}, true
+		return board.RTLPlayground(info.BoardName, info.BoardPortMap), true
 	}
 	if prof, ok := resolveProfile(info); ok {
 		if br, ok := prof.(BoardResolver); ok {
 			return br.ResolveBoard(info)
 		}
 	}
-	return BoardSpec{}, false
+	return board.Profile{}, false
 }
 
 // ReadLiveIP inspects live 8051 XDATA or flash NVRAM to read the switch's configured IPv4 address.

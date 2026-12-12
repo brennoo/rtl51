@@ -9,6 +9,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/brennoo/rtl51/pkg/board"
 )
 
 const maxPcapQueueDepth = 1024
@@ -42,12 +44,12 @@ type PcapSink struct {
 }
 
 // OpenPcap creates a pcapng file at path and starts its background writer goroutine.
-func OpenPcap(path string, board BoardProfile, numChipPorts, cpuPort uint8) (*PcapSink, error) {
+func OpenPcap(path string, b board.Profile, numChipPorts, cpuPort uint8) (*PcapSink, error) {
 	f, err := os.Create(path)
 	if err != nil {
 		return nil, err
 	}
-	sink, err := NewPcapSink(f, f, board, numChipPorts, cpuPort)
+	sink, err := NewPcapSink(f, f, b, numChipPorts, cpuPort)
 	if err != nil {
 		_ = f.Close()
 		return nil, err
@@ -56,7 +58,7 @@ func OpenPcap(path string, board BoardProfile, numChipPorts, cpuPort uint8) (*Pc
 }
 
 // NewPcapSink initializes a pcapng writer over w with interface descriptions for chip ports 0..numChipPorts-1.
-func NewPcapSink(w io.Writer, closer io.Closer, board BoardProfile, numChipPorts, cpuPort uint8) (*PcapSink, error) {
+func NewPcapSink(w io.Writer, closer io.Closer, b board.Profile, numChipPorts, cpuPort uint8) (*PcapSink, error) {
 	bw := bufio.NewWriter(w)
 	if err := writeSHB(bw); err != nil {
 		return nil, err
@@ -65,7 +67,7 @@ func NewPcapSink(w io.Writer, closer io.Closer, board BoardProfile, numChipPorts
 		name := fmt.Sprintf("chip%d", p)
 		if p == cpuPort {
 			name = fmt.Sprintf("cpu%d", cpuPort)
-		} else if front, ok := board.FrontPort(p); ok {
+		} else if front, ok := b.FrontPort(p); ok {
 			name = fmt.Sprintf("port%d-chip%d", front, p)
 		}
 		if err := writeIDB(bw, name); err != nil {

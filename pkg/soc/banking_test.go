@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
 
@@ -13,10 +12,7 @@ func TestCodeBankerCommonCodeIsolationAndReset(t *testing.T) {
 	raw[0], raw[1] = 0x00, 0x40
 	raw[2] = 0x11
 
-	fc, err := NewFlashController(raw, firmware.ImageInfo{})
-	if err != nil {
-		t.Fatalf("NewFlashController: %v", err)
-	}
+	fc := NewFlashController(FlashMedia{Data: raw})
 	banker := NewCodeBanker(fc)
 	cpu := mcs51.NewCPU(banker.ReadCode)
 	banker.AttachCPU(cpu)
@@ -41,10 +37,7 @@ func TestCodeBankerPSBANKBounds(t *testing.T) {
 	raw2M[0x0F8000] = 0x40
 	raw2M[0x1F4000] = 0x55
 
-	fc2M, err := NewFlashController(raw2M, firmware.ImageInfo{})
-	if err != nil {
-		t.Fatalf("NewFlashController(2M): %v", err)
-	}
+	fc2M := NewFlashController(FlashMedia{Data: raw2M})
 	b2M := NewCodeBanker(fc2M)
 	c2M := mcs51.NewCPU(b2M.ReadCode)
 	b2M.AttachCPU(c2M)
@@ -71,10 +64,7 @@ func TestCodeBankerPSBANKBounds(t *testing.T) {
 	raw192K := bytes.Repeat([]byte{0xEE}, 0x30000)
 	raw192K[0], raw192K[1] = 0x00, 0x40
 	raw192K[0x004000] = 0xA5
-	fc192K, err := NewFlashController(raw192K, firmware.ImageInfo{})
-	if err != nil {
-		t.Fatalf("NewFlashController(192K): %v", err)
-	}
+	fc192K := NewFlashController(FlashMedia{Data: raw192K})
 	b192K := NewCodeBanker(fc192K)
 	c192K := mcs51.NewCPU(b192K.ReadCode)
 	b192K.AttachCPU(c192K)

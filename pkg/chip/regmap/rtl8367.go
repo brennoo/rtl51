@@ -1,0 +1,85 @@
+package regmap
+
+// Core RTL8367C / RTL8370B 16-bit switchcore register addresses.
+const (
+	RTL8367RegMIBCounter0            uint16 = 0x1000
+	RTL8367RegMIBCounter1            uint16 = 0x1001
+	RTL8367RegMIBCounter2            uint16 = 0x1002
+	RTL8367RegMIBCounter3            uint16 = 0x1003
+	RTL8367RegMIBAddress             uint16 = 0x1004
+	RTL8367RegMIBCtrl0               uint16 = 0x1005
+	RTL8367RegCPUCtrl                uint16 = 0x121A
+	RTL8367RegChipID                 uint16 = 0x1300
+	RTL8367RegChipVer                uint16 = 0x1301
+	RTL8367RegChipReset              uint16 = 0x1322
+	RTL8367RegDW8051Rdy              uint16 = 0x1336
+	RTL8367RegPort0Status            uint16 = 0x1352
+	RTL8367RegMagicID                uint16 = 0x13C2
+	RTL8367RegNICRXRDRL              uint16 = 0x1A04
+	RTL8367RegNICRXRDRH              uint16 = 0x1A05
+	RTL8367RegNICTXASRL              uint16 = 0x1A08
+	RTL8367RegNICTXASRH              uint16 = 0x1A09
+	RTL8367RegNICRXCMDR              uint16 = 0x1A0C
+	RTL8367RegNICTXCMDR              uint16 = 0x1A0D
+	RTL8367RegNICIMS                 uint16 = 0x1A0E
+	RTL8367RegNICIMR                 uint16 = 0x1A0F
+	RTL8367RegNICCRXCPRL             uint16 = 0x1A50
+	RTL8367RegNICCRXCPRH             uint16 = 0x1A51
+	RTL8367RegNICCTXCPRL             uint16 = 0x1A52
+	RTL8367RegNICCTXCPRH             uint16 = 0x1A53
+	RTL8367RegNICSTXCURPKTRL         uint16 = 0x1A56
+	RTL8367RegNICSTXCURPKTRH         uint16 = 0x1A57
+	RTL8367RegGPHYOCPMSB0            uint16 = 0x1D15
+	RTL8367RegGPIOIn0                uint16 = 0x1D19
+	RTL8367RegGPIOIn1                uint16 = 0x1D1A
+	RTL8367RegGPIOIn2                uint16 = 0x1D1B
+	RTL8367RegGPIOIn3                uint16 = 0x1D1C
+	RTL8367RegIndrectAccessCtrl      uint16 = 0x1F00
+	RTL8367RegIndrectAccessStatus    uint16 = 0x1F01
+	RTL8367RegIndrectAccessAddr      uint16 = 0x1F02
+	RTL8367RegIndrectAccessWriteData uint16 = 0x1F03
+	RTL8367RegIndrectAccessReadData  uint16 = 0x1F04
+)
+
+// RTL8367C / RTL8370B switchcore register field bits and GPHY OCP constants.
+const (
+	RTL8367CPUCtrlTagRXByteCountBit uint16 = 1 << 7
+
+	RTL8367NICIntRXIS uint16 = 0x0080
+	RTL8367NICIntRXIE uint16 = 0x0080
+
+	RTL8367MIBCtrl0GlobalResetBit uint16 = 1 << 1
+
+	RTL8367ChipResetBit   uint16 = 1 << 0
+	RTL8367SwitchResetBit uint16 = 1 << 1
+	RTL8367DW8051ResetBit uint16 = 1 << 4
+
+	RTL8367DW8051RdyDefault uint16 = 0x0041
+	RTL8367MagicIDUnlock    uint16 = 0x0249
+
+	RTL8367PortStatusSpeedMask  uint16 = 0x0003
+	RTL8367PortStatusDuplexBit  uint16 = 1 << 2
+	RTL8367PortStatusNWayBit    uint16 = 1 << 3
+	RTL8367PortStatusLinkBit    uint16 = 1 << 4
+	RTL8367PortStatusTXPauseBit uint16 = 1 << 5
+	RTL8367PortStatusRXPauseBit uint16 = 1 << 6
+
+	RTL8367GPHYOCPMSB0Mask    uint16 = 0x0FC0
+	RTL8367GPHYOCPMSB0Default uint16 = 0x0A40
+
+	RTL8367IndrectAccessCmdBit     uint16 = 1 << 0
+	RTL8367IndrectAccessRWBit      uint16 = 1 << 1
+	RTL8367IndrectAccessPHYBase    uint16 = 0x2000
+	RTL8367IndrectAccessOCP9_6Mask uint16 = 0x0F00
+	RTL8367IndrectAccessPHYNumMask uint16 = 0x00E0
+	RTL8367IndrectAccessOCP5_1Mask uint16 = 0x001F
+
+	RTL8367OCPMIIPHYID1 uint16 = 0xA404
+	RTL8367OCPMIIPHYID2 uint16 = 0xA406
+	RTL8367OCPPHYStatus uint16 = 0xA420
+
+	RTL8367OCPPatchStatus   uint16 = 0xB800
+	RTL8367OCPPatchReadyBit uint16 = 1 << 6
+	RTL8367OCPPatchCtrl     uint16 = 0xB820
+	RTL8367OCPPatchReqBit   uint16 = 1 << 4
+)

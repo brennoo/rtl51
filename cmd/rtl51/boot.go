@@ -10,11 +10,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/brennoo/rtl51/pkg/board"
+	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/netbridge"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 type bootOptions struct {
+	info           firmware.ImageInfo
 	httpAddr       string
 	writeFlashPath string
 	maxCycles      uint64
@@ -36,21 +39,21 @@ func bootEmulator(s soc.SoC, opts bootOptions) error {
 
 func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) error {
 	if opts.portMap != "" {
-		board, err := soc.ParsePortMap(opts.portMap, s.ValidFrontPortMask())
+		b, err := board.ParsePortMap(opts.portMap, s.ValidFrontPortMask())
 		if err != nil {
 			return fmt.Errorf("invalid -portmap: %w", err)
 		}
-		s.SetBoard(board)
+		s.SetBoard(b)
 	}
 
-	board := s.BoardProfile()
+	b := s.BoardProfile()
 	mgmtFront := opts.mgmtFrontPort
 	if mgmtFront == 0 {
 		mgmtFront = 1
 	}
-	mgmtChip, ok := board.ChipPort(mgmtFront)
+	mgmtChip, ok := b.ChipPort(mgmtFront)
 	if !ok {
-		return fmt.Errorf("invalid -mgmt-port %d (board %s has %d front ports)", mgmtFront, board.Name, len(board.FrontToChip))
+		return fmt.Errorf("invalid -mgmt-port %d (board %s has %d front ports)", mgmtFront, b.Name, len(b.FrontToChip))
 	}
 
 	type resolvedTunnel struct {
@@ -64,9 +67,9 @@ func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) e
 		if err != nil {
 			return err
 		}
-		chipPort, ok := board.ChipPort(ps.FrontPort)
+		chipPort, ok := b.ChipPort(ps.FrontPort)
 		if !ok {
-			return fmt.Errorf("front port %d out of range for board %s (1..%d)", ps.FrontPort, board.Name, len(board.FrontToChip))
+			return fmt.Errorf("front port %d out of range for board %s (1..%d)", ps.FrontPort, b.Name, len(b.FrontToChip))
 		}
 		if ps.FrontPort == mgmtFront || chipPort == mgmtChip {
 			return fmt.Errorf("front port %d (chip port %d) is already used as -mgmt-port", ps.FrontPort, chipPort)
@@ -79,7 +82,7 @@ func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) e
 	}
 
 	if opts.pcapPath != "" {
-		pcapSink, err := soc.OpenPcap(opts.pcapPath, board, s.NumChipPorts(), s.CPUPort())
+		pcapSink, err := soc.OpenPcap(opts.pcapPath, b, s.NumChipPorts(), s.CPUPort())
 		if err != nil {
 			return fmt.Errorf("failed to open pcap %s: %w", opts.pcapPath, err)
 		}
@@ -90,7 +93,7 @@ func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) e
 		}()
 	}
 
-	bridge, err := netbridge.NewBridgeOnPort(s, mgmtChip)
+	bridge, err := netbridge.NewBridge(s, mgmtChip)
 	if err != nil {
 		return fmt.Errorf("failed to initialize network bridge: %w", err)
 	}
@@ -123,9 +126,8 @@ func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) e
 			return fmt.Errorf("failed to listen on %s: %w", opts.httpAddr, err)
 		}
 		swMAC := s.SwitchMAC()
-		info := s.ImageInfo()
 		fmt.Fprintf(os.Stderr, "[rtl51] Forwarding http://%s -> switch %s:80 (mac=%s, port %d/chip %d, chip=0x%08X, otp=%s)\n",
-			ln.Addr(), bridge.SwitchIP(), net.HardwareAddr(swMAC[:]), mgmtFront, mgmtChip, info.ExpectedChipID, info.OTPAlgo)
+			ln.Addr(), bridge.SwitchIP(), net.HardwareAddr(swMAC[:]), mgmtFront, mgmtChip, opts.info.ExpectedChipID, opts.info.OTPAlgo)
 	}
 
 	// Read stdin lines and forward to emulated UART RX. A blocked Read can't be interrupted,

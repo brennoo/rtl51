@@ -3,6 +3,8 @@ package rtl837x
 import (
 	"bytes"
 
+	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
@@ -37,71 +39,71 @@ const (
 
 // Key RTL8372/RTL8373 Switchcore register addresses (from rtl8373_reg_definition.h & rtl837x_regs.h).
 const (
-	RegModelNameInfo   uint16 = 0x0004
-	RegChipInfo        uint16 = 0x000C
-	RegChipUUID        uint16 = 0x0010
-	RegChipLotNo       uint16 = 0x0014
-	RegReset           uint16 = 0x0024
-	RegGPIOIn0         uint16 = 0x0044
-	RegGPIOIn1         uint16 = 0x0048
-	RegTMResult        uint16 = 0x0340
-	RegSDSIndacsCmd    uint16 = 0x03F8
-	RegSDSIndacsRD     uint16 = 0x03FC
-	RegSDSIndacsWD     uint16 = 0x0400
-	RegI2CCtrl         uint16 = 0x0418
-	RegI2CRegAddr      uint16 = 0x0420
-	RegI2CData         uint16 = 0x0424
-	RegSecCounter      uint16 = 0x06F4
-	RegStatReset       uint16 = 0x0F48 // bit 0: RST_GLB_MIB [SDK]
-	RegStatPortReset   uint16 = 0x0F4C // bit 4: RST_PORT_FLAG, bits 3:0: port [SDK]
-	RegStatGet         uint16 = 0x0F60 // bits 10:5: MIB_ID, bits 4:1: PORT_ID, bit 0: ACC_CMD [SDK]
-	RegStatVHigh       uint16 = 0x0F64
-	RegStatVLow        uint16 = 0x0F68
-	RegRandNum0        uint16 = 0x107C // hardware RNG output low word (triggered by RegRLDPCtrl bit 3) [RP]
-	RegRandNum1        uint16 = 0x1080 // hardware RNG output high word [RP]
-	RegMACL2PortMaxLen uint16 = 0x1250 // + (port << 8), bits 13:0: max L2 frame length [RP]
-	RegL2LearnCnt      uint16 = 0x537C
-	RegL2PortLearnCnt  uint16 = 0x53AC // + 4*port
-	RegL2FlushCtrl     uint16 = 0x53D4
-	RegL2FlushMode     uint16 = 0x53DC
-	RegL2FlushXID      uint16 = 0x53E0
-	RegTblCtrl         uint16 = 0x5CAC
-	RegTblData0        uint16 = 0x5CB0
-	RegTblDataInA      uint16 = 0x5CB8
-	RegTblDataInB      uint16 = 0x5CBC
-	RegTblDataInC      uint16 = 0x5CC0
-	RegL2DataOutA      uint16 = 0x5CCC
-	RegL2DataOutB      uint16 = 0x5CD0
-	RegL2DataOutC      uint16 = 0x5CD4
-	RegSMIPortMask     uint16 = 0x6334 // bitmask of copper PHY ports polled over SMI [PROBE]
-	RegLinksSts        uint16 = 0x63E8 // bits 9:0 LINK_STS, bits 25:16 MAC_LINK_STS [SDK]
-	RegLinks           uint16 = 0x63F0 // speed nibble per port (ports 0..7)
-	RegLinks89         uint16 = 0x63F4 // speed nibble per port (ports 8..9)
-	RegLinksDuplex     uint16 = 0x63F8 // bit p: full duplex [assumed]; LACP only runs on set ports [PROBE]
-	RegLinksPause      uint16 = 0x63FC // bits 9:0 TX pause status, bits 25:16 RX pause status [PROBE]
-	RegNICRXCmd        uint16 = 0x784C
-	RegNICTXCmd        uint16 = 0x7850
-	RegNICIntSts       uint16 = 0x7854 // bit 1: RXIS (write-1-to-clear) [RP]
-	RegNICIntMsk       uint16 = 0x7858 // bit 1: RXIE [RP]
-	RegNICRXBuffData   uint16 = 0x7874
-	RegCPURXCurrPkt    uint16 = 0x787C
-	RegNICTXBuffAvail  uint16 = 0x7880
-	RegNICTXCurrPkt    uint16 = 0x7884
-	RegCPUTXCurrPkt    uint16 = 0x7890
-	RegSDSModeSel      uint16 = 0x7B20 // bits 4:0 SDS 0 mode, bits 9:5 SDS 1 mode [PROBE]
-	RegBondInfo        uint16 = 0x7F60
+	RegModelNameInfo   = regmap.RTL837xModelNameInfo
+	RegChipInfo        = regmap.RTL837xChipInfo
+	RegChipUUID        = regmap.RTL837xChipUUID
+	RegChipLotNo       = regmap.RTL837xChipLotNo
+	RegReset           = regmap.RTL837xReset
+	RegGPIOIn0         = regmap.RTL837xGPIOIn0
+	RegGPIOIn1         = regmap.RTL837xGPIOIn1
+	RegTMResult        = regmap.RTL837xTMResult
+	RegSDSIndacsCmd    = regmap.RTL837xSDSIndacsCmd
+	RegSDSIndacsRD     = regmap.RTL837xSDSIndacsRD
+	RegSDSIndacsWD     = regmap.RTL837xSDSIndacsWD
+	RegI2CCtrl         = regmap.RTL837xI2CCtrl
+	RegI2CRegAddr      = regmap.RTL837xI2CRegAddr
+	RegI2CData         = regmap.RTL837xI2CData
+	RegSecCounter      = regmap.RTL837xSecCounter
+	RegStatReset       = regmap.RTL837xStatReset     // bit 0: RST_GLB_MIB [SDK]
+	RegStatPortReset   = regmap.RTL837xStatPortReset // bit 4: RST_PORT_FLAG, bits 3:0: port [SDK]
+	RegStatGet         = regmap.RTL837xStatGet       // bits 10:5: MIB_ID, bits 4:1: PORT_ID, bit 0: ACC_CMD [SDK]
+	RegStatVHigh       = regmap.RTL837xStatVHigh
+	RegStatVLow        = regmap.RTL837xStatVLow
+	RegRandNum0        = regmap.RTL837xRandNum0        // hardware RNG output low word (triggered by RegRLDPCtrl bit 3) [RP]
+	RegRandNum1        = regmap.RTL837xRandNum1        // hardware RNG output high word [RP]
+	RegMACL2PortMaxLen = regmap.RTL837xMACL2PortMaxLen // + (port << 8), bits 13:0: max L2 frame length [RP]
+	RegL2LearnCnt      = regmap.RTL837xL2LearnCnt
+	RegL2PortLearnCnt  = regmap.RTL837xL2PortLearnCnt // + 4*port
+	RegL2FlushCtrl     = regmap.RTL837xL2FlushCtrl
+	RegL2FlushMode     = regmap.RTL837xL2FlushMode
+	RegL2FlushXID      = regmap.RTL837xL2FlushXID
+	RegTblCtrl         = regmap.RTL837xTblCtrl
+	RegTblData0        = regmap.RTL837xTblData0
+	RegTblDataInA      = regmap.RTL837xTblDataInA
+	RegTblDataInB      = regmap.RTL837xTblDataInB
+	RegTblDataInC      = regmap.RTL837xTblDataInC
+	RegL2DataOutA      = regmap.RTL837xL2DataOutA
+	RegL2DataOutB      = regmap.RTL837xL2DataOutB
+	RegL2DataOutC      = regmap.RTL837xL2DataOutC
+	RegSMIPortMask     = regmap.RTL837xSMIPortMask // bitmask of copper PHY ports polled over SMI [PROBE]
+	RegLinksSts        = regmap.RTL837xLinksSts    // bits 9:0 LINK_STS, bits 25:16 MAC_LINK_STS [SDK]
+	RegLinks           = regmap.RTL837xLinks       // speed nibble per port (ports 0..7)
+	RegLinks89         = regmap.RTL837xLinks89     // speed nibble per port (ports 8..9)
+	RegLinksDuplex     = regmap.RTL837xLinksDuplex // bit p: full duplex [assumed]; LACP only runs on set ports [PROBE]
+	RegLinksPause      = regmap.RTL837xLinksPause  // bits 9:0 TX pause status, bits 25:16 RX pause status [PROBE]
+	RegNICRXCmd        = regmap.RTL837xNICRXCmd
+	RegNICTXCmd        = regmap.RTL837xNICTXCmd
+	RegNICIntSts       = regmap.RTL837xNICIntSts // bit 1: RXIS (write-1-to-clear) [RP]
+	RegNICIntMsk       = regmap.RTL837xNICIntMsk // bit 1: RXIE [RP]
+	RegNICRXBuffData   = regmap.RTL837xNICRXBuffData
+	RegCPURXCurrPkt    = regmap.RTL837xCPURXCurrPkt
+	RegNICTXBuffAvail  = regmap.RTL837xNICTXBuffAvail
+	RegNICTXCurrPkt    = regmap.RTL837xNICTXCurrPkt
+	RegCPUTXCurrPkt    = regmap.RTL837xCPUTXCurrPkt
+	RegSDSModeSel      = regmap.RTL837xSDSModeSel // bits 4:0 SDS 0 mode, bits 9:5 SDS 1 mode [PROBE]
+	RegBondInfo        = regmap.RTL837xBondInfo
 )
 
 // RegNICIntSts / RegNICIntMsk interrupt bits [RP].
 const (
-	NICIntRXIS uint32 = 1 << 1
-	NICIntRXIE uint32 = 1 << 1
+	NICIntRXIS = regmap.RTL837xNICIntRXIS
+	NICIntRXIE = regmap.RTL837xNICIntRXIE
 )
 
 // RegReset (0x0024) self-clearing software reset trigger bits [SDK/PROBE].
 const (
-	ResetChipBit uint32 = 1 << 0 // full chip / SoC soft reset (SW_CHIP_RST / RESET_SOC_BIT)
-	ResetNICBit  uint32 = 1 << 2 // CPU NIC DMA ring reset (SW_NIC_RST / RESET_NIC_BIT)
+	ResetChipBit = regmap.RTL837xResetChipBit // full chip / SoC soft reset (SW_CHIP_RST / RESET_SOC_BIT)
+	ResetNICBit  = regmap.RTL837xResetNICBit  // CPU NIC DMA ring reset (SW_NIC_RST / RESET_NIC_BIT)
 )
 
 // Port MIB counters by hardware MIB_ID [SDK rtk_stat_port_type_t / 2]. Ids 0..7, 46 and 47 are 64-bit.
@@ -171,7 +173,7 @@ type ASIC struct {
 // dal_rtl8373_switch_init() needs.
 func NewASIC(chipID uint32) *ASIC {
 	if chipID == 0 {
-		chipID = 0x83730000 // RTL8373 (required by dal_rtl8373_switch_init to run rtl8373_8224_init and set CHIP_TYPE)
+		chipID = chip.IDRTL8373 // RTL8373 (required by dal_rtl8373_switch_init to run rtl8373_8224_init and set CHIP_TYPE)
 	}
 	a := &ASIC{
 		chipID:  chipID,
@@ -212,7 +214,7 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegRandNum0] = a.rngState
 	a.Regs[RegRandNum1] = a.rngState ^ 0xA5A55A5A
 	// RTL8373_BOND_INFO_ADDR (0x7F60): chip_mode = 0x2 for RTL8372/8372N, 0x3 for RTL8373/8373N.
-	if a.chipID>>16 == 0x8372 {
+	if chip.ModelRTL8372.Matches(a.chipID) {
 		a.Regs[RegBondInfo] = 0x00000002
 	} else {
 		a.Regs[RegBondInfo] = 0x00000003

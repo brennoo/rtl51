@@ -6,41 +6,42 @@ import (
 	"hash/fnv"
 	"math/bits"
 
+	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 // Forwarding registers (addresses and fields from the RTL8373 SDK register map; facts only).
 const (
-	RegRLDPCtrl           uint16 = 0x106C // bit 0: RLDP_EN
-	RegRLDPTimeCtrl       uint16 = 0x1074 // bits 15:0: check period, ms
-	RegRLDPMagic0         uint16 = 0x1084
-	RegRLDPMagic1         uint16 = 0x1088
-	RegRLDPLoopedState    uint16 = 0x1090 // LOOPED_STATE, 1 bit/port
-	RegACLActCtrl         uint16 = 0x4848 // + 4*rule; bit 5: FWD
-	RegVLANPortAFT        uint16 = 0x4E10 // accepted frame type, 2 bits/port: 0 all, 1 tagged, 2 untagged/priority
-	RegVLANCtrl           uint16 = 0x4E14 // bit 2: CVLAN_FILTER
-	RegVLANPortIgrFltr    uint16 = 0x4E18 // ingress filter, 1 bit/port
-	RegVLANPortPVID       uint16 = 0x4E1C // + 4*(port>>1); even ports bits 11:0, odd ports 23:12
-	RegRMACtrl00          uint16 = 0x4ECC // RMA_OP_CTRL_xx, action in bits 5:4
-	RegRMACtrlCDP         uint16 = 0x4F10
-	RegRMACtrlCSSTP       uint16 = 0x4F14
-	RegRMACtrlLLDP        uint16 = 0x4F18
-	RegRMACfg             uint16 = 0x4F1C // bit 3: LLDP_EN
-	RegTrkMbrCtrl         uint16 = 0x4F38 // TRK_MBR_CTRL + 4*group (4 groups), member chip ports
-	RegTrkHashCtrl        uint16 = 0x4F48 // TRK_HASH_CTRL + 4*group, bits 6:0: SPA SMAC DMAC SIP DIP SPORT DPORT
-	RegL2PortLimitAct     uint16 = 0x4F80 // bit 0: over-limit frames are forwarded (RP; the SDK maps 1 to drop)
-	RegPortIsolation      uint16 = 0x50C0 // + 4*port, allowed egress ports
-	RegIGMPPortCtrl       uint16 = 0x52A0 // + 4*port, 2-bit ops: IGMPv1/v2/v3 at 0/2/4, MLDv1/v2 at 6/8
-	RegMSTPState          uint16 = 0x5310 // MSTI 0, 2 bits/port
-	RegL2Ctrl             uint16 = 0x5350 // bit 3: LUT_IPMC_HASH (IPv4 multicast looked up by DIP)
-	RegL2AgeCtrl          uint16 = 0x5354 // bits 15:0: AGE_UNIT
-	RegL2PortAgeCtrl      uint16 = 0x5358 // DIS_AGE, 1 bit/port
-	RegL2UnknUCFloodMsk   uint16 = 0x5360
-	RegL2UnknMCFloodMsk   uint16 = 0x5364
-	RegIPv4UnknMCFloodMsk uint16 = 0x5368
-	RegIPv6UnknMCFloodMsk uint16 = 0x536C
-	RegL2BCFloodMsk       uint16 = 0x5370
-	RegL2PortLearnLimit   uint16 = 0x5384 // + 4*port
+	RegRLDPCtrl           = regmap.RTL837xRLDPCtrl     // bit 0: RLDP_EN
+	RegRLDPTimeCtrl       = regmap.RTL837xRLDPTimeCtrl // bits 15:0: check period, ms
+	RegRLDPMagic0         = regmap.RTL837xRLDPMagic0
+	RegRLDPMagic1         = regmap.RTL837xRLDPMagic1
+	RegRLDPLoopedState    = regmap.RTL837xRLDPLoopedState // LOOPED_STATE, 1 bit/port
+	RegACLActCtrl         = regmap.RTL837xACLActCtrl      // + 4*rule; bit 5: FWD
+	RegVLANPortAFT        = regmap.RTL837xVLANPortAFT     // accepted frame type, 2 bits/port: 0 all, 1 tagged, 2 untagged/priority
+	RegVLANCtrl           = regmap.RTL837xVLANCtrl        // bit 2: CVLAN_FILTER
+	RegVLANPortIgrFltr    = regmap.RTL837xVLANPortIgrFltr // ingress filter, 1 bit/port
+	RegVLANPortPVID       = regmap.RTL837xVLANPortPVID    // + 4*(port>>1); even ports bits 11:0, odd ports 23:12
+	RegRMACtrl00          = regmap.RTL837xRMACtrl00       // RMA_OP_CTRL_xx, action in bits 5:4
+	RegRMACtrlCDP         = regmap.RTL837xRMACtrlCDP
+	RegRMACtrlCSSTP       = regmap.RTL837xRMACtrlCSSTP
+	RegRMACtrlLLDP        = regmap.RTL837xRMACtrlLLDP
+	RegRMACfg             = regmap.RTL837xRMACfg         // bit 3: LLDP_EN
+	RegTrkMbrCtrl         = regmap.RTL837xTrkMbrCtrl     // TRK_MBR_CTRL + 4*group (4 groups), member chip ports
+	RegTrkHashCtrl        = regmap.RTL837xTrkHashCtrl    // TRK_HASH_CTRL + 4*group, bits 6:0: SPA SMAC DMAC SIP DIP SPORT DPORT
+	RegL2PortLimitAct     = regmap.RTL837xL2PortLimitAct // bit 0: over-limit frames are forwarded (RP; the SDK maps 1 to drop)
+	RegPortIsolation      = regmap.RTL837xPortIsolation  // + 4*port, allowed egress ports
+	RegIGMPPortCtrl       = regmap.RTL837xIGMPPortCtrl   // + 4*port, 2-bit ops: IGMPv1/v2/v3 at 0/2/4, MLDv1/v2 at 6/8
+	RegMSTPState          = regmap.RTL837xMSTPState      // MSTI 0, 2 bits/port
+	RegL2Ctrl             = regmap.RTL837xL2Ctrl         // bit 3: LUT_IPMC_HASH (IPv4 multicast looked up by DIP)
+	RegL2AgeCtrl          = regmap.RTL837xL2AgeCtrl      // bits 15:0: AGE_UNIT
+	RegL2PortAgeCtrl      = regmap.RTL837xL2PortAgeCtrl  // DIS_AGE, 1 bit/port
+	RegL2UnknUCFloodMsk   = regmap.RTL837xL2UnknUCFloodMsk
+	RegL2UnknMCFloodMsk   = regmap.RTL837xL2UnknMCFloodMsk
+	RegIPv4UnknMCFloodMsk = regmap.RTL837xIPv4UnknMCFloodMsk
+	RegIPv6UnknMCFloodMsk = regmap.RTL837xIPv6UnknMCFloodMsk
+	RegL2BCFloodMsk       = regmap.RTL837xL2BCFloodMsk
+	RegL2PortLearnLimit   = regmap.RTL837xL2PortLearnLimit // + 4*port
 )
 
 const (

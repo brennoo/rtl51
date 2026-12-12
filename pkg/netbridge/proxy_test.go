@@ -234,7 +234,8 @@ func TestNormalizeHTTPHeadersDynamicReferer(t *testing.T) {
 }
 
 func TestProxyRejectsOversizeRequestsWith413(t *testing.T) {
-	b, err := NewBridge(newSyntheticSoC(t))
+	soc := newSyntheticSoC(t)
+	b, err := NewBridge(soc, frontChip(t, soc, 1))
 	if err != nil {
 		t.Fatalf("NewBridge: %v", err)
 	}
@@ -463,9 +464,9 @@ func TestProxyDynamicDefaultReferer(t *testing.T) {
 	soc.Info.IP = net.IPv4(10, 10, 1, 34)
 
 	fakeSw := startFakeSwitchHTTP(t, soc, 0, [4]byte{10, 10, 1, 34})
-	b, err := NewBridgeOnPort(soc, 1)
+	b, err := NewBridge(soc, 1)
 	if err != nil {
-		t.Fatalf("NewBridgeOnPort: %v", err)
+		t.Fatalf("NewBridge: %v", err)
 	}
 	t.Cleanup(b.Close)
 

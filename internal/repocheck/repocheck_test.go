@@ -10,9 +10,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/brennoo/rtl51/internal/compatgen"
+	"github.com/brennoo/rtl51/pkg/chip"
 )
 
 const modulePrefix = "github.com/brennoo/rtl51/"
@@ -26,8 +30,28 @@ func repoRoot(t *testing.T) string {
 	return filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
 }
 
-func nonTestGoFiles(t *testing.T, dir string) []string {
+func isNonTestGoFile(name string) bool {
+	return strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
+}
+
+func collectNonTestGoFiles(t *testing.T, dir string, recursive bool) []string {
 	t.Helper()
+	if !recursive {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			t.Fatalf("readdir %s: %v", dir, err)
+		}
+		var files []string
+		for _, entry := range entries {
+			if !entry.IsDir() && isNonTestGoFile(entry.Name()) {
+				files = append(files, filepath.Join(dir, entry.Name()))
+			}
+		}
+		return files
+	}
 	if _, err := os.Stat(dir); err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -39,10 +63,7 @@ func nonTestGoFiles(t *testing.T, dir string) []string {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
-			return nil
-		}
-		if strings.HasSuffix(d.Name(), ".go") && !strings.HasSuffix(d.Name(), "_test.go") {
+		if !d.IsDir() && isNonTestGoFile(d.Name()) {
 			files = append(files, path)
 		}
 		return nil
@@ -53,11 +74,16 @@ func nonTestGoFiles(t *testing.T, dir string) []string {
 	return files
 }
 
+func nonTestGoFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	return collectNonTestGoFiles(t, dir, true)
+}
+
 func packageImports(t *testing.T, dir string) map[string][]string {
 	t.Helper()
 	fset := token.NewFileSet()
 	out := make(map[string][]string)
-	for _, path := range nonTestGoFiles(t, dir) {
+	for _, path := range collectNonTestGoFiles(t, dir, false) {
 		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
 		if err != nil {
 			t.Fatalf("parse imports %s: %v", path, err)
@@ -71,6 +97,54 @@ func packageImports(t *testing.T, dir string) map[string][]string {
 		}
 	}
 	return out
+}
+
+func checkMarkdownRelativeLinks(t *testing.T, mdPath string) {
+	t.Helper()
+	base := filepath.Base(mdPath)
+	raw, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", mdPath, err)
+	}
+	mdLinkRe := regexp.MustCompile(`\[[^\]]*\]\(([^)]+)\)`)
+	inlineCodeRe := regexp.MustCompile("`[^`]*`")
+
+	inFence := false
+	lineNo := 0
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		lineNo++
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+
+		cleaned := inlineCodeRe.ReplaceAllString(line, "")
+		for _, m := range mdLinkRe.FindAllStringSubmatch(cleaned, -1) {
+			target := strings.TrimSpace(m[1])
+			if target == "" ||
+				strings.HasPrefix(target, "http://") ||
+				strings.HasPrefix(target, "https://") ||
+				strings.HasPrefix(target, "mailto:") ||
+				strings.HasPrefix(target, "#") {
+				continue
+			}
+			if pathOnly, _, ok := strings.Cut(target, " "); ok {
+				target = pathOnly
+			}
+			filePart, _, _ := strings.Cut(target, "#")
+			if filePart == "" {
+				continue
+			}
+			resolved := filepath.Join(filepath.Dir(mdPath), filePart)
+			if _, err := os.Stat(resolved); err != nil {
+				t.Errorf("%s:%d: broken relative link %q (resolved %s): %v", base, lineNo, target, resolved, err)
+			}
+		}
+	}
 }
 
 func TestReferenceDocsLinksAndIndex(t *testing.T) {
@@ -91,106 +165,127 @@ func TestReferenceDocsLinksAndIndex(t *testing.T) {
 		t.Fatal("no markdown files found in docs/reference")
 	}
 
-	mdLinkRe := regexp.MustCompile(`\[[^\]]*\]\(([^)]+)\)`)
-	inlineCodeRe := regexp.MustCompile("`[^`]*`")
-
 	for _, mdPath := range mdFiles {
 		base := filepath.Base(mdPath)
 		if base != "README.md" && !strings.Contains(readmeText, base) {
 			t.Errorf("%s is not indexed in docs/reference/README.md", base)
 		}
-
-		raw, err := os.ReadFile(mdPath)
-		if err != nil {
-			t.Fatalf("read %s: %v", mdPath, err)
-		}
-
-		inFence := false
-		lineNo := 0
-		for line := range strings.SplitSeq(string(raw), "\n") {
-			lineNo++
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "```") {
-				inFence = !inFence
-				continue
-			}
-			if inFence {
-				continue
-			}
-
-			cleaned := inlineCodeRe.ReplaceAllString(line, "")
-			for _, m := range mdLinkRe.FindAllStringSubmatch(cleaned, -1) {
-				target := strings.TrimSpace(m[1])
-				if target == "" ||
-					strings.HasPrefix(target, "http://") ||
-					strings.HasPrefix(target, "https://") ||
-					strings.HasPrefix(target, "mailto:") ||
-					strings.HasPrefix(target, "#") {
-					continue
-				}
-				if pathOnly, _, ok := strings.Cut(target, " "); ok {
-					target = pathOnly
-				}
-				filePart, _, _ := strings.Cut(target, "#")
-				if filePart == "" {
-					continue
-				}
-				resolved := filepath.Join(filepath.Dir(mdPath), filePart)
-				if _, err := os.Stat(resolved); err != nil {
-					t.Errorf("%s:%d: broken relative link %q (resolved %s): %v", base, lineNo, target, resolved, err)
-				}
-			}
-		}
+		checkMarkdownRelativeLinks(t, mdPath)
 	}
 }
 
 func TestPackageImportDAG(t *testing.T) {
 	root := repoRoot(t)
-	_, socErr := os.Stat(filepath.Join(root, "pkg", "soc", "soc.go"))
-	socExists := socErr == nil
 
-	checkAllowed := func(pkgRel string, allowedInternal map[string]bool, forbiddenInternal map[string]bool) {
-		t.Helper()
+	allowedByPkg := map[string]map[string]bool{
+		"pkg/mcs51":       {},
+		"pkg/chip":        {},
+		"pkg/chip/regmap": {},
+		"pkg/board": {
+			"pkg/chip": true,
+		},
+		"pkg/firmware": {
+			"pkg/chip":  true,
+			"pkg/board": true,
+		},
+		"pkg/soc": {
+			"pkg/mcs51": true,
+			"pkg/chip":  true,
+			"pkg/board": true,
+		},
+		"pkg/netbridge": {
+			"pkg/soc": true,
+		},
+		"pkg/rtl837x": {
+			"pkg/mcs51":       true,
+			"pkg/chip":        true,
+			"pkg/chip/regmap": true,
+			"pkg/board":       true,
+			"pkg/firmware":    true,
+			"pkg/soc":         true,
+		},
+		"pkg/rtl8367": {
+			"pkg/mcs51":       true,
+			"pkg/chip":        true,
+			"pkg/chip/regmap": true,
+			"pkg/board":       true,
+			"pkg/firmware":    true,
+			"pkg/soc":         true,
+		},
+		"internal/compatgen": {
+			"pkg/chip":     true,
+			"pkg/board":    true,
+			"pkg/firmware": true,
+		},
+		"internal/compatgen/cmd/compatgen": {
+			"internal/compatgen": true,
+		},
+		"internal/testfw": {},
+		"cmd/rtl51": {
+			"pkg/chip":      true,
+			"pkg/board":     true,
+			"pkg/firmware":  true,
+			"pkg/soc":       true,
+			"pkg/netbridge": true,
+			"pkg/rtl837x":   true,
+			"pkg/rtl8367":   true,
+		},
+	}
+
+	discovered := make(map[string]bool)
+	for _, top := range []string{"cmd", "pkg", "internal"} {
+		topDir := filepath.Join(root, top)
+		if _, err := os.Stat(topDir); os.IsNotExist(err) {
+			continue
+		}
+		err := filepath.WalkDir(topDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !d.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			if rel == "internal/repocheck" {
+				return filepath.SkipDir
+			}
+			if len(collectNonTestGoFiles(t, path, false)) > 0 {
+				discovered[rel] = true
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", top, err)
+		}
+	}
+
+	for pkgRel := range discovered {
+		allowed, ok := allowedByPkg[pkgRel]
+		if !ok {
+			t.Errorf("package %s is missing from allowedByPkg in TestPackageImportDAG", pkgRel)
+			continue
+		}
 		dir := filepath.Join(root, pkgRel)
 		for imp, files := range packageImports(t, dir) {
 			rel, ok := strings.CutPrefix(imp, modulePrefix)
 			if !ok {
 				continue
 			}
-			if forbiddenInternal[rel] {
-				t.Errorf("%s must not import %s (found in %v)", pkgRel, rel, files)
-			}
-			if allowedInternal != nil && !allowedInternal[rel] {
+			if !allowed[rel] {
 				t.Errorf("%s has disallowed internal import %s (found in %v)", pkgRel, rel, files)
 			}
 		}
 	}
 
-	checkAllowed("pkg/mcs51", map[string]bool{}, nil)
-	checkAllowed("pkg/firmware", map[string]bool{}, nil)
-	if _, err := os.Stat(filepath.Join(root, "pkg", "soc")); err == nil {
-		checkAllowed("pkg/soc", map[string]bool{
-			"pkg/mcs51":    true,
-			"pkg/firmware": true,
-		}, nil)
+	for pkgRel := range allowedByPkg {
+		if !discovered[pkgRel] {
+			t.Errorf("allowedByPkg lists %s which no longer contains non-test Go files on disk", pkgRel)
+		}
 	}
-	checkAllowed("pkg/rtl837x", nil, map[string]bool{
-		"pkg/rtl8367":   true,
-		"pkg/netbridge": true,
-	})
-	if _, err := os.Stat(filepath.Join(root, "pkg", "rtl8367")); err == nil {
-		checkAllowed("pkg/rtl8367", nil, map[string]bool{
-			"pkg/rtl837x":   true,
-			"pkg/netbridge": true,
-		})
-	}
-	netbridgeForbidden := map[string]bool{
-		"pkg/rtl8367": true,
-	}
-	if socExists {
-		netbridgeForbidden["pkg/rtl837x"] = true
-	}
-	checkAllowed("pkg/netbridge", nil, netbridgeForbidden)
 }
 
 func TestNoGlobalInitRegistries(t *testing.T) {
@@ -198,9 +293,14 @@ func TestNoGlobalInitRegistries(t *testing.T) {
 	fset := token.NewFileSet()
 	dirs := []string{
 		"cmd",
+		"internal/compatgen",
+		"internal/testfw",
+		"pkg/chip",
+		"pkg/board",
 		"pkg/firmware",
 		"pkg/mcs51",
 		"pkg/soc",
+		"pkg/netbridge",
 		"pkg/rtl837x",
 		"pkg/rtl8367",
 	}
@@ -294,7 +394,7 @@ func TestInterfaceMethodBudgets(t *testing.T) {
 			"FlashExporter": 1,
 			"PcapCapturer":  3,
 			"Stepper":       4,
-			"NetHost":       9,
+			"NetHost":       8,
 		}
 		for name, maxMethods := range socBudgets {
 			if _, ok := socIfaces[name]; !ok {
@@ -445,11 +545,107 @@ func TestSiliconVendorPurity(t *testing.T) {
 		}
 	}
 
-	if _, err := os.Stat(filepath.Join(root, "pkg", "rtl8367")); err == nil {
-		checkDir("pkg/rtl8367")
+	for _, rel := range []string{"pkg/chip", "pkg/board", "pkg/soc", "pkg/rtl8367"} {
+		if _, err := os.Stat(filepath.Join(root, rel)); err == nil {
+			checkDir(rel)
+		}
 	}
 	if firmwareExportsFunc(t, filepath.Join(root, "pkg", "firmware"), "ReadLiveIP") {
 		checkDir("pkg/rtl837x")
+	}
+}
+
+func TestCompatibilityMatrixUpToDate(t *testing.T) {
+	root := repoRoot(t)
+	compatPath := filepath.Join(root, "docs", "compatibility.md")
+	gotBytes, err := os.ReadFile(compatPath)
+	if err != nil {
+		t.Fatalf("read %s: %v (run `go generate ./internal/compatgen`)", compatPath, err)
+	}
+	want := compatgen.Render()
+	if string(gotBytes) != want {
+		t.Fatalf("docs/compatibility.md is out of date; run `go generate ./internal/compatgen`")
+	}
+	checkMarkdownRelativeLinks(t, compatPath)
+}
+
+func TestChipFamilyCoverage(t *testing.T) {
+	root := repoRoot(t)
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, filepath.Join(root, "pkg", "chip", "chip.go"), nil, 0)
+	if err != nil {
+		t.Fatalf("parse pkg/chip/chip.go: %v", err)
+	}
+
+	var declared []chip.Family
+	for _, decl := range f.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		var blockType string
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			if vs.Type != nil {
+				if id, ok := vs.Type.(*ast.Ident); ok {
+					blockType = id.Name
+				} else {
+					blockType = ""
+				}
+			} else if len(vs.Values) > 0 {
+				blockType = ""
+			}
+			if blockType != "Family" {
+				continue
+			}
+			for i, name := range vs.Names {
+				if name.Name == "FamilyUnknown" || !ast.IsExported(name.Name) || i >= len(vs.Values) {
+					continue
+				}
+				lit, ok := vs.Values[i].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				val, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatalf("unquote Family const %s: %v", name.Name, err)
+				}
+				declared = append(declared, chip.Family(val))
+			}
+		}
+	}
+	if len(declared) == 0 {
+		t.Fatal("discovered zero Family constants in pkg/chip/chip.go")
+	}
+
+	families := slices.Collect(chip.AllFamilies())
+	for _, df := range declared {
+		if !slices.Contains(families, df) {
+			t.Errorf("chip.Family constant %q is missing from chip.AllFamilies()", df)
+		}
+	}
+	for _, fam := range families {
+		if !slices.Contains(declared, fam) {
+			t.Errorf("chip.AllFamilies() returned undeclared family %q", fam)
+		}
+		spec, ok := chip.SpecForFamily(fam)
+		if !ok {
+			t.Errorf("chip.SpecForFamily(%q) returned false", fam)
+			continue
+		}
+		for feat := range chip.AllFeatures() {
+			c, exists := spec.Caps.Get(feat.ID)
+			if !exists {
+				t.Errorf("family %q missing feature %q in Spec.Caps", fam, feat.ID)
+				continue
+			}
+			if !c.Status.Valid() {
+				t.Errorf("family %q feature %q has invalid status %q", fam, feat.ID, c.Status)
+			}
+		}
 	}
 }
 

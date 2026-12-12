@@ -56,5 +56,11 @@ func NewFlashController(rawImage []byte, info firmware.ImageInfo) (*FlashControl
 	if err != nil {
 		return nil, err
 	}
-	return soc.NewFlashControllerFromImage(img), nil
+	return soc.NewFlashController(soc.FlashMedia{
+		Data:    img.Data,
+		UID:     img.UID,
+		OTP:     img.OTP,
+		JEDECID: img.JEDECID,
+		SFDP:    img.SFDP,
+	}), nil
 }

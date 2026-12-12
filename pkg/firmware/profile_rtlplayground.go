@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"net"
 	"slices"
+
+	"github.com/brennoo/rtl51/pkg/chip"
 )
 
 const (
@@ -27,7 +29,7 @@ func (rtlPlaygroundProfile) Match(data []byte, kind ContainerKind, hdr *RuntimeH
 
 func (rtlPlaygroundProfile) PopulateInfo(data []byte, info *ImageInfo) {
 	info.Kind = ImageKindFullRTLPlayground
-	info.ChipFamily = ChipFamilyRTL837x
+	info.ChipFamily = chip.FamilyRTL837x
 	info.OTPAlgo = detectOTPAlgo(data)
 	info.SerialBaud = 115200
 	info.SerialIRQDrivenTX = true
@@ -82,9 +84,9 @@ func detectRTLPlaygroundChipID(data []byte) uint32 {
 		bank0 = bank0[:0x4002]
 	}
 	if bytes.Contains(bank0, []byte{0x74, 0x02, 0xf0, 0x75, 0xa4, 0x00, 0x75, 0xa5, 0x00, 0x75, 0xa6, 0x55, 0x75, 0xa7, 0x55}) {
-		return 0x83720000
+		return chip.IDRTL8372
 	}
-	return 0x83730000
+	return chip.IDRTL8373
 }
 
 func validGPIOPin(p byte) bool {
@@ -228,9 +230,9 @@ func parseRTLPlaygroundMachine(data []byte) (name string, chipID uint32, portMap
 		for f := 1; f <= validCount; f++ {
 			pm[f-1] = frontToChip[f]
 		}
-		id := uint32(0x83720000)
+		id := chip.IDRTL8372
 		if is8373 == 1 {
-			id = 0x83730000
+			id = chip.IDRTL8373
 		}
 		foundName = string(rawName[:nulIdx])
 		foundChip = id

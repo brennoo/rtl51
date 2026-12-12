@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/brennoo/rtl51/pkg/chip"
 	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/rtl8367"
 	"github.com/brennoo/rtl51/pkg/rtl837x"
@@ -202,7 +203,7 @@ func TestNewSoCForImageDispatchAndRTL8367Boot(t *testing.T) {
 	raw[0], raw[1] = 0x00, 0x40
 	copy(raw[2:], []byte{0x80, 0xFE})
 
-	s837x, err := newSoCForImage(raw, firmware.ImageInfo{ChipFamily: firmware.ChipFamilyRTL837x}, nil)
+	s837x, err := newSoCForImage(raw, firmware.ImageInfo{ChipFamily: chip.FamilyRTL837x}, nil)
 	if err != nil {
 		t.Fatalf("newSoCForImage(rtl837x): %v", err)
 	}
@@ -211,11 +212,14 @@ func TestNewSoCForImageDispatchAndRTL8367Boot(t *testing.T) {
 	}
 
 	s8367, err := newSoCForImage(raw, firmware.ImageInfo{
-		ChipFamily:     firmware.ChipFamilyRTL8367,
+		ChipFamily:     chip.FamilyRTL8367,
 		ExpectedChipID: uint32(rtl8367.ChipIDRTL8370B),
 	}, nil)
 	if err != nil {
 		t.Fatalf("newSoCForImage(rtl8367): %v", err)
+	}
+	if _, err := newSoCForImage(raw, firmware.ImageInfo{ChipFamily: chip.FamilyUnknown}, nil); err == nil {
+		t.Fatal("newSoCForImage(FamilyUnknown) succeeded, want error")
 	}
 	emu8367, ok := s8367.(*rtl8367.SoC)
 	if !ok {
@@ -249,5 +253,18 @@ func TestNewSoCForImageDispatchAndRTL8367Boot(t *testing.T) {
 	}
 	if idbs != int(emu8367.NumChipPorts()) || idbs != 11 {
 		t.Fatalf("rtl8367 pcap IDBs = %d, want 11", idbs)
+	}
+}
+
+func TestAllChipFamiliesHaveSoCFactory(t *testing.T) {
+	count := 0
+	for f := range chip.AllFamilies() {
+		count++
+		if _, ok := socFactories[f]; !ok {
+			t.Errorf("socFactories missing chip family %q", f)
+		}
+	}
+	if len(socFactories) != count {
+		t.Errorf("len(socFactories) = %d, want %d matching chip.AllFamilies()", len(socFactories), count)
 	}
 }
