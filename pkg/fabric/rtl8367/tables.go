@@ -3,6 +3,7 @@ package rtl8367
 import (
 	"bytes"
 
+	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
@@ -11,7 +12,7 @@ var (
 	zeroMAC      = [6]byte{}
 )
 
-// Switch implements Milestone-1 L2 MAC learning, CPU trapping, and forwarding for RTL8367C / RTL8370B.
+// Switch implements L2 MAC learning, CPU trapping, and forwarding for RTL8367C / RTL8370B.
 type Switch struct {
 	asic      *ASIC
 	MAC       [6]byte
@@ -51,10 +52,37 @@ func (s *Switch) flood(srcPort uint8, mask uint16, frame []byte) []soc.Egress {
 	return out
 }
 
+func (s *Switch) emitExplain(srcPort uint8, fromCPU bool, frame []byte, action fabric.Action, dropReason, trapReason string, memberMask uint16, out []soc.Egress) {
+	tr := s.asic.Tracer()
+	if !tr.Enabled(soc.TraceSwitch) {
+		return
+	}
+	exp := fabric.Explain{
+		Family:      "rtl8367",
+		SrcPort:     srcPort,
+		FromCPU:     fromCPU,
+		DA:          fabric.FormatMAC(frame),
+		SA:          "00:00:00:00:00:00",
+		Action:      action,
+		DropReason:  dropReason,
+		TrapReason:  trapReason,
+		MemberMask:  memberMask,
+		EgressPorts: fabric.BuildEgressDecisions(out),
+	}
+	if len(frame) >= 12 {
+		exp.SA = fabric.FormatMAC(frame[6:12])
+	}
+	if _, tci, tagged, _, ok := soc.ParseEthernet(frame); ok && tagged {
+		exp.OuterVID = tci & 0x0FFF
+	}
+	exp.Emit(tr)
+}
+
 // Ingress classifies a frame arriving on front chip port srcPort, learns its source MAC,
 // and returns the resulting CPU/front-port egress actions.
 func (s *Switch) Ingress(srcPort uint8, frame []byte) []soc.Egress {
 	if len(frame) < 14 || srcPort >= 16 || (s.frontMask>>srcPort)&1 == 0 {
+		s.emitExplain(srcPort, false, frame, fabric.ActionDrop, "invalid-port-or-runt", "", 0, nil)
 		return nil
 	}
 	s.asic.CountRX(srcPort, frame)
@@ -65,35 +93,49 @@ func (s *Switch) Ingress(srcPort uint8, frame []byte) []soc.Egress {
 	}
 
 	if soc.IsControlFrame(frame) {
-		return []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: frame}}
+		out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: frame}}
+		s.emitExplain(srcPort, false, frame, fabric.ActionTrap, "", "control-frame", 0, out)
+		return out
 	}
 	if s.MAC != zeroMAC && bytes.Equal(da[:], s.MAC[:]) {
-		return []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: frame}}
+		out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: frame}}
+		s.emitExplain(srcPort, false, frame, fabric.ActionTrap, "", "switch-mac", 0, out)
+		return out
 	}
 
 	floodMask := s.asic.AttachedFrontMask() &^ (1 << srcPort)
 	if da == broadcastMAC {
 		out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: frame}}
-		return append(out, s.flood(srcPort, floodMask, frame)...)
+		out = append(out, s.flood(srcPort, floodMask, frame)...)
+		s.emitExplain(srcPort, false, frame, fabric.ActionFlood, "", "broadcast-trap", floodMask, out)
+		return out
 	}
 	if isMulticastMAC(da) {
-		return s.flood(srcPort, floodMask, frame)
+		out := s.flood(srcPort, floodMask, frame)
+		s.emitExplain(srcPort, false, frame, fabric.ActionFlood, "", "", floodMask, out)
+		return out
 	}
 
 	if dstPort, ok := s.macTable[da]; ok {
 		if dstPort == srcPort {
+			s.emitExplain(srcPort, false, frame, fabric.ActionDrop, "hairpin", "", 0, nil)
 			return nil
 		}
 		if (floodMask>>dstPort)&1 != 0 {
-			return []soc.Egress{{Port: dstPort, SrcPort: srcPort, Frame: frame}}
+			out := []soc.Egress{{Port: dstPort, SrcPort: srcPort, Frame: frame}}
+			s.emitExplain(srcPort, false, frame, fabric.ActionForward, "", "", 1<<dstPort, out)
+			return out
 		}
 	}
-	return s.flood(srcPort, floodMask, frame)
+	out := s.flood(srcPort, floodMask, frame)
+	s.emitExplain(srcPort, false, frame, fabric.ActionFlood, "", "", floodMask, out)
+	return out
 }
 
 // CPUTX forwards a DW8051-originated frame honoring an optional 0x8899 v4 CPU tag.
 func (s *Switch) CPUTX(frame []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 	if len(frame) < 14 {
+		s.emitExplain(s.cpuPort, true, frame, fabric.ActionDrop, "runt", "", 0, nil)
 		return nil
 	}
 	s.asic.CountRX(s.cpuPort, frame)
@@ -105,17 +147,28 @@ func (s *Switch) CPUTX(frame []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 		if tag.Allow {
 			if !isMulticastMAC(da) {
 				if dstPort, ok := s.macTable[da]; ok && (allowed>>dstPort)&1 != 0 {
-					return []soc.Egress{{Port: dstPort, SrcPort: s.cpuPort, Frame: frame}}
+					out := []soc.Egress{{Port: dstPort, SrcPort: s.cpuPort, Frame: frame}}
+					s.emitExplain(s.cpuPort, true, frame, fabric.ActionForward, "", "", 1<<dstPort, out)
+					return out
 				}
 			}
+			out := s.flood(s.cpuPort, allowed, frame)
+			s.emitExplain(s.cpuPort, true, frame, fabric.ActionFlood, "", "", allowed, out)
+			return out
 		}
-		return s.flood(s.cpuPort, allowed, frame)
+		out := s.flood(s.cpuPort, allowed, frame)
+		s.emitExplain(s.cpuPort, true, frame, fabric.ActionFlood, "", "", allowed, out)
+		return out
 	}
 
 	if !isMulticastMAC(da) {
 		if dstPort, ok := s.macTable[da]; ok && (attached>>dstPort)&1 != 0 {
-			return []soc.Egress{{Port: dstPort, SrcPort: s.cpuPort, Frame: frame}}
+			out := []soc.Egress{{Port: dstPort, SrcPort: s.cpuPort, Frame: frame}}
+			s.emitExplain(s.cpuPort, true, frame, fabric.ActionForward, "", "", 1<<dstPort, out)
+			return out
 		}
 	}
-	return s.flood(s.cpuPort, attached, frame)
+	out := s.flood(s.cpuPort, attached, frame)
+	s.emitExplain(s.cpuPort, true, frame, fabric.ActionFlood, "", "", attached, out)
+	return out
 }

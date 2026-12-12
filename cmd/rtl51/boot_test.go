@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +17,7 @@ import (
 	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
 	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/machine"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 func TestBootEmulatorReturnsAtMaxCycles(t *testing.T) {
@@ -278,5 +282,203 @@ func TestAllChipFamiliesHaveMachineDescriptor(t *testing.T) {
 	}
 	if regCount != count {
 		t.Errorf("len(machine.FamilyDescriptors) = %d, want %d matching chip.AllFamilies()", regCount, count)
+	}
+}
+
+func TestBootEmulatorDynamicPacingSamplesClockPerBatch(t *testing.T) {
+	// RTL8367 starts at 62.5 MHz (RegDW8051Rdy = 0x0041 -> 15_625_000 cycles/s).
+	// After 50_000 steps we change RegDW8051Rdy (0x1336) to 0x0061 (200 MHz -> 50_000_000 cycles/s),
+	// which must shrink the paced simulated sleep duration per 25_000-cycle chunk from 1.6 ms to 500 us.
+	raw := bytes.Repeat([]byte{0x00}, 0x80000) // NOP loop: 1 cycle per instruction
+	raw[0], raw[1] = 0x00, 0x40
+
+	m, err := machine.New(raw, firmware.ImageInfo{
+		Kind:           firmware.ImageKindFullManaged,
+		ChipFamily:     chip.FamilyRTL8367,
+		ExpectedChipID: uint32(chip.IDRTL8370B),
+	}, machine.Options{})
+	if err != nil {
+		t.Fatalf("machine.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	wall := time.Unix(0, 0)
+	var switched atomic.Bool
+	var slowSleeps, fastSleeps atomic.Int64
+	done := make(chan error, 1)
+	go func() {
+		done <- bootEmulatorWithContext(ctx, m, bootOptions{
+			fastBootCycles: 1,
+			httpAddr:       "",
+			sleep: func(d time.Duration) {
+				if !switched.Load() {
+					slowSleeps.Add(d.Nanoseconds())
+					if slowSleeps.Load() >= int64(3*time.Millisecond) {
+						m.InspectFabric(func(f fabric.Fabric) {
+							f.(*rtl8367.Fabric).ASIC.WriteReg16(rtl8367.RegDW8051Rdy, 0x0061)
+						})
+						switched.Store(true)
+					}
+				} else {
+					fastSleeps.Add(d.Nanoseconds())
+					if fastSleeps.Load() >= int64(3*time.Millisecond) {
+						cancel()
+					}
+				}
+				wall = wall.Add(d)
+			},
+			now: func() time.Time { return wall },
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("bootEmulatorWithContext: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for dynamic pacing clock transition")
+	}
+	// If cyclesPerSecond stayed cached at 15.625 MHz, advancing 3 ms after switching to 50 MHz
+	// would take ~2 batches of 25_000 cycles (50k cycles), whereas live sampling at 50 MHz (500 us/batch)
+	// requires 6 batches (~150k cycles). Check cycles advanced past the cached expectation.
+	if got := m.Cycles(); got < 150_000 {
+		t.Fatalf("total cycles = %d, want >= 150_000 after live 200 MHz speedup", got)
+	}
+}
+
+func TestBootEmulatorWarnAndStrictUnsupported(t *testing.T) {
+	unhandledProgram := func() []byte {
+		raw := bytes.Repeat([]byte{0xFF}, 0x80000)
+		raw[0], raw[1] = 0x00, 0x40
+		copy(raw[2:], []byte{
+			0x75, soc.SFR_FLASH_TCONF, 0x18,
+			0x75, soc.SFR_FLASH_CMD, 0x99, // unhandled flash command
+			0x75, soc.SFR_FLASH_EXEC, 0x04,
+			0x80, 0xFE, // SJMP $
+		})
+		return raw
+	}
+
+	t.Run("warn_unsupported_continues_and_summarizes", func(t *testing.T) {
+		var errBuf bytes.Buffer
+		_, tracker, _, err := buildObservability(obsOptions{warnUnsupported: true}, &errBuf)
+		if err != nil {
+			t.Fatalf("buildObservability: %v", err)
+		}
+		m, err := machine.New(unhandledProgram(), firmware.ImageInfo{
+			Kind:       firmware.ImageKindFullUnmanaged,
+			ChipFamily: chip.FamilyRTL837x,
+		}, machine.Options{Unsupported: tracker})
+		if err != nil {
+			t.Fatalf("machine.New: %v", err)
+		}
+		if err := bootEmulator(m, bootOptions{
+			maxCycles:   100,
+			obs:         obsOptions{warnUnsupported: true},
+			unsupported: tracker,
+			errOut:      &errBuf,
+		}); err != nil {
+			t.Fatalf("bootEmulator(warn): %v", err)
+		}
+		out := errBuf.String()
+		if !strings.Contains(out, "[rtl51] unsupported: spi-flash:") ||
+			!strings.Contains(out, "unsupported features observed (1 unique, 1 total hits)") {
+			t.Fatalf("unexpected warn stderr output:\n%s", out)
+		}
+	})
+
+	t.Run("strict_unsupported_fails_fast", func(t *testing.T) {
+		// Emit CMD=0x99 first, then CMD=0x11 immediately after (which sorts earlier alphabetically).
+		// Strict mode must halt on the very instruction that triggers CMD=0x99 and never reach 0x11.
+		raw := bytes.Repeat([]byte{0xFF}, 0x80000)
+		raw[0], raw[1] = 0x00, 0x40
+		copy(raw[2:], []byte{
+			0x75, soc.SFR_FLASH_TCONF, 0x18,
+			0x75, soc.SFR_FLASH_CMD, 0x99, // first unsupported command in time
+			0x75, soc.SFR_FLASH_EXEC, 0x04,
+			0x75, soc.SFR_FLASH_CMD, 0x11, // second unsupported command (earlier alphabetically)
+			0x75, soc.SFR_FLASH_EXEC, 0x04,
+			0x80, 0xFE, // SJMP $
+		})
+
+		var errBuf bytes.Buffer
+		_, tracker, _, err := buildObservability(obsOptions{strictUnsupported: true}, &errBuf)
+		if err != nil {
+			t.Fatalf("buildObservability: %v", err)
+		}
+		m, err := machine.New(raw, firmware.ImageInfo{
+			Kind:       firmware.ImageKindFullUnmanaged,
+			ChipFamily: chip.FamilyRTL837x,
+		}, machine.Options{
+			Unsupported:       tracker,
+			StrictUnsupported: true,
+		})
+		if err != nil {
+			t.Fatalf("machine.New: %v", err)
+		}
+		err = bootEmulator(m, bootOptions{
+			maxCycles:   10_000_000,
+			obs:         obsOptions{strictUnsupported: true},
+			unsupported: tracker,
+			errOut:      &errBuf,
+		})
+		if err == nil || !strings.Contains(err.Error(), "strict-unsupported triggered") || !strings.Contains(err.Error(), "cmd=0x99") {
+			t.Fatalf("expected strict-unsupported error naming cmd=0x99, got %v", err)
+		}
+		if tracker.Len() != 1 {
+			t.Fatalf("tracker.Len() = %d, want 1 (should halt before executing cmd=0x11)", tracker.Len())
+		}
+		if m.Cycles() >= 50 {
+			t.Fatalf("expected immediate halt at first unsupported instruction, ran %d cycles", m.Cycles())
+		}
+		if !strings.Contains(errBuf.String(), "unsupported features observed (1 unique") {
+			t.Fatalf("missing exit summary on strict abort:\n%s", errBuf.String())
+		}
+	})
+}
+
+func TestBuildObservabilityFlags(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
+	var errBuf bytes.Buffer
+	tr, tracker, closer, err := buildObservability(obsOptions{
+		explainL2:       true,
+		trace:           "reg",
+		traceFile:       tracePath,
+		traceJSON:       true,
+		warnUnsupported: true,
+	}, &errBuf)
+	if err != nil {
+		t.Fatalf("buildObservability: %v", err)
+	}
+	if tr == nil || !tr.Enabled(soc.TraceSwitch) || !tr.Enabled(soc.TraceReg) || tr.Enabled(soc.TraceFlash) {
+		t.Fatalf("unexpected tracer mask: %v", tr.Mask())
+	}
+	if tracker == nil {
+		t.Fatal("expected non-nil UnsupportedTracker")
+	}
+	tr.Emit(soc.TraceSwitch, soc.TraceEvent{Op: "flood", Target: "rtl8367"})
+	_ = closer.Close()
+
+	raw, err := os.ReadFile(tracePath)
+	if err != nil || !strings.Contains(string(raw), `"category":"switch"`) {
+		t.Fatalf("trace file content = %q (err=%v)", raw, err)
+	}
+
+	if _, _, _, err := buildObservability(obsOptions{trace: "not-a-category"}, &errBuf); err == nil {
+		t.Fatal("expected invalid -trace error")
+	}
+
+	unusedPath := filepath.Join(t.TempDir(), "should_not_exist.log")
+	if _, _, _, err := buildObservability(obsOptions{traceFile: unusedPath}, &errBuf); err == nil || !strings.Contains(err.Error(), "-trace-file") {
+		t.Fatalf("expected -trace-file without trace category to fail, got %v", err)
+	}
+	if _, statErr := os.Stat(unusedPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected -trace-file error not to create %s", unusedPath)
+	}
+	if _, _, _, err := buildObservability(obsOptions{traceJSON: true}, &errBuf); err == nil || !strings.Contains(err.Error(), "-trace-json") {
+		t.Fatalf("expected -trace-json without trace category to fail, got %v", err)
 	}
 }

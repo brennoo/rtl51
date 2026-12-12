@@ -47,6 +47,20 @@ func (k ImageKind) String() string {
 	}
 }
 
+// FactoryInfo holds human-readable factory identity strings parsed from NVRAM (e.g., TP-Link 0x1FD000).
+type FactoryInfo struct {
+	Model           string `json:"model,omitempty"`
+	HardwareVersion string `json:"hardware_version,omitempty"`
+	FirmwareVersion string `json:"firmware_version,omitempty"`
+}
+
+// SignCheckInfo summarizes RSA-1024 SignCheck presence and verification status in an image.
+type SignCheckInfo struct {
+	PublicKeyBlobs   int    `json:"public_key_blobs"`
+	SignaturePresent bool   `json:"signature_present,omitzero"`
+	Status           string `json:"status"`
+}
+
 // ImageInfo holds metadata extracted from a firmware image via content inspection.
 type ImageInfo struct {
 	Path               string
@@ -69,8 +83,10 @@ type ImageInfo struct {
 	MACOffset          int // flash byte offset of MAC (0 if image has no flash MAC slot)
 	IP                 net.IP
 	WebDumbMode        *[2]byte
-	BoardName          string  // optional board name from RTLPlayground struct machine
-	BoardPortMap       []uint8 // optional 1-based front-to-chip port map from RTLPlayground struct machine
+	BoardName          string         // optional board name from RTLPlayground struct machine
+	BoardPortMap       []uint8        // optional 1-based front-to-chip port map from RTLPlayground struct machine
+	Factory            *FactoryInfo   // optional NVRAM factory metadata (e.g., TP-Link 0x1FD000)
+	SignCheck          *SignCheckInfo // optional RSA-1024 SignCheck status
 }
 
 // IPv4 returns the 4-byte IPv4 address from Info.IP when set and valid.

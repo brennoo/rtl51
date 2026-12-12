@@ -454,3 +454,37 @@ func TestInspectAndProvisionTPLinkFixtures(t *testing.T) {
 		})
 	}
 }
+
+func TestTPLinkFactoryAndSignCheckMetadata(t *testing.T) {
+	priv := emulatorSignCheckKey()
+	full := makeSyntheticTPLinkFullWithKey(t, 0x12341085, 0x332255FF, &priv.PublicKey)
+	copy(full[tplinkFactoryOffset:], "TL-SG108E\x00")
+	copy(full[tplinkFactoryOffset+0x40:], "TL-SG108E 5.0\x00")
+	copy(full[tplinkFactoryOffset+0x80:], "1.0.0 Build 20200101\x00")
+
+	preInfo, err := Inspect(full, "sg108e_raw.bin")
+	if err != nil {
+		t.Fatalf("Inspect(pre): %v", err)
+	}
+	if preInfo.Factory == nil || preInfo.Factory.Model != "TL-SG108E" ||
+		preInfo.Factory.HardwareVersion != "TL-SG108E 5.0" ||
+		preInfo.Factory.FirmwareVersion != "1.0.0 Build 20200101" {
+		t.Fatalf("Factory = %+v", preInfo.Factory)
+	}
+	if preInfo.SignCheck == nil || preInfo.SignCheck.PublicKeyBlobs != 1 ||
+		preInfo.SignCheck.SignaturePresent || preInfo.SignCheck.Status != "unsigned (re-signed on boot)" {
+		t.Fatalf("SignCheck(pre) = %+v", preInfo.SignCheck)
+	}
+
+	prov, err := ProvisionFlash(full, preInfo)
+	if err != nil {
+		t.Fatalf("ProvisionFlash: %v", err)
+	}
+	postInfo, err := Inspect(prov.Data, "sg108e_prov.bin")
+	if err != nil {
+		t.Fatalf("Inspect(post): %v", err)
+	}
+	if postInfo.SignCheck == nil || !postInfo.SignCheck.SignaturePresent || postInfo.SignCheck.Status != "valid" {
+		t.Fatalf("SignCheck(post) = %+v", postInfo.SignCheck)
+	}
+}

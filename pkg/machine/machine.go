@@ -32,11 +32,12 @@ type Machine struct {
 	Unsupported *soc.UnsupportedTracker
 
 	// stateMu serializes StepBatch, softReset, port/board mutations, and fabric inspection.
-	stateMu        sync.Mutex
-	lastResetCycle uint64
-	resetCount     atomic.Uint64
-	secCycleAccum  uint64
-	secRate        uint64
+	stateMu           sync.Mutex
+	lastResetCycle    uint64
+	resetCount        atomic.Uint64
+	secCycleAccum     uint64
+	secRate           uint64
+	strictUnsupported bool
 }
 
 // New constructs and wires an emulated switch Machine from a firmware image, metadata, and options.
@@ -84,13 +85,14 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 	cpu := mcs51.NewCPU(banker.ReadCode)
 
 	m := &Machine{
-		CPU:         cpu,
-		Info:        info,
-		Flash:       flashCtrl,
-		Banker:      banker,
-		UART:        uart,
-		Tracer:      opts.Tracer,
-		Unsupported: opts.Unsupported,
+		CPU:               cpu,
+		Info:              info,
+		Flash:             flashCtrl,
+		Banker:            banker,
+		UART:              uart,
+		Tracer:            opts.Tracer,
+		Unsupported:       opts.Unsupported,
+		strictUnsupported: opts.StrictUnsupported && opts.Unsupported != nil,
 	}
 
 	fabCfg := fabric.Config{
@@ -170,16 +172,34 @@ func (m *Machine) softReset() {
 	}
 }
 
+func (m *Machine) strictUnsupportedHit() bool {
+	if !m.strictUnsupported {
+		return false
+	}
+	_, hit := m.Unsupported.First()
+	return hit
+}
+
 // StepBatch drains queued ingress through the fabric, then steps up to n DW8051 instructions
-// while advancing the dynamic-clock 1 Hz SecondTick accumulator.
+// while advancing the dynamic-clock 1 Hz SecondTick accumulator. When StrictUnsupported is enabled,
+// execution halts immediately on the first recorded unsupported hardware access.
 func (m *Machine) StepBatch(n int) {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
+	if m.strictUnsupportedHit() {
+		return
+	}
 	m.drainIngressLocked()
+	if m.strictUnsupportedHit() {
+		return
+	}
 	for range n {
 		m.UART.PumpRX(m.CPU)
 		m.Fabric.PumpIRQ(m.CPU)
 		dt := uint64(m.CPU.Step())
+		if m.strictUnsupportedHit() {
+			return
+		}
 		if cps := m.Fabric.CyclesPerSecond(); cps > 0 {
 			if cps != m.secRate {
 				if m.secRate > 0 && m.secCycleAccum > 0 {
@@ -192,6 +212,9 @@ func (m *Machine) StepBatch(n int) {
 			for m.secCycleAccum >= cps {
 				m.secCycleAccum -= cps
 				m.routeEgressLocked(m.Fabric.SecondTick())
+				if m.strictUnsupportedHit() {
+					return
+				}
 			}
 		}
 	}

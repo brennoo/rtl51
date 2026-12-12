@@ -36,7 +36,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `Usage: rtl51 <command> [options]
 
 Commands:
-  inspect <firmware.bin>               Inspect firmware layout, checksums, OTP algo, and config
+  inspect [-json] <firmware.bin>       Inspect firmware layout, checksums, chip spec, and config
   checksum [-o out.bin] <firmware.bin> Verify or recalculate firmware header/payload checksums
   otp [-a v1-1|v1-2|v2-1|v2-2] <uid>   Generate SPI Flash Security Register (0x48) payload for UID
   boot [options] <firmware.bin>        Boot and emulate a vanilla switch firmware image
@@ -45,9 +45,10 @@ Commands:
 
 func cmdInspect(args []string) {
 	fs := flag.NewFlagSet("inspect", flag.ExitOnError)
+	jsonOut := fs.Bool("json", false, "Emit inspection metadata as JSON")
 	_ = fs.Parse(args)
 	if fs.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "Usage: rtl51 inspect <firmware.bin>")
+		fmt.Fprintln(os.Stderr, "Usage: rtl51 inspect [-json] <firmware.bin>")
 		os.Exit(1)
 	}
 	_, info, err := firmware.LoadReadOnly(fs.Arg(0))
@@ -55,45 +56,14 @@ func cmdInspect(args []string) {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("Path:              %s\n", info.Path)
-	fmt.Printf("Size:              %d bytes (0x%06X)\n", info.Size, info.Size)
-	fmt.Printf("Active Flash Size: %d bytes (0x%06X)\n", info.ActiveFlashSize, info.ActiveFlashSize)
-	fmt.Printf("Image Kind:        %s\n", info.Kind)
-	if info.Profile != "" {
-		fmt.Printf("Profile:           %s\n", info.Profile)
+	if *jsonOut {
+		if err := writeInspectJSON(os.Stdout, info); err != nil {
+			fmt.Fprintf(os.Stderr, "Error formatting JSON: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
-	if info.ChipFamily != "" {
-		fmt.Printf("Chip Family:       %s\n", info.ChipFamily)
-	}
-	if info.ExpectedChipID != 0 {
-		fmt.Printf("Chip ID:           0x%08X\n", info.ExpectedChipID)
-	}
-	fmt.Printf("OTP Security Algo: %s\n", info.OTPAlgo)
-	fmt.Printf("Serial Baudrate:   %d 8N1\n", info.SerialBaud)
-	if info.SerialPassword != "" {
-		fmt.Printf("Serial Password:   %s\n", info.SerialPassword)
-	}
-	if info.BoardName != "" {
-		fmt.Printf("Board:             %s\n", info.BoardName)
-	}
-	if len(info.MAC) == 6 {
-		fmt.Printf("MAC Address:       %s\n", info.MAC)
-	}
-	if len(info.IP) > 0 {
-		fmt.Printf("IPv4 Address:      %s\n", info.IP)
-	}
-	if info.WebDumbMode != nil {
-		fmt.Printf("Web/Dumb Mode:     0x%02X 0x%02X\n", info.WebDumbMode[0], info.WebDumbMode[1])
-	}
-	if info.Header != nil {
-		fmt.Printf("Runtime Header:\n")
-		fmt.Printf("  Magic:           0x%08X\n", info.Header.Magic)
-		fmt.Printf("  Length:          0x%08X (%d)\n", info.Header.Length, info.Header.Length)
-		fmt.Printf("  Header Sum:      0x%08X (computed: 0x%08X)\n", info.Header.HeaderSum, info.ComputedHeaderSum)
-		fmt.Printf("  Payload Sum:     0x%08X (computed: 0x%08X)\n", info.Header.PayloadSum, info.ComputedPayloadSum)
-		fmt.Printf("  Reserved:        0x%08X\n", info.Header.Reserved)
-		fmt.Printf("  Checksum Valid:  %v\n", info.ChecksumValid)
-	}
+	writeInspectText(os.Stdout, info)
 }
 
 func cmdChecksum(args []string) {
@@ -187,6 +157,12 @@ func cmdBoot(args []string) {
 	fs.StringVar(&opts.pcapPath, "pcap", "", "Optional output file path to write per-port pcapng capture")
 	fs.StringVar(&opts.portMap, "portmap", "", "Optional comma-separated front-to-chip port map (e.g. 4,5,6,7,8,3)")
 	fs.IntVar(&opts.mgmtFrontPort, "mgmt-port", 1, "1-based front-panel port for the gVisor management host")
+	fs.BoolVar(&opts.obs.explainL2, "explain-l2", false, "Emit L2 switch forwarding decision traces (shorthand for -trace switch)")
+	fs.StringVar(&opts.obs.trace, "trace", "", "Comma-separated trace categories (switch,reg,phy,flash,nic,irq,reset,all,none)")
+	fs.StringVar(&opts.obs.traceFile, "trace-file", "", "Optional file path for trace output (defaults to stderr)")
+	fs.BoolVar(&opts.obs.traceJSON, "trace-json", false, "Format trace output as JSON Lines instead of text")
+	fs.BoolVar(&opts.obs.warnUnsupported, "warn-unsupported", false, "Log unmodeled hardware accesses on first hit and print a summary on exit")
+	fs.BoolVar(&opts.obs.strictUnsupported, "strict-unsupported", false, "Fail and exit non-zero on the first unmodeled hardware access")
 	fs.Func("port", "Repeatable UDP port tunnel: <front>=<bind [host]:port>[,peer=<host:port>][,speed=<rate>]", func(v string) error {
 		opts.portSpecs = append(opts.portSpecs, v)
 		return nil
@@ -207,31 +183,52 @@ func cmdBoot(args []string) {
 		}
 	}
 
+	tracer, unsupported, traceCloser, err := buildObservability(opts.obs, os.Stderr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error configuring observability: %v\n", err)
+		os.Exit(1)
+	}
+	closeTrace := func() {
+		if traceCloser != nil {
+			_ = traceCloser.Close()
+		}
+	}
+
 	raw, info, err := firmware.LoadReadOnly(fs.Arg(0))
 	if err != nil {
+		closeTrace()
 		fmt.Fprintf(os.Stderr, "Error loading firmware: %v\n", err)
 		os.Exit(1)
 	}
 	if len(overrideMAC) > 0 {
 		raw, info, err = firmware.OverrideMAC(raw, info, overrideMAC)
 		if err != nil {
+			closeTrace()
 			fmt.Fprintf(os.Stderr, "Error applying -mac: %v\n", err)
 			os.Exit(1)
 		}
 	}
 
 	emuSoc, err := machine.New(raw, info, machine.Options{
-		SerialOut: os.Stdout,
-		PortMap:   opts.portMap,
+		SerialOut:         os.Stdout,
+		PortMap:           opts.portMap,
+		Tracer:            tracer,
+		Unsupported:       unsupported,
+		StrictUnsupported: opts.obs.strictUnsupported,
 	})
 	if err != nil {
+		closeTrace()
 		fmt.Fprintf(os.Stderr, "Error initializing machine: %v\n", err)
 		os.Exit(1)
 	}
 
 	opts.portMap = ""
 	opts.info = emuSoc.Info
-	if err := bootEmulator(emuSoc, opts); err != nil {
+	opts.unsupported = unsupported
+	opts.errOut = os.Stderr
+	err = bootEmulator(emuSoc, opts)
+	closeTrace()
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}

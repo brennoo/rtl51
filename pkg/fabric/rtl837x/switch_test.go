@@ -1030,3 +1030,25 @@ func TestSwitchRLDPLinkDownAndClones(t *testing.T) {
 		t.Fatalf("clone LOOPED_STATE = 0x%03X, want 0", got)
 	}
 }
+
+func TestExplainDisabledTracerNoOp(t *testing.T) {
+	sw, a := newVendorSwitch(t, chip8373)
+	a.SetPortAttached(0, true)
+	a.SetPortAttached(1, true)
+	a.VLANTable[1] = 1<<0 | 1<<1
+	f := eth(macB, macA, -1, 0x0800, 1, 2, 3, 4)
+
+	// Disabled category (TraceReg only) and nil tracer must not panic or allocate in emitExplain.
+	var out bytes.Buffer
+	tr := soc.NewTracer(&out, soc.TraceReg, soc.TraceText)
+	a.SetTracer(tr)
+	if eg := sw.Ingress(0, f); len(eg) != 1 {
+		t.Fatalf("expected flood egress, got %+v", eg)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		sw.emitExplain(0, f, nil, 1, 0, "forward", "", "", nil)
+	})
+	if allocs != 0 || out.Len() != 0 {
+		t.Fatalf("disabled emitExplain allocated %v or wrote %q", allocs, out.String())
+	}
+}

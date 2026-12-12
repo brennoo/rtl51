@@ -84,6 +84,23 @@ func (e Explain) String() string {
 	return b.String()
 }
 
+// BuildEgressDecisions converts a slice of soc.Egress frames into Explain egress decisions.
+func BuildEgressDecisions(out []soc.Egress) []EgressDecision {
+	if len(out) == 0 {
+		return nil
+	}
+	decisions := make([]EgressDecision, 0, len(out))
+	for _, e := range out {
+		ed := EgressDecision{Port: e.Port}
+		if _, tci, tagged, _, ok := soc.ParseEthernet(e.Frame); ok && tagged {
+			ed.Tagged = true
+			ed.VID = tci & 0x0FFF
+		}
+		decisions = append(decisions, ed)
+	}
+	return decisions
+}
+
 // Emit writes e to t under soc.TraceSwitch if t has TraceSwitch enabled. Safe when t is nil.
 func (e Explain) Emit(t *soc.Tracer) {
 	if !t.Enabled(soc.TraceSwitch) {

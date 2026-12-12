@@ -7,6 +7,7 @@ import (
 	"math/bits"
 
 	"github.com/brennoo/rtl51/pkg/chip/regmap"
+	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
@@ -167,23 +168,55 @@ func (s *Switch) forwardingMask() uint16 {
 	return m
 }
 
+func (s *Switch) emitExplain(srcPort uint8, raw []byte, f *frame, vid, memberMask uint16, action fabric.Action, dropReason, trapReason string, out []Egress) {
+	tr := s.asic.Tracer()
+	if !tr.Enabled(soc.TraceSwitch) {
+		return
+	}
+	exp := fabric.Explain{
+		Family:      "rtl837x",
+		SrcPort:     srcPort,
+		FromCPU:     srcPort == CPUPort,
+		DA:          fabric.FormatMAC(raw),
+		SA:          "00:00:00:00:00:00",
+		Classified:  vid,
+		Action:      action,
+		DropReason:  dropReason,
+		TrapReason:  trapReason,
+		MemberMask:  memberMask,
+		EgressPorts: fabric.BuildEgressDecisions(out),
+	}
+	if len(raw) >= 12 {
+		exp.SA = fabric.FormatMAC(raw[6:12])
+	}
+	if f != nil && f.tagged {
+		exp.OuterVID = f.tci & 0x0FFF
+	}
+	exp.Emit(tr)
+}
+
 // Ingress switches a frame received on a front chip port and returns the frames that leave the switch.
 func (s *Switch) Ingress(port uint8, raw []byte) []Egress {
 	f, ok := parseFrame(raw)
 	if !ok || port == CPUPort || s.activePorts()>>port&1 == 0 {
+		s.emitExplain(port, raw, nil, 0, 0, fabric.ActionDrop, "inactive-or-runt", "", nil)
 		return nil
 	}
 	s.asic.CountRX(port, raw)
 	if s.rldpReceive(port, &f) {
+		s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "rldp-probe", "", nil)
 		return nil
 	}
 	st := s.stpState(port)
 	if st != stpForwarding {
 		// Only BPDUs get past a port that isn't forwarding; LACP and the rest drop [RP measured][RS].
 		if bytes.Equal(f.dst(), bpduDA) {
-			return s.trap(&f, port)
+			out := s.trap(&f, port)
+			s.emitExplain(port, raw, &f, 0, cpuMask, fabric.ActionTrap, "", "stp-bpdu", out)
+			return out
 		}
 		if st != stpLearning {
+			s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "stp-blocked", "", nil)
 			return nil
 		}
 	}
@@ -191,15 +224,27 @@ func (s *Switch) Ingress(port uint8, raw []byte) []Egress {
 	if st == stpForwarding {
 		switch s.rmaAction(&f) {
 		case rmaTrap:
-			return s.trap(&f, port)
+			out := s.trap(&f, port)
+			s.emitExplain(port, raw, &f, 0, cpuMask, fabric.ActionTrap, "", "rma", out)
+			return out
 		case rmaDrop:
+			s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "rma", "", nil)
 			return nil
 		case rmaForwardNoCPU:
 			limit &^= cpuMask
 		}
 	}
 	vid, ok := s.classify(port, &f, true)
-	if !ok || !s.learn(port, &f, vid) || st == stpLearning {
+	if !ok {
+		s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "vlan-aft-or-igr-filter", "", nil)
+		return nil
+	}
+	if !s.learn(port, &f, vid) {
+		s.emitExplain(port, raw, &f, vid, 0, fabric.ActionDrop, "learn-limit", "", nil)
+		return nil
+	}
+	if st == stpLearning {
+		s.emitExplain(port, raw, &f, vid, 0, fabric.ActionDrop, "stp-learning", "", nil)
 		return nil
 	}
 	return s.forward(port, &f, vid, limit, false)
@@ -211,16 +256,25 @@ func (s *Switch) Ingress(port uint8, raw []byte) []Egress {
 func (s *Switch) CPUTX(raw []byte, tag CPUTag, hasTag bool) []Egress {
 	f, ok := parseFrame(raw)
 	if !ok {
+		s.emitExplain(CPUPort, raw, nil, 0, 0, fabric.ActionDrop, "runt", "", nil)
 		return nil
 	}
 	s.asic.CountRX(CPUPort, raw)
 	keep := hasTag && tag.Flags&cpuTagKeep != 0
 	if hasTag && !tag.Allow {
 		vid, _ := s.frameVID(CPUPort, &f)
-		return s.emit(&f, vid, tag.PortMask&s.activePorts()&^cpuMask, CPUPort, keep)
+		target := tag.PortMask & s.activePorts() &^ cpuMask
+		out := s.emit(&f, vid, target, CPUPort, keep)
+		act, dropReason := fabric.ActionForward, ""
+		if len(out) == 0 {
+			act, dropReason = fabric.ActionDrop, "cpu-tag-mask-empty"
+		}
+		s.emitExplain(CPUPort, raw, &f, vid, target, act, dropReason, "", out)
+		return out
 	}
 	vid, ok := s.classify(CPUPort, &f, false)
 	if !ok {
+		s.emitExplain(CPUPort, raw, &f, 0, 0, fabric.ActionDrop, "vlan-aft", "", nil)
 		return nil
 	}
 	limit := allPorts
@@ -382,17 +436,22 @@ func (s *Switch) forward(p uint8, f *frame, vid, limit uint16, keep bool) []Egre
 		if shift, ok := igmpShift(f); ok {
 			switch s.reg(RegIGMPPortCtrl+4*uint16(p)) >> shift & 3 {
 			case igmpTrap:
-				return s.trap(f, p)
+				out := s.trap(f, p)
+				s.emitExplain(p, f.raw, f, vid, cpuMask, fabric.ActionTrap, "", "igmp", out)
+				return out
 			case igmpDrop:
+				s.emitExplain(p, f.raw, f, vid, 0, fabric.ActionDrop, "igmp", "", nil)
 				return nil
 			}
 		}
 	}
 	members, _ := s.vlan(vid)
 	var set, allow uint16 // allow: ports a trunk may swap its copy to
+	act := fabric.ActionForward
 	if mask, hit := s.mcastLookup(f, vid); hit {
 		set = mask & members // VLAN-scoped, L3MC included [RS measured]
 		allow = set
+		act = fabric.ActionFlood
 	} else if q, hit := s.ucastLookup(f, vid); hit {
 		set = 1 << q // no egress VLAN check for known unicast [RS]; an isolated destination drops below
 		allow = set | members
@@ -401,12 +460,22 @@ func (s *Switch) forward(p uint8, f *frame, vid, limit uint16, keep bool) []Egre
 		// member of: vendor flood masks exclude it, yet ARP must reach it [PROBE].
 		set = members&s.floodMask(f) | members&cpuMask
 		allow = set
+		act = fabric.ActionFlood
 	}
 	elig := s.activePorts() & limit & s.forwardingMask() &^ (1 << p)
 	if p != CPUPort {
 		elig &= uint16(s.reg(RegPortIsolation + 4*uint16(p)))
 	}
-	return s.emit(f, vid, s.lagSelect(p, f, set, elig&allow)&elig, p, keep)
+	finalMask := s.lagSelect(p, f, set, elig&allow) & elig
+	out := s.emit(f, vid, finalMask, p, keep)
+	if tr := s.asic.Tracer(); tr.Enabled(soc.TraceSwitch) {
+		emitAct, dropReason := act, ""
+		if len(out) == 0 {
+			emitAct, dropReason = fabric.ActionDrop, "filtered"
+		}
+		s.emitExplain(p, f.raw, f, vid, finalMask, emitAct, dropReason, "", out)
+	}
+	return out
 }
 
 func (s *Switch) trunkMembers(g uint16) uint16 { return uint16(s.reg(RegTrkMbrCtrl+4*g)) & frontPorts }
