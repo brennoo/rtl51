@@ -17,8 +17,10 @@ type Topology struct {
 
 // Config passes silicon identity and initial L2 identity when constructing a switchcore fabric.
 type Config struct {
-	ChipID    uint32
-	SwitchMAC [6]byte
+	ChipID      uint32
+	SwitchMAC   [6]byte
+	Tracer      *soc.Tracer
+	Unsupported soc.UnsupportedReporter
 }
 
 // Callbacks wires asynchronous/synchronous switchcore events back into the owning machine.

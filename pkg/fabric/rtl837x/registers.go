@@ -2,6 +2,7 @@ package rtl837x
 
 import (
 	"bytes"
+	"sync/atomic"
 
 	"github.com/brennoo/rtl51/pkg/chip"
 	"github.com/brennoo/rtl51/pkg/chip/regmap"
@@ -163,10 +164,23 @@ type ASIC struct {
 	portPeerSpeed     [numChipPorts]PortSpeed
 	portAdminDisabled uint16 // bit p set when front chip port p is administratively disabled
 
+	tracer      atomic.Pointer[soc.Tracer]
+	unsupported soc.UnsupportedReporter
+
 	OnRegWrite  func(reg uint16, val uint32)
 	OnRegRead   func(reg uint16) (uint32, bool)
 	OnSoftReset func()
 	OnNICReset  func()
+}
+
+// SetTracer attaches an optional Tracer for switchcore register and PHY events.
+func (a *ASIC) SetTracer(t *soc.Tracer) {
+	a.tracer.Store(t)
+}
+
+// Tracer returns the currently attached switchcore Tracer.
+func (a *ASIC) Tracer() *soc.Tracer {
+	return a.tracer.Load()
 }
 
 // NewASIC initializes the Switchcore register file with the RTL8372/RTL8373 Rev C power-on defaults

@@ -1,0 +1,175 @@
+package soc
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/brennoo/rtl51/pkg/mcs51"
+)
+
+// UnsupportedReporter receives notifications when firmware exercises an unmodeled SoC or ASIC feature.
+type UnsupportedReporter interface {
+	ReportUnsupported(subsystem, key, detail string, cpu *mcs51.CPU)
+}
+
+// UnsupportedEvent records a deduplicated unsupported hardware access and its hit statistics.
+type UnsupportedEvent struct {
+	Subsystem string `json:"subsystem"`
+	Key       string `json:"key"`
+	Detail    string `json:"detail,omitempty"`
+	FirstPC   uint16 `json:"first_pc,omitzero"`
+	FirstBank byte   `json:"first_bank,omitzero"`
+	HasCPU    bool   `json:"has_cpu,omitzero"`
+	Count     uint64 `json:"count"`
+}
+
+type unsupportedKey struct {
+	subsystem string
+	key       string
+}
+
+var _ UnsupportedReporter = (*UnsupportedTracker)(nil)
+
+// UnsupportedTracker records deduplicated unsupported feature events in a thread-safe table.
+type UnsupportedTracker struct {
+	mu      sync.Mutex
+	events  map[unsupportedKey]*UnsupportedEvent
+	onFirst func(UnsupportedEvent)
+}
+
+// NewUnsupportedTracker constructs an empty tracker. When non-nil, onFirst is called once
+// for each unique (subsystem, key) pair after releasing the internal lock.
+func NewUnsupportedTracker(onFirst func(UnsupportedEvent)) *UnsupportedTracker {
+	return &UnsupportedTracker{
+		events:  make(map[unsupportedKey]*UnsupportedEvent),
+		onFirst: onFirst,
+	}
+}
+
+// ReportUnsupported increments the hit count for (subsystem, key), capturing detail and the first-seen
+// CPU PC/PSBANK when first observed. Safe to call on a nil receiver.
+func (t *UnsupportedTracker) ReportUnsupported(subsystem, key, detail string, cpu *mcs51.CPU) {
+	if t == nil {
+		return
+	}
+	k := unsupportedKey{subsystem: subsystem, key: key}
+
+	var firstCopy *UnsupportedEvent
+	t.mu.Lock()
+	if t.events == nil {
+		t.events = make(map[unsupportedKey]*UnsupportedEvent)
+	}
+	if ev, exists := t.events[k]; exists {
+		ev.Count++
+		if ev.Detail == "" && detail != "" {
+			ev.Detail = detail
+		}
+	} else {
+		ev := &UnsupportedEvent{
+			Subsystem: subsystem,
+			Key:       key,
+			Detail:    detail,
+			Count:     1,
+		}
+		if cpu != nil {
+			ev.FirstPC = cpu.PC
+			ev.FirstBank = cpu.RawSFR(mcs51.SFR_PSBANK)
+			ev.HasCPU = true
+		}
+		t.events[k] = ev
+		if t.onFirst != nil {
+			firstCopy = new(*ev)
+		}
+	}
+	t.mu.Unlock()
+
+	if firstCopy != nil {
+		t.onFirst(*firstCopy)
+	}
+}
+
+// Snapshot returns value copies of all recorded events sorted deterministically by (Subsystem, Key).
+func (t *UnsupportedTracker) Snapshot() []UnsupportedEvent {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	out := make([]UnsupportedEvent, 0, len(t.events))
+	for _, ev := range t.events {
+		out = append(out, *ev)
+	}
+	t.mu.Unlock()
+
+	slices.SortFunc(out, func(a, b UnsupportedEvent) int {
+		return cmp.Or(
+			cmp.Compare(a.Subsystem, b.Subsystem),
+			cmp.Compare(a.Key, b.Key),
+		)
+	})
+	return out
+}
+
+// Len returns the number of unique unsupported (subsystem, key) entries recorded.
+func (t *UnsupportedTracker) Len() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.events)
+}
+
+// TotalHits returns the total occurrence count across all recorded unsupported events.
+func (t *UnsupportedTracker) TotalHits() uint64 {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var total uint64
+	for _, ev := range t.events {
+		total += ev.Count
+	}
+	return total
+}
+
+// Reset clears all recorded events while retaining any configured onFirst callback.
+func (t *UnsupportedTracker) Reset() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	clear(t.events)
+	t.mu.Unlock()
+}
+
+// FormatUnsupportedEvent formats a single unsupported event as a compact human-readable line.
+func FormatUnsupportedEvent(ev UnsupportedEvent) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s:%s", ev.Subsystem, ev.Key)
+	if ev.Detail != "" {
+		fmt.Fprintf(&b, " (%s)", ev.Detail)
+	}
+	if ev.HasCPU {
+		fmt.Fprintf(&b, " first@bank=0x%02X,pc=0x%04X", ev.FirstBank, ev.FirstPC)
+	}
+	fmt.Fprintf(&b, " hits=%d", ev.Count)
+	return b.String()
+}
+
+// FormatSummary renders all recorded events as a multi-line summary, or "" when none occurred.
+func (t *UnsupportedTracker) FormatSummary() string {
+	events := t.Snapshot()
+	if len(events) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "unsupported features observed (%d unique, %d total hits):\n", len(events), t.TotalHits())
+	for _, ev := range events {
+		fmt.Fprintf(&b, "  - %s\n", FormatUnsupportedEvent(ev))
+	}
+	return b.String()
+}

@@ -49,6 +49,8 @@ type Fabric struct {
 // New constructs an RTL837x Fabric instance from cfg and cb.
 func New(cfg fabric.Config, cb fabric.Callbacks) (*Fabric, error) {
 	asic := NewASIC(cfg.ChipID)
+	asic.SetTracer(cfg.Tracer)
+	asic.unsupported = cfg.Unsupported
 	nic := NewNIC(asic)
 	sw := NewSwitch(asic)
 	if cfg.SwitchMAC != ([6]byte{}) {
@@ -89,6 +91,11 @@ func (f *Fabric) Topology() fabric.Topology {
 func (f *Fabric) AttachCPU(cpu *mcs51.CPU) {
 	f.ASIC.AttachSFRs(cpu)
 	f.NIC.AttachSFRs(cpu)
+}
+
+// SetTracer attaches or updates the switchcore Tracer on f.
+func (f *Fabric) SetTracer(t *soc.Tracer) {
+	f.ASIC.SetTracer(t)
 }
 
 // PumpIRQ asserts EX1 (IE1) when NIC RX interrupts are pending and enabled.

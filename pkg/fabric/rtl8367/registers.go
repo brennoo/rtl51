@@ -198,10 +198,23 @@ type ASIC struct {
 	attachedMask    uint16
 	cyclesPerSecond atomic.Uint64
 
+	tracer      atomic.Pointer[soc.Tracer]
+	unsupported soc.UnsupportedReporter
+
 	OnRegRead     func(reg uint16) (uint16, bool)
 	OnRegWrite    func(reg uint16, val uint16)
 	OnSwitchReset func()
 	OnSoftReset   func()
+}
+
+// SetTracer attaches an optional Tracer for switchcore register events.
+func (a *ASIC) SetTracer(t *soc.Tracer) {
+	a.tracer.Store(t)
+}
+
+// Tracer returns the currently attached switchcore Tracer.
+func (a *ASIC) Tracer() *soc.Tracer {
+	return a.tracer.Load()
 }
 
 // NewASIC initializes a 16-bit switchcore ASIC for chipID, normalizing unrecognized IDs to ChipIDRTL8370B.
