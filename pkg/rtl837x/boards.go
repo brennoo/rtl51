@@ -41,7 +41,14 @@ func DefaultBoard(info firmware.ImageInfo) BoardProfile {
 	if prof, ok := firmware.ResolveBoard(info); ok {
 		return prof
 	}
-	return board.DefaultForChip(chip.FamilyRTL837x, info.ExpectedChipID)
+	chipID := info.ExpectedChipID
+	if chipID == 0 {
+		chipID = chip.IDRTL8373
+	}
+	if prof, ok := board.DefaultForChip(chip.FamilyRTL837x, chipID); ok {
+		return prof
+	}
+	return Board8GT1SFP.Clone()
 }
 
 // ParsePortMap parses a comma-separated list of chip ports (e.g. "4,5,6,7,8,3") for front ports 1..N.

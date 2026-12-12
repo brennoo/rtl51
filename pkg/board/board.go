@@ -67,20 +67,25 @@ func ParsePortMap(spec string, validFrontMask uint16) (Profile, error) {
 	return Profile{Name: "custom", FrontToChip: ports}, nil
 }
 
-// DefaultForChip returns the default physical board profile for a chip family and silicon chip ID.
-func DefaultForChip(family chip.Family, chipID uint32) Profile {
+// DefaultForChip returns the default physical board profile for a known chip family and silicon chip ID.
+func DefaultForChip(family chip.Family, chipID uint32) (Profile, bool) {
 	switch family {
 	case chip.FamilyRTL8367:
-		if chip.ModelRTL8367C.Matches(chipID) {
-			return TPLink5GT.Clone()
+		switch {
+		case chip.ModelRTL8367C.Matches(chipID):
+			return TPLink5GT.Clone(), true
+		case chip.ModelRTL8370B.Matches(chipID):
+			return TPLink8GT.Clone(), true
 		}
-		return TPLink8GT.Clone()
-	default:
-		if chip.ModelRTL8372.Matches(chipID) {
-			return HRUI4GT2SFP.Clone()
+	case chip.FamilyRTL837x:
+		switch {
+		case chip.ModelRTL8372.Matches(chipID):
+			return HRUI4GT2SFP.Clone(), true
+		case chip.ModelRTL8373.Matches(chipID):
+			return HRUI8GT1SFP.Clone(), true
 		}
-		return HRUI8GT1SFP.Clone()
 	}
+	return Profile{}, false
 }
 
 var builtinProfiles = []Profile{
@@ -92,7 +97,13 @@ var builtinProfiles = []Profile{
 	TPLink8GT,
 }
 
-// AllProfiles yields all built-in physical board profiles in canonical order without allocating.
+// AllProfiles yields cloned copies of all built-in physical board profiles in canonical order.
 func AllProfiles() iter.Seq[Profile] {
-	return slices.Values(builtinProfiles)
+	return func(yield func(Profile) bool) {
+		for i := range builtinProfiles {
+			if !yield(builtinProfiles[i].Clone()) {
+				return
+			}
+		}
+	}
 }

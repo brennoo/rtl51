@@ -31,7 +31,7 @@ func TestSpecCompletenessAndModels(t *testing.T) {
 				t.Fatalf("ModelByID(%q, 0x%X) = (%+v, %v)", f, m.ID, got, ok)
 			}
 		}
-		for _, feat := range AllFeatures {
+		for feat := range AllFeatures() {
 			capSpec, exists := spec.Caps.Get(feat.ID)
 			if !exists {
 				t.Errorf("Spec %q missing capability entry for %q", f, feat.ID)

@@ -37,20 +37,45 @@ func TestParsePortMapAndBoardProfile(t *testing.T) {
 }
 
 func TestDefaultForChipAndCloneIsolation(t *testing.T) {
-	if got := DefaultForChip(chip.FamilyRTL837x, chip.IDRTL8372); got.Name != HRUI4GT2SFP.Name || !slices.Equal(got.FrontToChip, HRUI4GT2SFP.FrontToChip) {
-		t.Fatalf("DefaultForChip(8372) = %+v, want %+v", got, HRUI4GT2SFP)
+	for _, tc := range []struct {
+		name   string
+		family chip.Family
+		chipID uint32
+		want   Profile
+	}{
+		{"8372", chip.FamilyRTL837x, chip.IDRTL8372, HRUI4GT2SFP},
+		{"8372N", chip.FamilyRTL837x, 0x83727000, HRUI4GT2SFP},
+		{"8373", chip.FamilyRTL837x, chip.IDRTL8373, HRUI8GT1SFP},
+		{"8367C", chip.FamilyRTL8367, uint32(chip.IDRTL8367C), TPLink5GT},
+		{"8370B", chip.FamilyRTL8367, uint32(chip.IDRTL8370B), TPLink8GT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := DefaultForChip(tc.family, tc.chipID)
+			if !ok || got.Name != tc.want.Name || !slices.Equal(got.FrontToChip, tc.want.FrontToChip) {
+				t.Fatalf("DefaultForChip(%q, 0x%X) = (%+v, %v), want (%+v, true)", tc.family, tc.chipID, got, ok, tc.want)
+			}
+		})
 	}
-	if got := DefaultForChip(chip.FamilyRTL837x, 0x83727000); got.Name != HRUI4GT2SFP.Name {
-		t.Fatalf("DefaultForChip(8372N) = %+v, want %+v", got, HRUI4GT2SFP)
-	}
-	if got := DefaultForChip(chip.FamilyRTL837x, chip.IDRTL8373); got.Name != HRUI8GT1SFP.Name {
-		t.Fatalf("DefaultForChip(8373) = %+v, want %+v", got, HRUI8GT1SFP)
-	}
-	if got := DefaultForChip(chip.FamilyRTL8367, uint32(chip.IDRTL8367C)); got.Name != TPLink5GT.Name {
-		t.Fatalf("DefaultForChip(8367C) = %+v, want %+v", got, TPLink5GT)
-	}
-	if got := DefaultForChip(chip.FamilyRTL8367, uint32(chip.IDRTL8370B)); got.Name != TPLink8GT.Name {
-		t.Fatalf("DefaultForChip(8370B) = %+v, want %+v", got, TPLink8GT)
+
+	for _, tc := range []struct {
+		name   string
+		family chip.Family
+		chipID uint32
+	}{
+		{"unknown_family_empty", chip.FamilyUnknown, chip.IDRTL8373},
+		{"unknown_family_custom", chip.Family("rtl9300"), chip.IDRTL8373},
+		{"rtl837x_zero_id", chip.FamilyRTL837x, 0},
+		{"rtl837x_unknown_id", chip.FamilyRTL837x, 0x99990000},
+		{"rtl8367_zero_id", chip.FamilyRTL8367, 0},
+		{"rtl8367_unknown_id", chip.FamilyRTL8367, 0x9999},
+		{"cross_family_8367_on_837x", chip.FamilyRTL837x, uint32(chip.IDRTL8367C)},
+		{"cross_family_8372_on_8367", chip.FamilyRTL8367, chip.IDRTL8372},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, ok := DefaultForChip(tc.family, tc.chipID); ok {
+				t.Fatalf("DefaultForChip(%q, 0x%X) = (%+v, true), want ok=false", tc.family, tc.chipID, got)
+			}
+		})
 	}
 
 	cloned := HRUI8GT1SFP.Clone()
@@ -62,5 +87,13 @@ func TestDefaultForChipAndCloneIsolation(t *testing.T) {
 	profiles := slices.Collect(AllProfiles())
 	if len(profiles) != 6 {
 		t.Fatalf("len(AllProfiles) = %d, want 6", len(profiles))
+	}
+	profiles[0].FrontToChip[0] = 77
+	if HRUI8GT1SFP.FrontToChip[0] == 77 {
+		t.Fatal("AllProfiles exposed mutable HRUI8GT1SFP backing slice")
+	}
+	again := slices.Collect(AllProfiles())
+	if again[0].FrontToChip[0] == 77 {
+		t.Fatal("mutating AllProfiles result affected subsequent AllProfiles call")
 	}
 }

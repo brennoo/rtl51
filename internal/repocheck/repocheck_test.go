@@ -636,7 +636,7 @@ func TestChipFamilyCoverage(t *testing.T) {
 			t.Errorf("chip.SpecForFamily(%q) returned false", fam)
 			continue
 		}
-		for _, feat := range chip.AllFeatures {
+		for feat := range chip.AllFeatures() {
 			c, exists := spec.Caps.Get(feat.ID)
 			if !exists {
 				t.Errorf("family %q missing feature %q in Spec.Caps", fam, feat.ID)

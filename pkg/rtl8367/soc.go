@@ -20,7 +20,14 @@ func DefaultBoard(info firmware.ImageInfo) board.Profile {
 	if prof, ok := firmware.ResolveBoard(info); ok {
 		return prof
 	}
-	return board.DefaultForChip(chip.FamilyRTL8367, info.ExpectedChipID)
+	chipID := info.ExpectedChipID
+	if chipID == 0 {
+		chipID = uint32(chip.IDRTL8370B)
+	}
+	if prof, ok := board.DefaultForChip(chip.FamilyRTL8367, chipID); ok {
+		return prof
+	}
+	return board.TPLink8GT.Clone()
 }
 
 // SoC ties together the DW8051 CPU core, banked SPI NOR flash controller, 16-bit switchcore ASIC,

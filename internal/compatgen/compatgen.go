@@ -58,7 +58,7 @@ func Render() string {
 	}
 	b.WriteByte('\n')
 
-	for _, feat := range chip.AllFeatures {
+	for feat := range chip.AllFeatures() {
 		fmt.Fprintf(&b, "| %s | %s |", esc(feat.Category), esc(feat.Name))
 		for _, spec := range specs {
 			capSpec, _ := spec.Caps.Get(feat.ID)

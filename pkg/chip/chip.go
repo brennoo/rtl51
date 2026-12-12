@@ -49,8 +49,7 @@ type FeatureMeta struct {
 	Name     string
 }
 
-// AllFeatures lists every tracked hardware and L2 capability in display order.
-var AllFeatures = []FeatureMeta{
+var allFeatures = []FeatureMeta{
 	{ID: FeatureDW8051Core, Category: "Core", Name: "DW8051 4-clock CPU, timers 0-2, extended IRQ"},
 	{ID: FeatureCodeBanking, Category: "Core", Name: "PSBANK (0x96) + SFR_BANK_RET (0xBB) code banking"},
 	{ID: FeatureSPIFlash, Category: "Peripherals", Name: "SPI NOR flash controller (0x03/0x0B/0xBB, 0x48/0x4B/0x5A/0x9F)"},
@@ -73,6 +72,11 @@ var AllFeatures = []FeatureMeta{
 	{ID: FeaturePoE, Category: "Board/I2C", Name: "I2C PSE PoE controller"},
 	{ID: FeatureACL, Category: "L2/L3", Name: "General hardware ACL engine"},
 	{ID: FeatureQoS, Category: "L2/L3", Name: "Hardware QoS queues, storm control & rate limiting"},
+}
+
+// AllFeatures yields every tracked hardware and L2 capability in display order without exposing the backing slice.
+func AllFeatures() iter.Seq[FeatureMeta] {
+	return slices.Values(allFeatures)
 }
 
 // SupportStatus records the emulation completeness of a feature on a chip family.
