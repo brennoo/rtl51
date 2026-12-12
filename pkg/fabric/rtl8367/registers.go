@@ -42,6 +42,19 @@ func FrontPortMask(chipID uint16) uint16 {
 
 // Core switchcore 16-bit register addresses and field definitions.
 const (
+	RegPort0MiscCfg           = regmap.RTL8367RegPort0MiscCfg // PORT0_MISC_CFG + (port << 5)
+	RegTableAccessCtrl        = regmap.RTL8367RegTableAccessCtrl
+	RegTableAccessAddr        = regmap.RTL8367RegTableAccessAddr
+	RegTableAccessStatus      = regmap.RTL8367RegTableAccessStatus
+	RegTableWriteData0        = regmap.RTL8367RegTableWriteData0
+	RegTableReadData0         = regmap.RTL8367RegTableReadData0
+	RegVLANPVIDCtrl0          = regmap.RTL8367RegVLANPVIDCtrl0
+	RegVLANMemberCfgBase      = regmap.RTL8367RegVLANMemberCfgBase
+	RegVLANCtrl               = regmap.RTL8367RegVLANCtrl
+	RegVLANIngress            = regmap.RTL8367RegVLANIngress
+	RegVLANAcceptFrameType0   = regmap.RTL8367RegVLANAcceptFrameType0
+	RegVLANAcceptFrameType1   = regmap.RTL8367RegVLANAcceptFrameType1
+	RegPortIsolationBase      = regmap.RTL8367RegPortIsolationBase
 	RegMIBCounter0            = regmap.RTL8367RegMIBCounter0
 	RegMIBCounter1            = regmap.RTL8367RegMIBCounter1
 	RegMIBCounter2            = regmap.RTL8367RegMIBCounter2
@@ -86,6 +99,28 @@ const (
 const (
 	NICIntRXIS = regmap.RTL8367NICIntRXIS
 	NICIntRXIE = regmap.RTL8367NICIntRXIE
+)
+
+// Indirect table controller, VLAN, and port isolation bit definitions.
+const (
+	PortMiscCfgEgressModeShift = regmap.RTL8367PortMiscCfgEgressModeShift
+	PortMiscCfgEgressModeMask  = regmap.RTL8367PortMiscCfgEgressModeMask
+	EgressTagOriginal          = regmap.RTL8367EgressTagOriginal
+	EgressTagKeepFormat        = regmap.RTL8367EgressTagKeepFormat
+	EgressTagPriority          = regmap.RTL8367EgressTagPriority
+	EgressTagRealKeepFormat    = regmap.RTL8367EgressTagRealKeepFormat
+
+	TableCmdWrite    = regmap.RTL8367TableCmdWrite
+	TableTypeMask    = regmap.RTL8367TableTypeMask
+	TableTypeACLRule = regmap.RTL8367TableTypeACLRule
+	TableTypeACLAct  = regmap.RTL8367TableTypeACLAct
+	TableTypeCVLAN   = regmap.RTL8367TableTypeCVLAN
+	TableTypeL2      = regmap.RTL8367TableTypeL2
+	TableTypeIGMP    = regmap.RTL8367TableTypeIGMP
+
+	VLANCtrlEnableBit    = regmap.RTL8367VLANCtrlEnableBit
+	CVLANIVLBit          = regmap.RTL8367CVLANIVLBit
+	PortIsolationDefault = regmap.RTL8367PortIsolationDefault
 )
 
 // RegMIBCtrl0 (0x1005) control/status bits and per-port MIB SRAM word offsets (stride 0x7C).
@@ -201,6 +236,7 @@ type ASIC struct {
 	frontPortMask uint16
 
 	Regs   [0x10000]uint16
+	CVLAN  [4096][4]uint16
 	PHYOCP map[uint32]uint16 // key: (phy << 16) | ocpAddr
 	MIB    [mibMaxPorts][mibPortStride]uint16
 
@@ -210,6 +246,7 @@ type ASIC struct {
 	bmsrLinkLatchedLow uint8
 	cyclesPerSecond    atomic.Uint64
 
+	cpu         *mcs51.CPU
 	tracer      atomic.Pointer[soc.Tracer]
 	unsupported soc.UnsupportedReporter
 
@@ -259,6 +296,7 @@ func (a *ASIC) CyclesPerSecond() uint64 {
 // chip identity, port attachments, simulated link speeds, and registered callbacks.
 func (a *ASIC) Reset() {
 	clear(a.Regs[:])
+	clear(a.CVLAN[:])
 	clear(a.PHYOCP)
 	clear(a.MIB[:])
 	a.portAdminDisabled = 0
@@ -274,6 +312,9 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegGPIOIn1] = 0xFFFF
 	a.Regs[RegGPIOIn2] = 0xFFFF
 	a.Regs[RegGPIOIn3] = 0xFFFF
+	for p := range uint16(mibMaxPorts) {
+		a.Regs[RegPortIsolationBase+p] = PortIsolationDefault
+	}
 
 	a.Regs[RegPort0Status+uint16(a.cpuPort)] = PortStatusSpeed1000M | PortStatusDuplexBit | PortStatusLinkBit
 	a.bmsrLinkLatchedLow = 0xFF
@@ -285,6 +326,7 @@ func (a *ASIC) initDefaults() {
 
 // AttachSFRs wires the split 16-bit indirect switchcore SFR bus (0xA0..0xA7) onto cpu.
 func (a *ASIC) AttachSFRs(cpu *mcs51.CPU) {
+	a.cpu = cpu
 	soc.AttachSplitRegBus16(cpu, a)
 }
 
@@ -308,7 +350,7 @@ func (a *ASIC) ReadReg16(reg uint16) uint16 {
 		if a.Regs[RegMagicID] == MagicIDUnlock {
 			return ChipVerDefault
 		}
-	case RegIndrectAccessStatus, RegMIBCtrl0:
+	case RegIndrectAccessStatus, RegMIBCtrl0, RegTableAccessStatus:
 		return 0
 	}
 	return a.Regs[reg]
@@ -347,6 +389,9 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 	case reg == RegMIBCtrl0:
 		a.Regs[RegMIBCtrl0] = 0
 		a.resetMIBs(val)
+	case reg == RegTableAccessCtrl:
+		a.Regs[RegTableAccessCtrl] = val
+		a.execTableAccess(val)
 	case reg == RegIndrectAccessCtrl:
 		if val&IndrectAccessCmdBit != 0 {
 			a.Regs[RegIndrectAccessCtrl] = 0

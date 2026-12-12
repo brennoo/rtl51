@@ -5,6 +5,9 @@ import "encoding/binary"
 const (
 	RTLTagEtherType = 0x8899
 	RTLTagVersion   = 0x04
+
+	// CPUTagKeep is the 0x8899 v4 TX KEEP flag bit (flags[7]), preserving egress tagging verbatim.
+	CPUTagKeep uint16 = 1 << 7
 )
 
 // CPUTag is the 0x8899 protocol-4 tag on CPU TX: 88 99 | 04 | reason | flags | port word, big-endian.

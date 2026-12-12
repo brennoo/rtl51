@@ -57,8 +57,8 @@ const (
 	igmpTrap = 2 // IGMP_PORT_CTRL: 0 ASIC (snooping engine, not modelled), 1 flood, 2 trap, 3 drop
 	igmpDrop = 3
 
-	aclRuleLACP = 58     // vendor ACL rule trapping DA 01:80:C2:00:00:02 + EtherType 0x8809 [PROBE]
-	cpuTagKeep  = 1 << 7 // CPU TX flags: KEEP
+	aclRuleLACP = 58             // vendor ACL rule trapping DA 01:80:C2:00:00:02 + EtherType 0x8809 [PROBE]
+	cpuTagKeep  = soc.CPUTagKeep // CPU TX flags: KEEP
 	cpuMask     = uint16(1) << CPUPort
 	allPorts    = uint16(0x3FF)
 	frontPorts  = allPorts &^ cpuMask
@@ -104,41 +104,6 @@ func (s *Switch) Reset() {
 	s.rldpSeen = 0
 }
 
-// frame is a parsed Ethernet frame; tagged includes priority tags (VID 0).
-type frame struct {
-	raw    []byte
-	tagged bool
-	tci    uint16
-	etype  uint16 // EtherType after any 802.1Q tag
-	body   []byte // EtherType onwards, after any 802.1Q tag
-}
-
-func parseFrame(raw []byte) (frame, bool) {
-	etype, tci, tagged, body, ok := soc.ParseEthernet(raw)
-	if !ok {
-		return frame{}, false
-	}
-	return frame{raw: raw, tagged: tagged, tci: tci, etype: etype, body: body}, true
-}
-
-func (f *frame) dst() []byte { return f.raw[0:6] }
-func (f *frame) src() []byte { return f.raw[6:12] }
-
-// encode rebuilds f untagged or tagged with vid, keeping the ingress PCP/DEI, padded to 60 bytes like the MAC.
-func (f *frame) encode(tagged bool, vid uint16) []byte {
-	out := make([]byte, 0, len(f.body)+16)
-	out = append(out, f.raw[:12]...)
-	if tagged {
-		out = binary.BigEndian.AppendUint16(out, 0x8100)
-		out = binary.BigEndian.AppendUint16(out, f.tci&0xF000|vid)
-	}
-	out = append(out, f.body...)
-	if len(out) < 60 {
-		out = append(out, make([]byte, 60-len(out))...)
-	}
-	return out
-}
-
 func (s *Switch) reg(r uint16) uint32 { return s.asic.Regs[r] }
 
 func (s *Switch) ports() uint16 { return ChipPortMask(s.asic.Regs[RegModelNameInfo]) }
@@ -168,7 +133,7 @@ func (s *Switch) forwardingMask() uint16 {
 	return m
 }
 
-func (s *Switch) emitExplain(srcPort uint8, raw []byte, f *frame, vid, memberMask uint16, action fabric.Action, dropReason, trapReason string, out []Egress) {
+func (s *Switch) emitExplain(srcPort uint8, raw []byte, f *fabric.Frame, vid, memberMask uint16, action fabric.Action, dropReason, trapReason string, out []Egress) {
 	tr := s.asic.Tracer()
 	if !tr.Enabled(soc.TraceSwitch) {
 		return
@@ -189,15 +154,15 @@ func (s *Switch) emitExplain(srcPort uint8, raw []byte, f *frame, vid, memberMas
 	if len(raw) >= 12 {
 		exp.SA = fabric.FormatMAC(raw[6:12])
 	}
-	if f != nil && f.tagged {
-		exp.OuterVID = f.tci & 0x0FFF
+	if f != nil && f.Tagged {
+		exp.OuterVID = f.TCI & 0x0FFF
 	}
 	exp.Emit(tr)
 }
 
 // Ingress switches a frame received on a front chip port and returns the frames that leave the switch.
 func (s *Switch) Ingress(port uint8, raw []byte) []Egress {
-	f, ok := parseFrame(raw)
+	f, ok := fabric.ParseFrame(raw)
 	if !ok || port == CPUPort || s.activePorts()>>port&1 == 0 {
 		s.emitExplain(port, raw, nil, 0, 0, fabric.ActionDrop, "inactive-or-runt", "", nil)
 		return nil
@@ -210,7 +175,7 @@ func (s *Switch) Ingress(port uint8, raw []byte) []Egress {
 	st := s.stpState(port)
 	if st != stpForwarding {
 		// Only BPDUs get past a port that isn't forwarding; LACP and the rest drop [RP measured][RS].
-		if bytes.Equal(f.dst(), bpduDA) {
+		if bytes.Equal(f.Dst(), bpduDA) {
 			out := s.trap(&f, port)
 			s.emitExplain(port, raw, &f, 0, cpuMask, fabric.ActionTrap, "", "stp-bpdu", out)
 			return out
@@ -254,7 +219,7 @@ func (s *Switch) Ingress(port uint8, raw []byte) []Egress {
 // unfiltered. ALLOW=1 and untagged frames enter on port 9 with no learning, ingress filter or isolation [RS];
 // firmware never sets port 9's isolation mask [PROBE]. EFID, PRI, VSEL and LEARN_DIS are ignored.
 func (s *Switch) CPUTX(raw []byte, tag CPUTag, hasTag bool) []Egress {
-	f, ok := parseFrame(raw)
+	f, ok := fabric.ParseFrame(raw)
 	if !ok {
 		s.emitExplain(CPUPort, raw, nil, 0, 0, fabric.ActionDrop, "runt", "", nil)
 		return nil
@@ -306,8 +271,8 @@ func (s *Switch) AgeTick() {
 }
 
 // trap sends a frame to the CPU alone, in its ingress tag format [RP measured][RS].
-func (s *Switch) trap(f *frame, p uint8) []Egress {
-	return []Egress{{Port: CPUPort, SrcPort: p, Frame: bytes.Clone(f.raw)}}
+func (s *Switch) trap(f *fabric.Frame, p uint8) []Egress {
+	return []Egress{{Port: CPUPort, SrcPort: p, Frame: bytes.Clone(f.Raw)}}
 }
 
 // rmaReg maps 01:80:C2:00:00:xx to its RMA_OP_CTRL register [SDK dal_rtl8373_asicRma_set].
@@ -343,13 +308,13 @@ func rmaReg(xx byte) (uint16, bool) {
 }
 
 // rmaAction returns the RMA_OP_CTRL action (bits 5:4) for a reserved-multicast destination.
-func (s *Switch) rmaAction(f *frame) uint32 {
-	dst := f.dst()
+func (s *Switch) rmaAction(f *fabric.Frame) uint32 {
+	dst := f.Dst()
 	var r uint16
 	switch {
 	case bytes.Equal(dst[:5], bpduDA[:5]):
 		// Vendor firmware traps LACP with ACL rule 58 and never writes RMA2 [PROBE]; ACL isn't modelled otherwise.
-		if dst[5] == 0x02 && f.etype == 0x8809 && s.reg(RegACLActCtrl+4*aclRuleLACP)&(1<<5) != 0 {
+		if dst[5] == 0x02 && f.Etype == 0x8809 && s.reg(RegACLActCtrl+4*aclRuleLACP)&(1<<5) != 0 {
 			return rmaTrap
 		}
 		n, ok := rmaReg(dst[5])
@@ -357,7 +322,7 @@ func (s *Switch) rmaAction(f *frame) uint32 {
 			return rmaForward
 		}
 		r = n
-		if f.etype == 0x88CC && s.reg(RegRMACfg)&(1<<3) != 0 {
+		if f.Etype == 0x88CC && s.reg(RegRMACfg)&(1<<3) != 0 {
 			r = RegRMACtrlLLDP // LLDP_EN: LLDP picked by EtherType (assumed)
 		}
 	case bytes.Equal(dst, cdpDA):
@@ -371,25 +336,17 @@ func (s *Switch) rmaAction(f *frame) uint32 {
 }
 
 // frameVID classifies the VID: a tag's nonzero VID, else the port's PVID [SDK][RP][PROBE: boot ARP has VID 0].
-func (s *Switch) frameVID(p uint8, f *frame) (vid uint16, tagged bool) {
-	if f.tagged && f.tci&0x0FFF != 0 {
-		return f.tci & 0x0FFF, true
-	}
-	return uint16(s.reg(RegVLANPortPVID+4*uint16(p>>1))>>(12*(p&1))) & 0x0FFF, false
+func (s *Switch) frameVID(p uint8, f *fabric.Frame) (vid uint16, tagged bool) {
+	pvid := uint16(s.reg(RegVLANPortPVID+4*uint16(p>>1)) >> (12 * (p & 1)))
+	return f.ClassifyVID(pvid)
 }
 
 // classify picks the VID and applies the accepted frame type and, with filter, the ingress filter.
-func (s *Switch) classify(p uint8, f *frame, filter bool) (uint16, bool) {
+func (s *Switch) classify(p uint8, f *fabric.Frame, filter bool) (uint16, bool) {
 	vid, tagged := s.frameVID(p, f)
-	switch s.reg(RegVLANPortAFT) >> (2 * p) & 3 {
-	case 1:
-		if !tagged {
-			return 0, false
-		}
-	case 2:
-		if tagged {
-			return 0, false
-		}
+	aft := fabric.AcceptFrameType(s.reg(RegVLANPortAFT) >> (2 * p) & 3)
+	if !aft.AcceptsFrame(tagged) {
+		return 0, false
 	}
 	if filter && s.reg(RegVLANCtrl)&(1<<2) != 0 && s.reg(RegVLANPortIgrFltr)>>p&1 != 0 {
 		if members, _ := s.vlan(vid); members>>p&1 == 0 {
@@ -402,8 +359,8 @@ func (s *Switch) classify(p uint8, f *frame, filter bool) (uint16, bool) {
 // learn upserts (SA, VID) -> p with age 7, never over a static entry [RS] and never for the switch's
 // own MAC (so a looped CPU frame can't hijack unicast traffic away from CPUPort). It returns false when
 // the port's learn limit or a full SRAM makes RegL2PortLimitAct drop the frame [RP].
-func (s *Switch) learn(p uint8, f *frame, vid uint16) bool {
-	sa := [6]byte(f.src())
+func (s *Switch) learn(p uint8, f *fabric.Frame, vid uint16) bool {
+	sa := [6]byte(f.Src())
 	if sa[0]&1 != 0 || sa == [6]byte{} || sa == s.MAC {
 		return true
 	}
@@ -431,16 +388,16 @@ func (s *Switch) learn(p uint8, f *frame, vid uint16) bool {
 }
 
 // forward decides the egress set of a classified frame from p; limit is the ALLOW=1 pmask or excludes the CPU.
-func (s *Switch) forward(p uint8, f *frame, vid, limit uint16, keep bool) []Egress {
+func (s *Switch) forward(p uint8, f *fabric.Frame, vid, limit uint16, keep bool) []Egress {
 	if p != CPUPort {
 		if shift, ok := igmpShift(f); ok {
 			switch s.reg(RegIGMPPortCtrl+4*uint16(p)) >> shift & 3 {
 			case igmpTrap:
 				out := s.trap(f, p)
-				s.emitExplain(p, f.raw, f, vid, cpuMask, fabric.ActionTrap, "", "igmp", out)
+				s.emitExplain(p, f.Raw, f, vid, cpuMask, fabric.ActionTrap, "", "igmp", out)
 				return out
 			case igmpDrop:
-				s.emitExplain(p, f.raw, f, vid, 0, fabric.ActionDrop, "igmp", "", nil)
+				s.emitExplain(p, f.Raw, f, vid, 0, fabric.ActionDrop, "igmp", "", nil)
 				return nil
 			}
 		}
@@ -473,7 +430,7 @@ func (s *Switch) forward(p uint8, f *frame, vid, limit uint16, keep bool) []Egre
 		if len(out) == 0 {
 			emitAct, dropReason = fabric.ActionDrop, "filtered"
 		}
-		s.emitExplain(p, f.raw, f, vid, finalMask, emitAct, dropReason, "", out)
+		s.emitExplain(p, f.Raw, f, vid, finalMask, emitAct, dropReason, "", out)
 	}
 	return out
 }
@@ -494,7 +451,7 @@ func (s *Switch) trunkOf(p uint8) uint16 {
 // one hash-picked member of cands, preferring link-up members [assumed: SDK gives no hash or flood rule].
 // Non-trunk bits in set are left unchanged (the caller masks them with elig); trunk copies with no
 // eligible member in cands are dropped.
-func (s *Switch) lagSelect(p uint8, f *frame, set, cands uint16) uint16 {
+func (s *Switch) lagSelect(p uint8, f *fabric.Frame, set, cands uint16) uint16 {
 	up := uint16(s.reg(RegLinksSts)) & allPorts
 	for g := range uint16(trkGroups) {
 		m := s.trunkMembers(g)
@@ -526,16 +483,16 @@ func nthBit(m uint16, n uint32) uint16 {
 }
 
 // lagHash is FNV-1a over the TRK_HASH_CTRL-selected fields [assumed function; bit order per SDK field list].
-func lagHash(p uint8, f *frame, sel uint32) uint32 {
+func lagHash(p uint8, f *fabric.Frame, sel uint32) uint32 {
 	h := fnv.New32a()
 	var sip, dip, sport, dport []byte
-	if l3 := f.body[2:]; f.etype == 0x0800 && len(l3) >= 20 {
+	if l3 := f.Body[2:]; f.Etype == 0x0800 && len(l3) >= 20 {
 		sip, dip = l3[12:16], l3[16:20]
 		if ihl := int(l3[0]&0x0F) * 4; (l3[9] == 6 || l3[9] == 17) && ihl >= 20 && len(l3) >= ihl+4 {
 			sport, dport = l3[ihl:ihl+2], l3[ihl+2:ihl+4]
 		}
 	}
-	for i, field := range [][]byte{{p}, f.src(), f.dst(), sip, dip, sport, dport} {
+	for i, field := range [][]byte{{p}, f.Src(), f.Dst(), sip, dip, sport, dport} {
 		if sel>>i&1 != 0 {
 			h.Write(field)
 		}
@@ -580,10 +537,10 @@ func (s *Switch) RLDPTick() []Egress {
 
 // rldpReceive consumes an own probe (SA switch MAC, matching magic), marking the receive and transmit
 // ports looped.
-func (s *Switch) rldpReceive(p uint8, f *frame) bool {
-	b := f.body
-	if s.reg(RegRLDPCtrl)&1 == 0 || f.tagged || f.etype != RTLTagEtherType || len(b) < 12 || b[2] != rldpProto ||
-		!bytes.Equal(f.src(), s.MAC[:]) ||
+func (s *Switch) rldpReceive(p uint8, f *fabric.Frame) bool {
+	b := f.Body
+	if s.reg(RegRLDPCtrl)&1 == 0 || f.Tagged || f.Etype != RTLTagEtherType || len(b) < 12 || b[2] != rldpProto ||
+		!bytes.Equal(f.Src(), s.MAC[:]) ||
 		binary.BigEndian.Uint32(b[3:7]) != s.reg(RegRLDPMagic0) || binary.BigEndian.Uint32(b[7:11]) != s.reg(RegRLDPMagic1) {
 		return false
 	}
@@ -594,8 +551,8 @@ func (s *Switch) rldpReceive(p uint8, f *frame) bool {
 }
 
 // ucastLookup finds a known unicast destination (IVL key MAC+VID).
-func (s *Switch) ucastLookup(f *frame, vid uint16) (uint8, bool) {
-	dst := [6]byte(f.dst())
+func (s *Switch) ucastLookup(f *fabric.Frame, vid uint16) (uint8, bool) {
+	dst := [6]byte(f.Dst())
 	if dst[0]&1 != 0 {
 		return 0, false
 	}
@@ -614,15 +571,15 @@ func (s *Switch) lookupKind(keyA, keyB uint32, want l2Kind) ([3]uint32, bool) {
 }
 
 // mcastLookup finds a multicast entry: IPv4 by (SIP 0, DIP) with LUT_IPMC_HASH [SDK][RS], else by (MAC, VID).
-func (s *Switch) mcastLookup(f *frame, vid uint16) (uint16, bool) {
-	dst := [6]byte(f.dst())
+func (s *Switch) mcastLookup(f *fabric.Frame, vid uint16) (uint16, bool) {
+	dst := [6]byte(f.Dst())
 	if dst[0]&1 == 0 || bytes.Equal(dst[:], bcastDA) {
 		return 0, false
 	}
 	want, keyA, keyB := l2Multicast, uint32(0), uint32(0)
-	ipv4Mapped := f.etype == 0x0800 && len(f.body) >= 22 && bytes.Equal(dst[:3], ipv4MC)
+	ipv4Mapped := f.Etype == 0x0800 && len(f.Body) >= 22 && bytes.Equal(dst[:3], ipv4MC)
 	if s.reg(RegL2Ctrl)&(1<<3) != 0 && ipv4Mapped {
-		want, keyB = l3Multicast, binary.BigEndian.Uint32(f.body[18:22])&0x0FFFFFFF|1<<28
+		want, keyB = l3Multicast, binary.BigEndian.Uint32(f.Body[18:22])&0x0FFFFFFF|1<<28
 	} else {
 		k := EncodeL2Unicast(dst, vid, 0, false, 0)
 		keyA, keyB = k[0], k[1]
@@ -632,17 +589,17 @@ func (s *Switch) mcastLookup(f *frame, vid uint16) (uint16, bool) {
 }
 
 // floodMask picks the unknown-destination flood mask for the frame's class [SDK].
-func (s *Switch) floodMask(f *frame) uint16 {
-	dst := f.dst()
+func (s *Switch) floodMask(f *fabric.Frame) uint16 {
+	dst := f.Dst()
 	r := RegL2UnknMCFloodMsk
 	switch {
 	case dst[0]&1 == 0:
 		r = RegL2UnknUCFloodMsk
 	case bytes.Equal(dst, bcastDA):
 		r = RegL2BCFloodMsk
-	case f.etype == 0x0800 && bytes.Equal(dst[:3], ipv4MC):
+	case f.Etype == 0x0800 && bytes.Equal(dst[:3], ipv4MC):
 		r = RegIPv4UnknMCFloodMsk
-	case f.etype == 0x86DD && dst[0] == 0x33 && dst[1] == 0x33:
+	case f.Etype == 0x86DD && dst[0] == 0x33 && dst[1] == 0x33:
 		r = RegIPv6UnknMCFloodMsk
 	}
 	return uint16(s.reg(r)) & allPorts
@@ -650,7 +607,7 @@ func (s *Switch) floodMask(f *frame) uint16 {
 
 // emit builds one frame per port in set: untagged where the VLAN untag bit is set, else tagged with vid; KEEP
 // sends it as given [SDK][RP][RS]. Only VLAN_PORT_EGR_TAG (0x6738) mode 0 is modelled; firmware sets no other [PROBE].
-func (s *Switch) emit(f *frame, vid, set uint16, src uint8, keep bool) []Egress {
+func (s *Switch) emit(f *fabric.Frame, vid, set uint16, src uint8, keep bool) []Egress {
 	if set == 0 {
 		return nil
 	}
@@ -662,9 +619,9 @@ func (s *Switch) emit(f *frame, vid, set uint16, src uint8, keep bool) []Egress 
 		}
 		var b []byte
 		if keep {
-			b = bytes.Clone(f.raw)
+			b = bytes.Clone(f.Raw)
 		} else {
-			b = f.encode(untag>>q&1 == 0, vid)
+			b = f.Encode(untag>>q&1 == 0, vid)
 		}
 		out = append(out, Egress{Port: q, SrcPort: src, Frame: b})
 	}
@@ -672,9 +629,9 @@ func (s *Switch) emit(f *frame, vid, set uint16, src uint8, keep bool) []Egress 
 }
 
 // igmpShift returns the IGMP_PORT_CTRL field offset of an IGMPv1/v2/v3 (0/2/4) or MLDv1/v2 (6/8) message.
-func igmpShift(f *frame) (uint, bool) {
-	l3 := f.body[2:]
-	switch f.etype {
+func igmpShift(f *fabric.Frame) (uint, bool) {
+	l3 := f.Body[2:]
+	switch f.Etype {
 	case 0x0800:
 		if len(l3) < 20 || l3[9] != 2 {
 			return 0, false

@@ -2,6 +2,19 @@ package regmap
 
 // Core RTL8367C / RTL8370B 16-bit switchcore register addresses.
 const (
+	RTL8367RegPort0MiscCfg           uint16 = 0x000E
+	RTL8367RegTableAccessCtrl        uint16 = 0x0500
+	RTL8367RegTableAccessAddr        uint16 = 0x0501
+	RTL8367RegTableAccessStatus      uint16 = 0x0502
+	RTL8367RegTableWriteData0        uint16 = 0x0510
+	RTL8367RegTableReadData0         uint16 = 0x0520
+	RTL8367RegVLANPVIDCtrl0          uint16 = 0x0700
+	RTL8367RegVLANMemberCfgBase      uint16 = 0x0728
+	RTL8367RegVLANCtrl               uint16 = 0x07A8
+	RTL8367RegVLANIngress            uint16 = 0x07A9
+	RTL8367RegVLANAcceptFrameType0   uint16 = 0x07AA
+	RTL8367RegVLANAcceptFrameType1   uint16 = 0x07AB
+	RTL8367RegPortIsolationBase      uint16 = 0x08A2
 	RTL8367RegMIBCounter0            uint16 = 0x1000
 	RTL8367RegMIBCounter1            uint16 = 0x1001
 	RTL8367RegMIBCounter2            uint16 = 0x1002
@@ -43,6 +56,25 @@ const (
 
 // RTL8367C / RTL8370B switchcore register field bits and GPHY OCP constants.
 const (
+	RTL8367PortMiscCfgEgressModeShift        = 4
+	RTL8367PortMiscCfgEgressModeMask  uint16 = 0x0030
+	RTL8367EgressTagOriginal          uint8  = 0
+	RTL8367EgressTagKeepFormat        uint8  = 1
+	RTL8367EgressTagPriority          uint8  = 2
+	RTL8367EgressTagRealKeepFormat    uint8  = 3
+
+	RTL8367TableCmdWrite    uint16 = 1 << 3
+	RTL8367TableTypeMask    uint16 = 0x0007
+	RTL8367TableTypeACLRule uint16 = 1
+	RTL8367TableTypeACLAct  uint16 = 2
+	RTL8367TableTypeCVLAN   uint16 = 3
+	RTL8367TableTypeL2      uint16 = 4
+	RTL8367TableTypeIGMP    uint16 = 5
+
+	RTL8367VLANCtrlEnableBit    uint16 = 1 << 0
+	RTL8367CVLANIVLBit          uint16 = 1 << 14
+	RTL8367PortIsolationDefault uint16 = 0x07FF
+
 	RTL8367CPUCtrlTagRXByteCountBit uint16 = 1 << 7
 
 	RTL8367NICIntRXIS uint16 = 0x0080
