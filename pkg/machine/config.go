@@ -10,16 +10,19 @@ import (
 	"github.com/brennoo/rtl51/pkg/chip"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/firmware"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 // Options parameterizes machine construction, honoring flag > board/profile > chip-default precedence.
 type Options struct {
-	SerialOut  io.Writer
-	ChipFamily chip.Family
-	ChipID     uint32
-	PortMap    string
-	Board      *board.Profile
-	MAC        net.HardwareAddr
+	SerialOut   io.Writer
+	ChipFamily  chip.Family
+	ChipID      uint32
+	PortMap     string
+	Board       *board.Profile
+	MAC         net.HardwareAddr
+	Tracer      *soc.Tracer
+	Unsupported *soc.UnsupportedTracker
 }
 
 func resolveFamily(opts Options, info firmware.ImageInfo) (FamilyDescriptor, error) {

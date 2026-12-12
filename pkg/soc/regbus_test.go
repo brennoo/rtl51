@@ -1,6 +1,8 @@
 package soc
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
@@ -150,5 +152,112 @@ func TestAttachSplitRegBus16(t *testing.T) {
 	}
 	if cpu.RawSFR(SFR_REG_RD_H) != 0x63 || cpu.RawSFR(SFR_REG_RD_L) != 0x67 {
 		t.Fatal("ExecWriteReg modified read staging 0xA6:0xA7")
+	}
+}
+
+func TestRegBusTracing32And16(t *testing.T) {
+	t.Run("regbus32", func(t *testing.T) {
+		var buf bytes.Buffer
+		tr := NewTracer(&buf, TraceReg|TracePHY, TraceText)
+		b := &fakeBackend32{
+			regs: map[uint16]uint32{0x0024: 0x12345678},
+			sds:  make(map[uint16]uint16),
+			smi:  make(map[uint32]uint16),
+		}
+		cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+		AttachRegBus32WithTracer(cpu, b, tr)
+
+		cpu.SetRawSFR(SFR_REG_ADDRH, 0x00)
+		cpu.SetRawSFR(SFR_REG_ADDRL, 0x24)
+		cpu.WriteDirect(SFR_EXEC_GO, ExecReadReg)
+		cpu.SetRawSFR(SFR_SDS_PAGE, 0x02)
+		cpu.SetRawSFR(SFR_SDS_REG, 0x05)
+		cpu.SetRawSFR(SFR_DATA_8, 0xAA)
+		cpu.SetRawSFR(SFR_DATA_0, 0xBB)
+		cpu.WriteDirect(SFR_EXEC_GO, ExecWriteSDS)
+
+		out := buf.String()
+		if !strings.Contains(out, "[reg]") || !strings.Contains(out, "read reg32 addr=0x24 val=0x12345678") {
+			t.Fatalf("missing TraceReg output: %q", out)
+		}
+		if !strings.Contains(out, "[phy]") || !strings.Contains(out, "write sds addr=0x205 val=0xAABB") {
+			t.Fatalf("missing TracePHY output: %q", out)
+		}
+	})
+
+	t.Run("split_regbus16", func(t *testing.T) {
+		var buf bytes.Buffer
+		tr := NewTracer(&buf, TraceReg, TraceText)
+		b := &fakeBackend16{
+			regs: map[uint16]uint16{0x1300: 0x6367},
+		}
+		cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+		AttachSplitRegBus16WithTracer(cpu, b, tr)
+
+		cpu.SetRawSFR(SFR_REG_ADDRH, 0x13)
+		cpu.SetRawSFR(SFR_REG_ADDRL, 0x00)
+		cpu.WriteDirect(SFR_EXEC_GO, ExecReadReg)
+		cpu.SetRawSFR(SFR_REG_WR_H, 0x02)
+		cpu.SetRawSFR(SFR_REG_WR_L, 0x49)
+		cpu.WriteDirect(SFR_EXEC_GO, ExecWriteReg)
+
+		out := buf.String()
+		if !strings.Contains(out, "read reg16 addr=0x1300 val=0x6367") ||
+			!strings.Contains(out, "write reg16 addr=0x1300 val=0x249") {
+			t.Fatalf("unexpected 16-bit reg trace output: %q", out)
+		}
+	})
+}
+
+type fakeLiveTracerBackend32 struct {
+	fakeBackend32
+	tracer *Tracer
+}
+
+func (b *fakeLiveTracerBackend32) Tracer() *Tracer { return b.tracer }
+
+type fakeLiveTracerBackend16 struct {
+	fakeBackend16
+	tracer *Tracer
+}
+
+func (b *fakeLiveTracerBackend16) Tracer() *Tracer { return b.tracer }
+
+func TestRegBusLiveTracerSource(t *testing.T) {
+	b32 := &fakeLiveTracerBackend32{
+		fakeBackend32: fakeBackend32{regs: map[uint16]uint32{0x0004: 0x83730000}},
+	}
+	cpu32 := mcs51.NewCPU(func(uint16) byte { return 0 })
+	AttachRegBus32(cpu32, b32) // attached before any tracer is set
+
+	var buf32 bytes.Buffer
+	tr32 := NewTracer(&buf32, TraceReg, TraceText)
+	b32.tracer = tr32
+	cpu32.SetRawSFR(SFR_REG_ADDRH, 0x00)
+	cpu32.SetRawSFR(SFR_REG_ADDRL, 0x04)
+	cpu32.WriteDirect(SFR_EXEC_GO, ExecReadReg)
+	if !strings.Contains(buf32.String(), "read reg32 addr=0x4 val=0x83730000") {
+		t.Fatalf("live 32-bit tracer missed read: %q", buf32.String())
+	}
+	b32.tracer = nil
+	buf32.Reset()
+	cpu32.WriteDirect(SFR_EXEC_GO, ExecReadReg)
+	if buf32.Len() != 0 {
+		t.Fatalf("live 32-bit tracer still emitted after clear: %q", buf32.String())
+	}
+
+	b16 := &fakeLiveTracerBackend16{
+		fakeBackend16: fakeBackend16{regs: map[uint16]uint16{0x1300: 0x6367}},
+	}
+	cpu16 := mcs51.NewCPU(func(uint16) byte { return 0 })
+	AttachSplitRegBus16(cpu16, b16)
+
+	var buf16 bytes.Buffer
+	b16.tracer = NewTracer(&buf16, TraceReg, TraceText)
+	cpu16.SetRawSFR(SFR_REG_ADDRH, 0x13)
+	cpu16.SetRawSFR(SFR_REG_ADDRL, 0x00)
+	cpu16.WriteDirect(SFR_EXEC_GO, ExecReadReg)
+	if !strings.Contains(buf16.String(), "read reg16 addr=0x1300 val=0x6367") {
+		t.Fatalf("live 16-bit tracer missed read: %q", buf16.String())
 	}
 }

@@ -413,12 +413,14 @@ func TestInterfaceMethodBudgets(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "pkg", "soc", "soc.go")); err == nil {
 		socIfaces := parsePackageInterfaces(t, filepath.Join(root, "pkg", "soc"))
 		socBudgets := map[string]int{
-			"PortIO":        4,
-			"SerialConsole": 2,
-			"FlashExporter": 1,
-			"PcapCapturer":  3,
-			"Stepper":       4,
-			"NetHost":       8,
+			"PortIO":              4,
+			"SerialConsole":       2,
+			"FlashExporter":       1,
+			"PcapCapturer":        3,
+			"Stepper":             4,
+			"NetHost":             8,
+			"Traceable":           2,
+			"UnsupportedReporter": 2,
 		}
 		for name, maxMethods := range socBudgets {
 			if _, ok := socIfaces[name]; !ok {

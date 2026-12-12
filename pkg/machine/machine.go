@@ -20,14 +20,16 @@ var _ soc.SoC = (*Machine)(nil)
 // Machine is the composition root tying together a DW8051 CPU, SPI NOR flash controller,
 // code banker, UART console, port multiplexer, board profile, and pluggable switchcore Fabric.
 type Machine struct {
-	CPU    *mcs51.CPU
-	Info   firmware.ImageInfo
-	Board  board.Profile
-	Flash  *soc.FlashController
-	Banker *soc.CodeBanker
-	UART   *soc.UARTConsole
-	Ports  *soc.PortMux
-	Fabric fabric.Fabric
+	CPU         *mcs51.CPU
+	Info        firmware.ImageInfo
+	Board       board.Profile
+	Flash       *soc.FlashController
+	Banker      *soc.CodeBanker
+	UART        *soc.UARTConsole
+	Ports       *soc.PortMux
+	Fabric      fabric.Fabric
+	Tracer      *soc.Tracer
+	Unsupported *soc.UnsupportedTracker
 
 	// stateMu serializes StepBatch, softReset, port/board mutations, and fabric inspection.
 	stateMu        sync.Mutex
@@ -72,21 +74,29 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 		JEDECID: flashImg.JEDECID,
 		SFDP:    flashImg.SFDP,
 	})
+	flashCtrl.SetTracer(opts.Tracer)
+	if opts.Unsupported != nil {
+		flashCtrl.Unsupported = opts.Unsupported
+	}
 
 	banker := soc.NewCodeBanker(flashCtrl)
 	uart := soc.NewUARTConsole(opts.SerialOut, info.SerialIRQDrivenTX)
 	cpu := mcs51.NewCPU(banker.ReadCode)
 
 	m := &Machine{
-		CPU:    cpu,
-		Info:   info,
-		Flash:  flashCtrl,
-		Banker: banker,
-		UART:   uart,
+		CPU:         cpu,
+		Info:        info,
+		Flash:       flashCtrl,
+		Banker:      banker,
+		UART:        uart,
+		Tracer:      opts.Tracer,
+		Unsupported: opts.Unsupported,
 	}
 
 	fabCfg := fabric.Config{
-		ChipID: cmp.Or(opts.ChipID, info.ExpectedChipID),
+		ChipID:      cmp.Or(opts.ChipID, info.ExpectedChipID),
+		Tracer:      opts.Tracer,
+		Unsupported: opts.Unsupported,
 	}
 	if len(info.MAC) == 6 {
 		fabCfg.SwitchMAC = [6]byte(info.MAC)
@@ -125,6 +135,15 @@ func (m *Machine) InspectFabric(fn func(fabric.Fabric)) {
 }
 
 func (m *Machine) softReset() {
+	var prePC uint16
+	var preBank byte
+	var preCycle uint64
+	traceReset := m.Tracer.Enabled(soc.TraceReset)
+	if traceReset {
+		preCycle = m.CPU.Cycles
+		prePC = m.CPU.PC
+		preBank = m.CPU.RawSFR(mcs51.SFR_PSBANK)
+	}
 	m.Banker.Reset()
 	m.Flash.Reset()
 	m.Fabric.Reset()
@@ -137,7 +156,18 @@ func (m *Machine) softReset() {
 	m.lastResetCycle = m.CPU.Cycles
 	m.secCycleAccum = 0
 	m.secRate = m.Fabric.CyclesPerSecond()
-	m.resetCount.Add(1)
+	n := m.resetCount.Add(1)
+	if traceReset {
+		m.Tracer.Emit(soc.TraceReset, soc.TraceEvent{
+			Cycle:  preCycle,
+			PC:     prePC,
+			Bank:   preBank,
+			HasCPU: true,
+			Op:     "soft-reset",
+			Target: string(m.Fabric.Topology().Family),
+			Detail: fmt.Sprintf("reset_count=%d", n),
+		})
+	}
 }
 
 // StepBatch drains queued ingress through the fabric, then steps up to n DW8051 instructions

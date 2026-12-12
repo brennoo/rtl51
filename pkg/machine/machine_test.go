@@ -322,3 +322,82 @@ func TestResolveBoardUnknownModelFallsBackToFamilyDefault(t *testing.T) {
 		t.Fatalf("expected unsupported chip family error, got %v", err)
 	}
 }
+
+func TestMachineWiringTracerAndUnsupportedTracker(t *testing.T) {
+	var traceBuf bytes.Buffer
+	tr := soc.NewTracer(&traceBuf, soc.TraceReg|soc.TraceFlash|soc.TraceReset, soc.TraceText)
+	tracker := soc.NewUnsupportedTracker(nil)
+
+	// Program:
+	// - Issue an unhandled flash command (TCONF=0x18, CMD=0x99) at PC=0x0010 -> UnsupportedTracker + TraceFlash
+	// - Trigger RTL837x soft reset via RegReset (0x0024 = 0x00000001) -> TraceReg + TraceReset
+	raw := minimalLoopImage()
+	raw[2+0x0010], raw[2+0x0011], raw[2+0x0012] = 0x75, soc.SFR_FLASH_TCONF, 0x18 // MOV 0x9E, #0x18
+	raw[2+0x0013], raw[2+0x0014], raw[2+0x0015] = 0x75, soc.SFR_FLASH_CMD, 0x99   // MOV 0xB2, #0x99
+	raw[2+0x0016], raw[2+0x0017], raw[2+0x0018] = 0x75, soc.SFR_FLASH_EXEC, 0x04  // MOV 0x80, #0x04
+	raw[2+0x0019], raw[2+0x001A], raw[2+0x001B] = 0x75, soc.SFR_REG_ADDRH, 0x00   // MOV 0xA2, #0x00
+	raw[2+0x001C], raw[2+0x001D], raw[2+0x001E] = 0x75, soc.SFR_REG_ADDRL, 0x24   // MOV 0xA3, #0x24
+	raw[2+0x001F], raw[2+0x0020], raw[2+0x0021] = 0x75, soc.SFR_DATA_0, 0x01      // MOV 0xA7, #0x01
+	raw[2+0x0022], raw[2+0x0023], raw[2+0x0024] = 0x75, soc.SFR_EXEC_GO, 0x03     // MOV 0xA0, #0x03 (ExecWriteReg)
+	raw[2+0x0025], raw[2+0x0026] = 0x80, 0xFE                                     // SJMP $
+
+	m, err := New(raw, firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.FamilyRTL837x,
+	}, Options{
+		Tracer:      tr,
+		Unsupported: tracker,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	m.CPU.PC = 0x0010
+	m.StepBatch(8)
+
+	if m.ResetCount() != 1 {
+		t.Fatalf("ResetCount = %d, want 1", m.ResetCount())
+	}
+	snap := tracker.Snapshot()
+	if len(snap) != 1 || snap[0].Subsystem != "spi-flash" || snap[0].Count != 1 {
+		t.Fatalf("UnsupportedTracker Snapshot = %+v", snap)
+	}
+	out := traceBuf.String()
+	for _, want := range []string{"[flash]", "[reg]", "write reg32 addr=0x24 val=0x1", "[reset]", "soft-reset rtl837x reset_count=1"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("trace output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestFabricSetTracerPostAttach(t *testing.T) {
+	for _, fam := range []chip.Family{chip.FamilyRTL837x, chip.FamilyRTL8367} {
+		t.Run(string(fam), func(t *testing.T) {
+			raw := minimalLoopImage()
+			m, err := New(raw, firmware.ImageInfo{
+				Kind:       firmware.ImageKindFullUnmanaged,
+				ChipFamily: fam,
+			}, Options{})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			var buf bytes.Buffer
+			tr := soc.NewTracer(&buf, soc.TraceReg, soc.TraceText)
+			m.Fabric.(soc.Traceable).SetTracer(tr)
+
+			m.CPU.SetRawSFR(soc.SFR_REG_ADDRH, 0x13)
+			m.CPU.SetRawSFR(soc.SFR_REG_ADDRL, 0x00)
+			m.CPU.WriteDirect(soc.SFR_EXEC_GO, soc.ExecReadReg)
+			if buf.Len() == 0 || !strings.Contains(buf.String(), "[reg]") {
+				t.Fatalf("SetTracer post-attach produced no TraceReg output: %q", buf.String())
+			}
+
+			m.Fabric.(soc.Traceable).SetTracer(nil)
+			buf.Reset()
+			m.CPU.WriteDirect(soc.SFR_EXEC_GO, soc.ExecReadReg)
+			if buf.Len() != 0 {
+				t.Fatalf("SetTracer(nil) still emitted trace output: %q", buf.String())
+			}
+		})
+	}
+}

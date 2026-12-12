@@ -2,6 +2,7 @@ package soc
 
 import (
 	"encoding/binary"
+	"fmt"
 	"log"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
@@ -62,13 +63,15 @@ type FlashMedia struct {
 // FlashController emulates the Realtek SPI NOR flash controller + 64-bit Unique ID + 1KB OTP Security Sector.
 // All writes mutate only the in-memory copy-on-write buffer.
 type FlashController struct {
-	Data      []byte
-	UID       [8]byte
-	OTP       [1024]byte
-	JEDECID   *[3]byte
-	SFDP      [256]byte
-	StatusReg byte
-	unhandled map[[3]byte]bool // unmodelled commands already logged
+	Data               []byte
+	UID                [8]byte
+	OTP                [1024]byte
+	JEDECID            *[3]byte
+	SFDP               [256]byte
+	StatusReg          byte
+	Unsupported        UnsupportedReporter
+	Tracer             *Tracer
+	defaultUnsupported *UnsupportedTracker // fallback deduplicator when Unsupported is nil
 }
 
 // NewFlashController creates a copy-on-write FlashController taking ownership of media.Data.
@@ -85,6 +88,11 @@ func NewFlashController(media FlashMedia) *FlashController {
 		JEDECID: jedecID,
 		SFDP:    media.SFDP,
 	}
+}
+
+// SetTracer attaches a Tracer for TraceFlash telemetry.
+func (fc *FlashController) SetTracer(t *Tracer) {
+	fc.Tracer = t
 }
 
 // Reset clears volatile SPI flash controller state while preserving flash contents, UID, OTP, JEDEC ID, and SFDP.
@@ -154,13 +162,13 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 		case SPICmdChipErase, SPICmdChipErase2:
 			fc.erase(0, len(fc.Data))
 		default:
-			fc.logUnhandled(tconf, cmdW, cmdR)
+			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
 		}
 
 	case tconf == 0x19:
 		switch {
 		case cmdW != SPICmdWriteStatus:
-			fc.logUnhandled(tconf, cmdW, cmdR)
+			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
 		case wel:
 			fc.StatusReg = cpu.RawSFR(SFR_FLASH_DATA0) &^ 0x03
 		}
@@ -183,12 +191,12 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 				fc.StatusReg &^= 0x03
 			}
 		default:
-			fc.logUnhandled(tconf, cmdW, cmdR)
+			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
 		}
 
 	case (tconf >= 0x09 && tconf <= 0x0C) || (tconf >= 0x48 && tconf <= 0x4C):
 		if cmdW != SPICmdPageProgram && cmdW != SPICmdProgSecReg {
-			fc.logUnhandled(tconf, cmdW, cmdR)
+			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
 			break
 		}
 		if !wel {
@@ -268,6 +276,19 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 			fc.setData32(cpu, out)
 		}
 	}
+
+	if fc.Tracer.Enabled(TraceFlash) {
+		valBytes := fc.getDataBytes(cpu)
+		fc.Tracer.EmitCPU(TraceFlash, cpu, TraceEvent{
+			Op:       flashOpName(tconf, cmdW, cmdR),
+			Target:   "spi-flash",
+			Addr:     addr,
+			HasAddr:  flashHasAddr(tconf, cmdW, cmdR),
+			Value:    binary.BigEndian.Uint32(valBytes[:]),
+			HasValue: true,
+			Detail:   fmt.Sprintf("tconf=0x%02X cmd=0x%02X cmd_r=0x%02X status=0x%02X", tconf, cmdW, cmdR, fc.StatusReg),
+		})
+	}
 }
 
 // readWrapped copies len(dst) bytes from power-of-two buffer buf starting at addr with wraparound.
@@ -321,14 +342,76 @@ func (fc *FlashController) erase(base, n int) {
 }
 
 // logUnhandled reports an erase or program opcode the controller does not model, once per unique command.
-func (fc *FlashController) logUnhandled(tconf, cmdW, cmdR byte) {
-	key := [3]byte{tconf, cmdW, cmdR}
-	if fc.unhandled[key] {
+func (fc *FlashController) logUnhandled(cpu *mcs51.CPU, tconf, cmdW, cmdR byte) {
+	key := fmt.Sprintf("tconf=0x%02X,cmd=0x%02X,cmd_r=0x%02X", tconf, cmdW, cmdR)
+	detail := fmt.Sprintf("TCONF=0x%02X CMD=0x%02X CMD_R=0x%02X", tconf, cmdW, cmdR)
+	if fc.Unsupported != nil {
+		fc.Unsupported.ReportUnsupported("spi-flash", key, detail, cpu)
 		return
 	}
-	if fc.unhandled == nil {
-		fc.unhandled = make(map[[3]byte]bool)
+	if fc.defaultUnsupported == nil {
+		fc.defaultUnsupported = NewUnsupportedTracker(func(ev UnsupportedEvent) {
+			log.Printf("[rtl51] unhandled flash command: %s", ev.Detail)
+		})
 	}
-	fc.unhandled[key] = true
-	log.Printf("[rtl51] unhandled flash command: TCONF=0x%02X CMD=0x%02X CMD_R=0x%02X", tconf, cmdW, cmdR)
+	fc.defaultUnsupported.ReportUnsupported("spi-flash", key, detail, cpu)
+}
+
+func flashHasAddr(tconf, cmdW, cmdR byte) bool {
+	if tconf&0x10 != 0 {
+		return false
+	}
+	if tconf < 0x08 && cmdR == SPICmdReadStatus {
+		return false
+	}
+	if tconf == 0x08 {
+		return cmdW != SPICmdChipErase && cmdW != SPICmdChipErase2 && cmdW != SPICmdEraseSecReg
+	}
+	if (tconf >= 0x09 && tconf <= 0x0C) || (tconf >= 0x48 && tconf <= 0x4C) {
+		return true
+	}
+	return cmdR != SPICmdReadJEDECID && cmdR != SPICmdReadUniqueID
+}
+
+func flashOpName(tconf, cmdW, cmdR byte) string {
+	cmd := cmdR
+	switch {
+	case tconf == 0x11 || (tconf < 0x08 && cmdR == SPICmdReadStatus):
+		return "read-status"
+	case tconf == 0x18, tconf == 0x19, tconf == 0x08,
+		(tconf >= 0x09 && tconf <= 0x0C) || (tconf >= 0x48 && tconf <= 0x4C):
+		cmd = cmdW
+	}
+	switch cmd {
+	case SPICmdWriteEnable:
+		return "write-enable"
+	case SPICmdWriteStatus:
+		return "write-status"
+	case SPICmdPageProgram:
+		return "page-program"
+	case SPICmdProgSecReg:
+		return "prog-secreg"
+	case SPICmdSectorErase:
+		return "sector-erase"
+	case SPICmdBlockErase32:
+		return "block-erase-32k"
+	case SPICmdBlockErase64:
+		return "block-erase-64k"
+	case SPICmdChipErase, SPICmdChipErase2:
+		return "chip-erase"
+	case SPICmdEraseSecReg:
+		return "erase-secreg"
+	case SPICmdReadUniqueID:
+		return "read-uid"
+	case SPICmdReadSecReg:
+		return "read-secreg"
+	case SPICmdReadSFDP:
+		return "read-sfdp"
+	case SPICmdReadJEDECID:
+		return "read-jedec-id"
+	case SPICmdReadData, SPICmdFastRead, SPICmdFastReadDIO:
+		return "read-data"
+	default:
+		return "flash-cmd"
+	}
 }

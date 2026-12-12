@@ -1,0 +1,200 @@
+package soc
+
+import (
+	"bytes"
+	"encoding/json/v2"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/brennoo/rtl51/pkg/mcs51"
+)
+
+func TestParseTraceMaskAndString(t *testing.T) {
+	m, err := ParseTraceMask("reg, flash,phy")
+	if err != nil {
+		t.Fatalf("ParseTraceMask: %v", err)
+	}
+	if m != (TraceReg|TraceFlash|TracePHY) || m.String() != "reg,phy,flash" {
+		t.Fatalf("mask=%v string=%q", m, m.String())
+	}
+	all, err := ParseTraceMask("all")
+	if err != nil || all != TraceAll {
+		t.Fatalf("all = (%v, %v)", all, err)
+	}
+	none, err := ParseTraceMask("none")
+	if err != nil || none != 0 || none.String() != "none" {
+		t.Fatalf("none = (%v, %v, %q)", none, err, none.String())
+	}
+	empty, err := ParseTraceMask("")
+	if err != nil || empty != 0 {
+		t.Fatalf("empty = (%v, %v)", empty, err)
+	}
+	for _, bad := range []string{"bogus", "reg,,phy", "all,unknown"} {
+		if _, err := ParseTraceMask(bad); err == nil {
+			t.Fatalf("ParseTraceMask(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestTracerNilAndDisabledZeroAllocs(t *testing.T) {
+	var nilTracer *Tracer
+	if nilTracer.Enabled(TraceAll) || nilTracer.Mask() != 0 {
+		t.Fatal("nil Tracer must report disabled and mask 0")
+	}
+	nilTracer.SetMask(TraceAll)
+	nilTracer.Emit(TraceReg, TraceEvent{Op: "read", Addr: 1, HasAddr: true})
+
+	var buf bytes.Buffer
+	tr := NewTracer(&buf, TraceFlash, TraceText)
+	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+
+	allocsNil := testing.AllocsPerRun(100, func() {
+		nilTracer.EmitCPU(TraceReg, cpu, TraceEvent{Op: "read", Addr: 0x10, HasAddr: true})
+	})
+	allocsDisabled := testing.AllocsPerRun(100, func() {
+		tr.EmitCPU(TraceReg, cpu, TraceEvent{Op: "read", Addr: 0x10, HasAddr: true})
+	})
+	if allocsNil != 0 || allocsDisabled != 0 {
+		t.Fatalf("expected 0 allocs when nil/disabled, got nil=%v disabled=%v", allocsNil, allocsDisabled)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("unexpected output for disabled category: %q", buf.String())
+	}
+}
+
+func TestTracerTextAndJSONLEncoding(t *testing.T) {
+	var textBuf bytes.Buffer
+	txt := NewTracer(&textBuf, TraceReg|TraceReset, TraceText)
+	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+	cpu.PC = 0x1234
+	cpu.Cycles = 42
+	cpu.SetRawSFR(mcs51.SFR_PSBANK, 0x05)
+
+	txt.EmitCPU(TraceReg, cpu, TraceEvent{
+		Op:       "write",
+		Target:   "reg32",
+		Addr:     0x0024,
+		HasAddr:  true,
+		Value:    0x00000001,
+		HasValue: true,
+	})
+	wantSub := "[reg] cyc=42 bank=0x05 pc=0x1234 write reg32 addr=0x24 val=0x1\n"
+	if got := textBuf.String(); got != wantSub {
+		t.Fatalf("text = %q, want %q", got, wantSub)
+	}
+
+	// JSONL must preserve explicit 0 values when HasAddr/HasValue/HasCPU are true and omit when false.
+	var jsonBuf bytes.Buffer
+	js := NewTracer(&jsonBuf, TraceAll, TraceJSONL)
+	js.Emit(TraceReg, TraceEvent{
+		Op:       "read",
+		Target:   "reg16",
+		Addr:     0,
+		HasAddr:  true,
+		Value:    0,
+		HasValue: true,
+	})
+	js.Emit(TraceReset, TraceEvent{
+		Op:     "chip-reset",
+		Detail: "soft",
+	})
+	lines := strings.Split(strings.TrimSpace(jsonBuf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("lines = %d (%q), want 2", len(lines), jsonBuf.String())
+	}
+
+	var first map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("json.Unmarshal(line0): %v", err)
+	}
+	if _, ok := first["addr"]; !ok {
+		t.Fatalf("line0 omitted explicit addr=0: %s", lines[0])
+	}
+	if _, ok := first["value"]; !ok {
+		t.Fatalf("line0 omitted explicit value=0: %s", lines[0])
+	}
+	if _, ok := first["cycle"]; ok {
+		t.Fatalf("line0 unexpectedly included cycle with HasCPU=false: %s", lines[0])
+	}
+
+	var second map[string]any
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatalf("json.Unmarshal(line1): %v", err)
+	}
+	if second["category"] != "reset" || second["op"] != "chip-reset" || second["detail"] != "soft" {
+		t.Fatalf("line1 = %+v", second)
+	}
+	if _, ok := second["addr"]; ok {
+		t.Fatalf("line1 included addr when HasAddr=false: %s", lines[1])
+	}
+}
+
+func TestTracerConcurrentSetMaskAndEmit(t *testing.T) {
+	var buf bytes.Buffer
+	tr := NewTracer(&buf, TraceAll, TraceText)
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Go(func() {
+			for j := range 200 {
+				if j%20 == 0 {
+					if (i+j)%2 == 0 {
+						tr.SetMask(TraceAll)
+					} else {
+						tr.SetMask(0)
+					}
+				}
+				tr.Emit(TraceReg, TraceEvent{Op: "read", Addr: uint32(j), HasAddr: true})
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestFlashControllerEmitsTraceFlash(t *testing.T) {
+	var buf bytes.Buffer
+	tr := NewTracer(&buf, TraceFlash, TraceJSONL)
+	fc := NewFlashController(FlashMedia{Data: bytes.Repeat([]byte{0xFF}, 0x80000)})
+	fc.SetTracer(tr)
+	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+	cpu.PC = 0x2000
+	cpu.SetRawSFR(mcs51.SFR_PSBANK, 0x03)
+	fc.AttachSFRs(cpu)
+
+	_ = execFlashRead(cpu, 0x13, SPICmdReadJEDECID, 0x00, 0)
+	var rec map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
+		t.Fatalf("json.Unmarshal: %v (raw=%q)", err, buf.String())
+	}
+	if rec["category"] != "flash" || rec["op"] != "read-jedec-id" || rec["target"] != "spi-flash" {
+		t.Fatalf("unexpected flash trace record: %+v", rec)
+	}
+
+	// Verify address-less commands (including the tconf < 0x08 Read Status fast path) omit addr
+	// even when SFR_FLASH_ADDR* holds non-zero bytes, while ReadData includes addr.
+	for _, tc := range []struct {
+		name     string
+		tconf    byte
+		cmdR     byte
+		addr     uint32
+		wantAddr bool
+	}{
+		{"read_status_fast_path", 0x01, SPICmdReadStatus, 0x123456, false},
+		{"read_jedec_id_tconf03", 0x03, SPICmdReadJEDECID, 0x123456, false},
+		{"read_uid_tconf04", 0x04, SPICmdReadUniqueID, 0x123456, false},
+		{"read_data_has_addr", 0x04, SPICmdReadData, 0x001234, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf.Reset()
+			_ = execFlashRead(cpu, tc.tconf, tc.cmdR, 0x00, tc.addr)
+			var ev map[string]any
+			if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &ev); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			_, hasAddr := ev["addr"]
+			if hasAddr != tc.wantAddr {
+				t.Fatalf("hasAddr=%v, want %v (record=%s)", hasAddr, tc.wantAddr, buf.String())
+			}
+		})
+	}
+}

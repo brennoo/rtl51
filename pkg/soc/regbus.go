@@ -60,8 +60,41 @@ type RegBackend16 interface {
 	WriteReg16(reg uint16, val uint16)
 }
 
+type tracerSource interface {
+	Tracer() *Tracer
+}
+
+func resolveBusTracer(backend any, fallback *Tracer) *Tracer {
+	if src, ok := backend.(tracerSource); ok {
+		return src.Tracer()
+	}
+	return fallback
+}
+
+func emitBusTrace(backend any, fallback *Tracer, cat TraceMask, c *mcs51.CPU, op, target string, addr, val uint32) {
+	tr := resolveBusTracer(backend, fallback)
+	if !tr.Enabled(cat) {
+		return
+	}
+	tr.EmitCPU(cat, c, TraceEvent{
+		Op:       op,
+		Target:   target,
+		Addr:     addr,
+		HasAddr:  true,
+		Value:    val,
+		HasValue: true,
+	})
+}
+
 // AttachRegBus32 hooks the 32-bit switchcore (plus optional SDS and SMI) indirect SFR bus onto cpu.
 func AttachRegBus32(cpu *mcs51.CPU, backend RegBackend32) {
+	AttachRegBus32WithTracer(cpu, backend, nil)
+}
+
+// AttachRegBus32WithTracer hooks the 32-bit switchcore indirect SFR bus onto cpu and traces
+// register reads/writes (TraceReg) and SDS/SMI PHY accesses (TracePHY) when enabled. Backends
+// implementing Tracer() *Tracer supply their live tracer across post-attach SetTracer calls.
+func AttachRegBus32WithTracer(cpu *mcs51.CPU, backend RegBackend32, tracer *Tracer) {
 	sds, hasSDS := backend.(SDSBackend)
 	smi, hasSMI := backend.(SMIBackend)
 
@@ -90,30 +123,39 @@ func AttachRegBus32(cpu *mcs51.CPU, backend RegBackend32) {
 			c.SetRawSFR(SFR_DATA_24, byte(val>>24))
 			c.SetRawSFR(SFR_DATA_16, byte(val>>16))
 			set16(uint16(val))
+			emitBusTrace(backend, tracer, TraceReg, c, "read", "reg32", uint32(regAddr), val)
 
 		case ExecWriteReg:
 			val := uint32(c.RawSFR(SFR_DATA_24))<<24 | uint32(c.RawSFR(SFR_DATA_16))<<16 | uint32(val16)
 			backend.WriteReg(regAddr, val)
+			emitBusTrace(backend, tracer, TraceReg, c, "write", "reg32", uint32(regAddr), val)
 
 		case ExecReadSDS:
 			if hasSDS {
-				set16(sds.ReadSDS(sdsPage, sdsReg))
+				val := sds.ReadSDS(sdsPage, sdsReg)
+				set16(val)
+				emitBusTrace(backend, tracer, TracePHY, c, "read", "sds", uint32(sdsPage)<<8|uint32(sdsReg), uint32(val))
 			}
 
 		case ExecWriteSDS:
 			if hasSDS {
 				sds.WriteSDS(sdsPage, sdsReg, val16)
+				emitBusTrace(backend, tracer, TracePHY, c, "write", "sds", uint32(sdsPage)<<8|uint32(sdsReg), uint32(val16))
 			}
 
 		case ExecReadSMI:
 			if hasSMI {
-				set16(smi.ReadSMI(c.RawSFR(SFR_DATA_16)&0x1F, dev, smiReg))
+				phyID := c.RawSFR(SFR_DATA_16) & 0x1F
+				val := smi.ReadSMI(phyID, dev, smiReg)
+				set16(val)
+				emitBusTrace(backend, tracer, TracePHY, c, "read", "smi", uint32(phyID)<<24|uint32(dev)<<16|uint32(smiReg), uint32(val))
 			}
 
 		case ExecWriteSMI:
 			if hasSMI {
 				phyMask := uint16(c.RawSFR(SFR_SMI_PHYMASK)) | uint16(c.RawSFR(SFR_SMI_DEV)&1)<<8
 				smi.WriteSMI(phyMask, dev, smiReg, val16)
+				emitBusTrace(backend, tracer, TracePHY, c, "write", "smi", uint32(phyMask)<<20|uint32(dev)<<16|uint32(smiReg), uint32(val16))
 			}
 		}
 	})
@@ -121,6 +163,13 @@ func AttachRegBus32(cpu *mcs51.CPU, backend RegBackend32) {
 
 // AttachSplitRegBus16 hooks the split-staged 16-bit switchcore SFR bus (0xA4:0xA5 write, 0xA6:0xA7 read) onto cpu.
 func AttachSplitRegBus16(cpu *mcs51.CPU, backend RegBackend16) {
+	AttachSplitRegBus16WithTracer(cpu, backend, nil)
+}
+
+// AttachSplitRegBus16WithTracer hooks the split-staged 16-bit switchcore SFR bus onto cpu and
+// traces register reads/writes (TraceReg) when enabled. Backends implementing Tracer() *Tracer
+// supply their live tracer across post-attach SetTracer calls.
+func AttachSplitRegBus16WithTracer(cpu *mcs51.CPU, backend RegBackend16, tracer *Tracer) {
 	cpu.SetRawSFR(SFR_EXEC_GO, 0)
 	cpu.SetSFRHooks(SFR_EXEC_STATUS, func(c *mcs51.CPU, addr byte) byte {
 		return 0 // Always ready
@@ -138,10 +187,12 @@ func AttachSplitRegBus16(cpu *mcs51.CPU, backend RegBackend16) {
 			val := backend.ReadReg16(regAddr)
 			c.SetRawSFR(SFR_REG_RD_H, byte(val>>8))
 			c.SetRawSFR(SFR_REG_RD_L, byte(val))
+			emitBusTrace(backend, tracer, TraceReg, c, "read", "reg16", uint32(regAddr), uint32(val))
 
 		case ExecWriteReg:
 			val := uint16(c.RawSFR(SFR_REG_WR_H))<<8 | uint16(c.RawSFR(SFR_REG_WR_L))
 			backend.WriteReg16(regAddr, val)
+			emitBusTrace(backend, tracer, TraceReg, c, "write", "reg16", uint32(regAddr), uint32(val))
 		}
 	})
 }
