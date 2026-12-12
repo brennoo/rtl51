@@ -84,9 +84,11 @@ Cable emulated switches together over localhost UDP and capture traffic across a
 | Package | Role | Highlights |
 | :--- | :--- | :--- |
 | `pkg/mcs51` | 8051 CPU | DW8051 core, `PSBANK` code banking, timers 0–2, `CKCON`, idle mode, 2-level IRQ preemption |
-| `pkg/rtl837x` | Switch SoC | L2 forwarding (VLAN, RSTP, LACP, IGMP, RLDP), MIB counters, SPI flash + OTP, MDIO/SerDes, mock PoE & SFP+ DDM, soft reset, `pcapng` capture |
+| `pkg/soc` | Shared SoC | SPI NOR flash + OTP, code banker, UART0, SFR register buses, shared NIC DMA engine, `PortMux`, `pcapng` capture |
+| `pkg/fabric` | Switchcore fabric | Family-neutral L2 fabric interface (`rtl837x` 32-bit VLAN/RSTP/LACP/IGMP/RLDP/PoE/SFP+, `rtl8367` 16-bit bring-up) |
+| `pkg/machine` | Emulator wiring | Dynamic-clock `Machine` root, flag/board/silicon precedence, explicit chip-family dispatch |
 | `pkg/netbridge` | Host networking | User-space gVisor TCP/IP stack, Web UI HTTP proxy, localhost UDP port tunnels |
-| `pkg/firmware` | Image tools | Auto-detects chip/board/IP/passwords, fixes checksums, boots web-upgrade `.bin` files without a full SPI dump |
+| `pkg/firmware` | Image tools | Auto-detects chip/board/IP/passwords, OTP provisioning, checksums, boots web-upgrade `.bin` files without a full SPI dump |
 
 **Not emulated:** sub-instruction bus/baud delays, RMON size-bucket & physical error counters, general hardware ACLs, L2 CAM overflow slots, autonomous ASIC IGMP snooping, and QoS/rate limiting.
 

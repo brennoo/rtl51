@@ -1,6 +1,6 @@
 # DW8051 Timers and Baud-Rate Generation
 
-This note documents DW8051 Timers 0, 1, and 2, timer rate selection via `CKCON`, baud-rate clock generation, and the RTL837x clock assumptions implemented in [`pkg/mcs51`](../../pkg/mcs51) and [`pkg/rtl837x`](../../pkg/rtl837x).
+This note documents DW8051 Timers 0, 1, and 2, timer rate selection via `CKCON`, baud-rate clock generation, and the RTL837x clock assumptions implemented in [`pkg/mcs51`](../../pkg/mcs51) and [`pkg/fabric/rtl837x`](../../pkg/fabric/rtl837x).
 
 ---
 
@@ -166,7 +166,7 @@ $$\text{Baud Rate}_{\text{T2}} = \frac{f_{\text{clk}}}{32 \times (65536 - \text{
 
 ### RTL837x Clock Assumption (`125 MHz`)
 
-Architectural timer dividers (`clk/12`, `clk/4`, `clk/2`) are fixed by `DW8051_core`. On RTL837x silicon, switchcore **`Reg 0x6040` bits `[5:4]`** select one of four `clk` frequencies (`125 MHz`, `62.5 MHz`, `31.25 MHz`, or `20.8 MHz` / *Inferred* `~20.83 MHz`; see [`rtl837x-core-configuration.md`](rtl837x-core-configuration.md#system-clock-and-timebase)). Mapping instruction cycles to wall-clock seconds (for switch MAC table aging and RLDP loop-detection intervals in [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go)) uses the `Reg 0x6040[5:4] = 0` rate:
+Architectural timer dividers (`clk/12`, `clk/4`, `clk/2`) are fixed by `DW8051_core`. On RTL837x silicon, switchcore **`Reg 0x6040` bits `[5:4]`** select one of four `clk` frequencies (`125 MHz`, `62.5 MHz`, `31.25 MHz`, or `20.8 MHz` / *Inferred* `~20.83 MHz`; see [`rtl837x-core-configuration.md`](rtl837x-core-configuration.md#system-clock-and-timebase)). Mapping instruction cycles to wall-clock seconds (for switch MAC table aging and RLDP loop-detection intervals in [`pkg/fabric/rtl837x/fabric.go`](../../pkg/fabric/rtl837x/fabric.go) and [`pkg/machine/machine.go`](../../pkg/machine/machine.go)) uses the `Reg 0x6040[5:4] = 0` rate:
 
 - **Modeled frequency:** $f_{\text{clk}} = 125\text{ MHz}$ (`SystemClockHz = 125_000_000`, `CyclesPerSecond = 31_250_000` instruction cycles/s). **Emulator caveat:** Unmanaged images (`SWTG118AS-v1.0-unmanaged`, `SWTG024AS-v2-RTL8372N`) select `Reg 0x6040[5:4] = 3` (`20,800,000 Hz` literal), while `rtl51` keeps `CyclesPerSecond` fixed at `31,250_000` (~6x fast wall-clock aging/RLDP on unmanaged images).
 - **Confidence:** **Confirmed *(for managed images and `RTLPlayground` only)***:

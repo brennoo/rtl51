@@ -1,0 +1,142 @@
+package rtl8367
+
+import (
+	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/fabric"
+	"github.com/brennoo/rtl51/pkg/mcs51"
+	"github.com/brennoo/rtl51/pkg/soc"
+)
+
+var _ fabric.Fabric = (*Fabric)(nil)
+
+// Fabric implements fabric.Fabric for the 16-bit RTL8367C / RTL8370B switchcore family.
+type Fabric struct {
+	ASIC   *ASIC
+	NIC    *NIC
+	Switch *Switch
+}
+
+// New constructs an RTL8367 Fabric instance from cfg and cb.
+func New(cfg fabric.Config, cb fabric.Callbacks) (*Fabric, error) {
+	asic := NewASIC(uint16(cfg.ChipID))
+	nic := NewNIC(asic)
+	sw := NewSwitch(asic)
+	if cfg.SwitchMAC != ([6]byte{}) {
+		sw.MAC = cfg.SwitchMAC
+	}
+
+	asic.OnRegRead = nic.HandleASICRead
+	asic.OnRegWrite = nic.HandleASICWrite
+	asic.OnSwitchReset = func() {
+		nic.Reset()
+		sw.Reset()
+	}
+	asic.OnSoftReset = cb.OnSoftReset
+	nic.OnTXFrame = cb.OnCPUTX
+
+	return &Fabric{
+		ASIC:   asic,
+		NIC:    nic,
+		Switch: sw,
+	}, nil
+}
+
+// NewFabric is the fabric.Constructor entry point registered for chip.FamilyRTL8367.
+func NewFabric(cfg fabric.Config, cb fabric.Callbacks) (fabric.Fabric, error) {
+	return New(cfg, cb)
+}
+
+// Topology returns the resolved RTL8367C / RTL8370B chip port geometry.
+func (f *Fabric) Topology() fabric.Topology {
+	chipID := f.ASIC.ChipID()
+	return fabric.Topology{
+		Family:        chip.FamilyRTL8367,
+		ChipID:        uint32(chipID),
+		NumChipPorts:  NumChipPortsForChip(chipID),
+		CPUPort:       CPUPortForChip(chipID),
+		FrontPortMask: FrontPortMask(chipID),
+	}
+}
+
+// AttachCPU hooks the split 16-bit switchcore SFR bus and NIC DMA SFRs onto cpu.
+func (f *Fabric) AttachCPU(cpu *mcs51.CPU) {
+	f.ASIC.AttachSFRs(cpu)
+	f.NIC.AttachSFRs(cpu)
+}
+
+// PumpIRQ asserts EX1 (IE1) when NIC RX interrupts are pending and enabled.
+func (f *Fabric) PumpIRQ(cpu *mcs51.CPU) {
+	f.NIC.PumpIRQ(cpu)
+}
+
+// CyclesPerSecond returns the current DW8051 instruction cycle rate derived from RegDW8051Rdy (0x1336).
+func (f *Fabric) CyclesPerSecond() uint64 {
+	return f.ASIC.CyclesPerSecond()
+}
+
+// SecondTick performs per-second fabric housekeeping; RTL8367 Milestone 1 has no periodic timers yet.
+func (f *Fabric) SecondTick() []soc.Egress {
+	return nil
+}
+
+// Reset restores volatile switchcore, NIC DMA, and forwarding state to power-on defaults.
+func (f *Fabric) Reset() {
+	f.ASIC.Reset()
+	f.NIC.Reset()
+	f.Switch.Reset()
+}
+
+// SetPortAttached sets whether an external peer is attached to front chip port p.
+func (f *Fabric) SetPortAttached(port uint8, attached bool) {
+	f.ASIC.SetPortAttached(port, attached)
+}
+
+// SetPortSpeed configures the simulated link partner speed for front chip port p.
+func (f *Fabric) SetPortSpeed(port uint8, speed soc.PortSpeed) {
+	f.ASIC.SetPortPeerSpeed(port, speed)
+}
+
+// IngressActive reports whether port is a valid front chip port on this silicon.
+func (f *Fabric) IngressActive(port uint8) bool {
+	return f.ASIC.isValidFrontPort(port)
+}
+
+// Ingress switches a frame received on front chip port p.
+func (f *Fabric) Ingress(port uint8, frame []byte) []soc.Egress {
+	return f.Switch.Ingress(port, frame)
+}
+
+// CPUTX switches a DW8051-originated frame honoring an optional 0x8899 v4 CPU tag.
+func (f *Fabric) CPUTX(frame []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
+	return f.Switch.CPUTX(frame, tag, hasTag)
+}
+
+// InjectCPURX queues frame with an 8-byte 0x8899 v4 tag for DW8051 NIC RX consumption.
+func (f *Fabric) InjectCPURX(frame []byte, srcPort uint8) bool {
+	return f.NIC.InjectRXFrame(frame, srcPort)
+}
+
+// SwitchMAC returns the switch's own MAC address.
+func (f *Fabric) SwitchMAC() [6]byte {
+	return f.Switch.MAC
+}
+
+// SetSwitchMAC updates the switch's own MAC address.
+func (f *Fabric) SetSwitchMAC(mac [6]byte) {
+	f.Switch.MAC = mac
+}
+
+// CountTX records an egress frame in port MIB counters.
+func (f *Fabric) CountTX(port uint8, frame []byte) {
+	f.ASIC.CountTX(port, frame)
+}
+
+// CountRXDrop records an ingress queue overflow drop in port MIB counters.
+func (f *Fabric) CountRXDrop(port uint8) {
+	f.ASIC.CountRXDrop(port)
+}
+
+// CountTXDrop records an egress/CPU drop in port MIB counters.
+func (f *Fabric) CountTXDrop(port uint8) {
+	f.ASIC.CountTXDrop(port)
+}

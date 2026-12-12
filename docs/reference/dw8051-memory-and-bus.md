@@ -1,6 +1,6 @@
 # DW8051 Memory Spaces, SFR Bus, and RTL837x Code Banking
 
-This note documents the DW8051 program, internal RAM, Special Function Register (`SFR`), bit-addressable, and external data (`XDATA`) spaces, `MOVX` stretch cycles, and how [`pkg/mcs51`](../../pkg/mcs51), [`pkg/soc`](../../pkg/soc), and [`pkg/rtl837x`](../../pkg/rtl837x) connect them to switch peripherals and SPI flash banking.
+This note documents the DW8051 program, internal RAM, Special Function Register (`SFR`), bit-addressable, and external data (`XDATA`) spaces, `MOVX` stretch cycles, and how [`pkg/mcs51`](../../pkg/mcs51), [`pkg/soc`](../../pkg/soc), [`pkg/machine`](../../pkg/machine), and [`pkg/fabric/rtl837x`](../../pkg/fabric/rtl837x) connect them to switch peripherals and SPI flash banking.
 
 ---
 
@@ -149,21 +149,21 @@ Standard `DW8051_core` addresses at most 64 KB of program memory (`0x0000`–`0x
 
 ### Implementation
 
-- Source: [`pkg/soc/banking.go`](../../pkg/soc/banking.go) (`SFR_BANK_RET`, `MaxBankStackDepth = 512`, `MaxCodeBank = 0x55`, `CodeBanker.AttachCPU`, `CodeBanker.Reload`, `CodeBanker.ReadCode`), [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go) (`NewSoC`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_PSBANK = 0x96`, `CPU.Reset`)
+- Source: [`pkg/soc/banking.go`](../../pkg/soc/banking.go) (`SFR_BANK_RET`, `MaxBankStackDepth = 512`, `MaxCodeBank = 0x55`, `CodeBanker.AttachCPU`, `CodeBanker.Reload`, `CodeBanker.ReadCode`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`machine.New`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_PSBANK = 0x96`, `CPU.Reset`)
 
 ### Tests
 
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestMOVDirectSrcDstAndBankTrampoline` (verifies `0x85` `MOV direct, direct` operand order on a flat `CPU` without `SoC` hooks)
   - [`pkg/soc/banking_test.go`](../../pkg/soc/banking_test.go): `TestCodeBankerCommonCodeIsolationAndReset`, `TestCodeBankerPSBANKBounds`, `TestCodeBankerLIFOStack`
-  - [`pkg/rtl837x/reset_test.go`](../../pkg/rtl837x/reset_test.go): `TestNICResetBitResetsOnlyNIC`, `TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments`, `TestSFRBankRetLIFOStack`, `TestPSBANKCodeBankingBounds`
-  - [`pkg/rtl837x/soc_test.go`](../../pkg/rtl837x/soc_test.go): `TestBootSWTG118ASV2`, `TestBootStandaloneUpdateImage`, `TestBootRTLPlayground` (all three skip under `-short`)
+  - [`pkg/machine/reset_rtl837x_test.go`](../../pkg/machine/reset_rtl837x_test.go): `TestNICResetBitResetsOnlyNIC`, `TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments`, `TestSFRBankRetLIFOStack`, `TestPSBANKCodeBankingBounds`
+  - [`pkg/machine/machine_rtl837x_test.go`](../../pkg/machine/machine_rtl837x_test.go): `TestBootSWTG118ASV2`, `TestBootStandaloneUpdateImage`, `TestBootRTLPlayground` (all three skip under `-short`)
 - Needed: None.
 
 ### References
 
 - Synopsys DW8051 Databook v3.2a, Ch. 2 "Program Memory", pp. 2-12–2-13, & Ch. 4 Table 4-8 "Available SFR Addresses for External Peripherals" (`0x96` in `93h–97h`, `0xBB` in `B9h–BFh`), pp. 4-60–4-61
-- RTL837x silicon probe verification, firmware disassembly, & `rtl51` SoC implementation ([`pkg/soc/banking.go`](../../pkg/soc/banking.go), [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go))
+- RTL837x silicon probe verification, firmware disassembly, & `rtl51` SoC implementation ([`pkg/soc/banking.go`](../../pkg/soc/banking.go), [`pkg/machine/machine.go`](../../pkg/machine/machine.go))
 
 ### Caveats
 

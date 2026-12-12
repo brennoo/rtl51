@@ -1,0 +1,52 @@
+package fabric
+
+import (
+	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/mcs51"
+	"github.com/brennoo/rtl51/pkg/soc"
+)
+
+// Topology describes the resolved switchcore port geometry for an instantiated chip family.
+type Topology struct {
+	Family        chip.Family
+	ChipID        uint32
+	NumChipPorts  uint8
+	CPUPort       uint8
+	FrontPortMask uint16
+}
+
+// Config passes silicon identity and initial L2 identity when constructing a switchcore fabric.
+type Config struct {
+	ChipID    uint32
+	SwitchMAC [6]byte
+}
+
+// Callbacks wires asynchronous/synchronous switchcore events back into the owning machine.
+type Callbacks struct {
+	OnSoftReset func()
+	OnCPUTX     func(eth []byte, tag soc.CPUTag, hasTag bool)
+}
+
+// Constructor instantiates a switchcore Fabric implementation for a chip family.
+type Constructor func(cfg Config, cb Callbacks) (Fabric, error)
+
+// Fabric is the switchcore ASIC + NIC + forwarding contract implemented by each chip family.
+type Fabric interface {
+	Topology() Topology
+	AttachCPU(cpu *mcs51.CPU)
+	PumpIRQ(cpu *mcs51.CPU)
+	CyclesPerSecond() uint64
+	SecondTick() []soc.Egress
+	Reset()
+	SetPortAttached(port uint8, attached bool)
+	SetPortSpeed(port uint8, speed soc.PortSpeed)
+	IngressActive(port uint8) bool
+	Ingress(port uint8, frame []byte) []soc.Egress
+	CPUTX(frame []byte, tag soc.CPUTag, hasTag bool) []soc.Egress
+	InjectCPURX(frame []byte, srcPort uint8) bool
+	SwitchMAC() [6]byte
+	SetSwitchMAC(mac [6]byte)
+	CountTX(port uint8, frame []byte)
+	CountRXDrop(port uint8)
+	CountTXDrop(port uint8)
+}

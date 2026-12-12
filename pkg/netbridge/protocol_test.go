@@ -17,8 +17,11 @@ import (
 	"time"
 
 	"github.com/brennoo/rtl51/internal/testfw"
+	"github.com/brennoo/rtl51/pkg/fabric"
+	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
 	"github.com/brennoo/rtl51/pkg/firmware"
-	"github.com/brennoo/rtl51/pkg/rtl837x"
+	"github.com/brennoo/rtl51/pkg/machine"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 const (
@@ -45,7 +48,7 @@ func (b *syncBuffer) String() string {
 }
 
 // bootFirmware boots path until its login prompt and returns the SoC and serial log.
-func bootFirmware(t *testing.T, path string) (*rtl837x.SoC, *syncBuffer) {
+func bootFirmware(t *testing.T, path string) (*machine.Machine, *syncBuffer) {
 	t.Helper()
 	testfw.Require(t, path)
 	raw, info, err := firmware.LoadReadOnly(path)
@@ -59,12 +62,12 @@ func bootFirmware(t *testing.T, path string) (*rtl837x.SoC, *syncBuffer) {
 var bootPrompts = []string{"Please input uboot password", "calibrate Pass!"}
 
 // bootImage boots a loaded image until its login prompt.
-func bootImage(t *testing.T, raw []byte, info firmware.ImageInfo) (*rtl837x.SoC, *syncBuffer) {
+func bootImage(t *testing.T, raw []byte, info firmware.ImageInfo) (*machine.Machine, *syncBuffer) {
 	t.Helper()
 	log := &syncBuffer{}
-	soc, err := rtl837x.NewSoC(raw, info, log)
+	m, err := machine.New(raw, info, machine.Options{SerialOut: log})
 	if err != nil {
-		t.Fatalf("NewSoC: %v", err)
+		t.Fatalf("machine.New: %v", err)
 	}
 	prompts := bootPrompts
 	maxBatches, batchSize, settleBatches := 2500, 50_000, 50
@@ -73,13 +76,13 @@ func bootImage(t *testing.T, raw []byte, info firmware.ImageInfo) (*rtl837x.SoC,
 		maxBatches, batchSize, settleBatches = 1800, 250_000, 0 // its boot delays are timer ticks: about 7 s of DW8051 cycles
 	}
 	for range maxBatches {
-		soc.StepBatch(batchSize)
+		m.StepBatch(batchSize)
 		out := log.String()
 		if slices.ContainsFunc(prompts, func(p string) bool { return strings.Contains(out, p) }) {
 			for range settleBatches {
-				soc.StepBatch(batchSize)
+				m.StepBatch(batchSize)
 			}
-			return soc, log
+			return m, log
 		}
 	}
 	t.Fatalf("%s did not boot:\n%s", info.Path, log.String())
@@ -87,19 +90,19 @@ func bootImage(t *testing.T, raw []byte, info firmware.ImageInfo) (*rtl837x.SoC,
 }
 
 // bootBridge boots path and attaches a bridge closed at test end.
-func bootBridge(t *testing.T, path string) (*rtl837x.SoC, *syncBuffer, *Bridge) {
+func bootBridge(t *testing.T, path string) (*machine.Machine, *syncBuffer, *Bridge) {
 	t.Helper()
-	soc, log := bootFirmware(t, path)
-	bridge, err := NewBridge(soc, frontChip(t, soc, 1))
+	m, log := bootFirmware(t, path)
+	bridge, err := NewBridge(m, frontChip(t, m, 1))
 	if err != nil {
 		t.Fatalf("NewBridge: %v", err)
 	}
 	t.Cleanup(bridge.Close)
-	return soc, log, bridge
+	return m, log, bridge
 }
 
 // runCPUs steps socs on a background goroutine until the returned stop runs or the test ends.
-func runCPUs(t *testing.T, socs ...*rtl837x.SoC) (stop func()) {
+func runCPUs(t *testing.T, socs ...*machine.Machine) (stop func()) {
 	var stopped atomic.Bool
 	done := make(chan struct{})
 	go func() {
@@ -228,13 +231,21 @@ func waitFor(t *testing.T, timeout time.Duration, what string, fn func() bool) {
 
 const swtg118 = "../../firmwares/SWTG118AS-v2.0.bin"
 
-func frontChip(t *testing.T, soc *rtl837x.SoC, front int) uint8 {
+func frontChip(t *testing.T, m *machine.Machine, front int) uint8 {
 	t.Helper()
-	p, ok := soc.Board.ChipPort(front)
+	p, ok := m.BoardProfile().ChipPort(front)
 	if !ok {
 		t.Fatalf("no front port %d", front)
 	}
 	return p
+}
+
+func readRTL837xReg(m *machine.Machine, r uint16) uint32 {
+	var v uint32
+	m.InspectFabric(func(f fabric.Fabric) {
+		v = f.(*rtl837x.Fabric).ASIC.Regs[r]
+	})
+	return v
 }
 
 // postNoWait sends a form whose response may never come (the firmware stalls while applying STP).
@@ -289,7 +300,7 @@ func TestFirmwareIGMPSnooping(t *testing.T) {
 	w := newWebClient(t, bridge, soc.Info.IP.String())
 	w.post("/igmp.cgi?page=enable_igmp", "enable_igmp=on")
 	p2 := frontChip(t, soc, 2)
-	if got := soc.Reg(rtl837x.RegIGMPPortCtrl+4*uint16(p2)) & 0x3F; got != 0x2A {
+	if got := readRTL837xReg(soc, rtl837x.RegIGMPPortCtrl+4*uint16(p2)) & 0x3F; got != 0x2A {
 		t.Fatalf("IGMP_PORT_CTRL on port 2 = 0x%02X, want 0x2A (trap)", got)
 	}
 	soc.Attach(p2)
@@ -314,9 +325,9 @@ func TestFirmwareRSTPBlocksSelfLoop(t *testing.T) {
 	w := newWebClient(t, bridge, soc.Info.IP.String())
 	w.postNoWait("/loop.cgi", "func_type=3&interval_time=2&recover_time=10&cmd=loop")
 	p1, p2, p3 := frontChip(t, soc, 1), frontChip(t, soc, 2), frontChip(t, soc, 3)
-	stp := func(p uint8) uint32 { return soc.Reg(rtl837x.RegMSTPState) >> (2 * p) & 3 }
+	stp := func(p uint8) uint32 { return readRTL837xReg(soc, rtl837x.RegMSTPState) >> (2 * p) & 3 }
 	waitFor(t, 30*time.Second, "STP to settle on management port", func() bool {
-		return (soc.Reg(rtl837x.RegRMACtrl00)>>4)&3 == 1 && stp(p1) == 3
+		return (readRTL837xReg(soc, rtl837x.RegRMACtrl00)>>4)&3 == 1 && stp(p1) == 3
 	})
 	if stp(p2) == 3 || stp(p3) == 3 {
 		t.Fatalf("unattached ports entered STP forwarding: p2=%d p3=%d", stp(p2), stp(p3))
@@ -340,7 +351,7 @@ func TestFirmwareRLDPDetectsSelfLoop(t *testing.T) {
 	runCPUs(t, soc)
 	w := newWebClient(t, bridge, soc.Info.IP.String())
 	w.post("/loop.cgi", "func_type=1&interval_time=2&recover_time=10&cmd=loop")
-	if got := soc.Reg(rtl837x.RegRLDPCtrl); got&1 == 0 {
+	if got := readRTL837xReg(soc, rtl837x.RegRLDPCtrl); got&1 == 0 {
 		t.Fatalf("RLDP_CTRL = 0x%X, RLDP not enabled", got)
 	}
 
@@ -349,16 +360,16 @@ func TestFirmwareRLDPDetectsSelfLoop(t *testing.T) {
 	unplug := ConnectPorts(t.Context(), soc, p2, soc, p3)
 	t.Cleanup(unplug)
 	waitFor(t, 30*time.Second, "LOOPED_STATE and the loop LED", func() bool {
-		return soc.Reg(rtl837x.RegRLDPLoopedState) == looped && soc.Reg(regLoopLED) != 0
+		return readRTL837xReg(soc, rtl837x.RegRLDPLoopedState) == looped && readRTL837xReg(soc, regLoopLED) != 0
 	})
 	unplug()
 	waitFor(t, 30*time.Second, "LOOPED_STATE and the loop LED to clear", func() bool {
-		return soc.Reg(rtl837x.RegRLDPLoopedState) == 0 && soc.Reg(regLoopLED) == 0
+		return readRTL837xReg(soc, rtl837x.RegRLDPLoopedState) == 0 && readRTL837xReg(soc, regLoopLED) == 0
 	})
 }
 
 // configureTrunk boots an image, puts an LACP trunk on front ports 1-2 through the web UI and detaches the bridge.
-func configureTrunk(t *testing.T, raw []byte, info firmware.ImageInfo) (*rtl837x.SoC, *syncBuffer) {
+func configureTrunk(t *testing.T, raw []byte, info firmware.ImageInfo) (*machine.Machine, *syncBuffer) {
 	t.Helper()
 	soc, log := bootImage(t, raw, info)
 	bridge, err := NewBridge(soc, frontChip(t, soc, 3))
@@ -400,14 +411,14 @@ func TestFirmwareLACPAggregates(t *testing.T) {
 	}
 	a, _ := configureTrunk(t, rawA, infoA)
 	b, _ := configureTrunk(t, rawB, infoB)
-	mask := func(soc *rtl837x.SoC) uint32 {
-		return 1<<frontChip(t, soc, 1) | 1<<frontChip(t, soc, 2)
+	mask := func(m *machine.Machine) uint32 {
+		return 1<<frontChip(t, m, 1) | 1<<frontChip(t, m, 2)
 	}
-	members := func(soc *rtl837x.SoC) (m uint32) {
+	members := func(m *machine.Machine) (v uint32) {
 		for g := range uint16(4) {
-			m |= soc.Reg(rtl837x.RegTrkMbrCtrl + 4*g)
+			v |= readRTL837xReg(m, rtl837x.RegTrkMbrCtrl+4*g)
 		}
-		return m
+		return v
 	}
 	runCPUs(t, a, b)
 	for f := range 2 {
@@ -427,10 +438,12 @@ func TestFirmwareLACPAggregates(t *testing.T) {
 	if !regexp.MustCompile(`<td>1-2</td>\s*<td>1-2</td>`).MatchString(page) {
 		t.Fatalf("trunk.cgi doesn't list ports 1-2 as aggregated:\n%s", page)
 	}
-	for _, soc := range []*rtl837x.SoC{a, b} {
-		if r := soc.NIC.TXResyncs(); r != 0 {
-			t.Errorf("NIC TX resyncs = %d, want 0", r)
-		}
+	for _, m := range []*machine.Machine{a, b} {
+		m.InspectFabric(func(f fabric.Fabric) {
+			if r := f.(*rtl837x.Fabric).NIC.TXResyncs(); r != 0 {
+				t.Errorf("NIC TX resyncs = %d, want 0", r)
+			}
+		})
 	}
 }
 
@@ -452,19 +465,19 @@ func TestFirmwarePortCGIReflection(t *testing.T) {
 	if testing.Short() {
 		t.Skip("boots firmware")
 	}
-	soc, _, bridge := bootBridge(t, swtg118)
-	p2 := frontChip(t, soc, 2)
-	p4 := frontChip(t, soc, 4)
-	p9 := frontChip(t, soc, 9)
-	att2 := soc.Attach(p2)
-	t.Cleanup(func() { soc.Detach(p2) })
-	att4 := soc.Attach(p4)
-	t.Cleanup(func() { soc.Detach(p4) })
-	soc.Attach(p9)
-	t.Cleanup(func() { soc.Detach(p9) })
-	runCPUs(t, soc)
+	m, _, bridge := bootBridge(t, swtg118)
+	p2 := frontChip(t, m, 2)
+	p4 := frontChip(t, m, 4)
+	p9 := frontChip(t, m, 9)
+	att2 := m.Attach(p2)
+	t.Cleanup(func() { m.Detach(p2) })
+	att4 := m.Attach(p4)
+	t.Cleanup(func() { m.Detach(p4) })
+	m.Attach(p9)
+	t.Cleanup(func() { m.Detach(p9) })
+	runCPUs(t, m)
 
-	w := newWebClient(t, bridge, soc.Info.IP.String())
+	w := newWebClient(t, bridge, m.Info.IP.String())
 
 	// Initial state: attached ports up (2.5G copper / 10G SFP+), unattached Port 3 link-down.
 	page := w.get("/port.cgi")
@@ -501,8 +514,8 @@ func TestFirmwarePortCGIReflection(t *testing.T) {
 	src2 := [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x02}
 	src4 := [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x04}
 	bcast := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
-	soc.IngressFrame(p2, buildFrame(bcast, src2, 0x88B5, 46))
-	soc.IngressFrame(p4, buildFrame(bcast, src4, 0x88B5, 46))
+	m.IngressFrame(p2, buildFrame(bcast, src2, 0x88B5, 46))
+	m.IngressFrame(p4, buildFrame(bcast, src4, 0x88B5, 46))
 	time.Sleep(100 * time.Millisecond)
 	select {
 	case f := <-att4.RX:
@@ -530,13 +543,13 @@ func TestFirmwarePortCGIReflection(t *testing.T) {
 		"Port 2|Enable|Auto|2500Full|On|On")
 
 	// Simulated link partner speed caps Auto negotiation.
-	soc.SetPortSpeed(p2, rtl837x.Speed1000M)
+	m.SetPortSpeed(p2, soc.Speed1000M)
 	if got := portCGIRow(w.get("/port.cgi"), "Port 2"); got != "Port 2|Enable|Auto|1000Full|On|On" {
 		t.Fatalf("Port 2 with Speed1000M = %q, want 1000Full|On|On", got)
 	}
 
 	// Re-enabled Port 2 forwards traffic again.
-	soc.IngressFrame(p2, buildFrame(bcast, src2, 0x88B5, 46))
+	m.IngressFrame(p2, buildFrame(bcast, src2, 0x88B5, 46))
 	waitFor(t, 5*time.Second, "re-enabled Port 2 frame to reach Port 4", func() bool {
 		for {
 			select {

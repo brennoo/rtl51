@@ -1,6 +1,6 @@
 # DW8051 Interrupt Controller
 
-This note documents the Synopsys DW8051 standard (6-source) and extended (13-source) interrupt units, priority arbitration, flag semantics, interrupt latency, and how [`pkg/mcs51`](../../pkg/mcs51) and [`pkg/rtl837x`](../../pkg/rtl837x) model them.
+This note documents the Synopsys DW8051 standard (6-source) and extended (13-source) interrupt units, priority arbitration, flag semantics, interrupt latency, and how [`pkg/mcs51`](../../pkg/mcs51) and [`pkg/fabric/rtl837x`](../../pkg/fabric/rtl837x) model them.
 
 ---
 
@@ -40,23 +40,23 @@ Control SFR addresses and bit-addressability:
 ### Applicability to RTL837x
 
 - **Confirmed (`extd_intr = 1`):** Unmanaged (`SWTG118AS-v1.0-unmanaged@0x2018`), `RTLPlayground` (`@0x1599`), and managed runtimes (`C6_RF@0x30E7`) write `EIE` (`0xE8`), `EIP` (`0xF8`), and `EXIF` (`0x91`) (see [`rtl837x-core-configuration.md`](rtl837x-core-configuration.md#interrupt-wiring-and-optional-dw8051-features-not-evidenced)):
-  - `ET0` (`0x000B`) and `EX1` (`int1_n`, `0x0013`, wired to NIC RX `RegNICIntSts` / `NIC.PumpIRQ` in [`pkg/rtl837x/nic.go`](../../pkg/rtl837x/nic.go)) are used by all 16 inspected images.
+  - `ET0` (`0x000B`) and `EX1` (`int1_n`, `0x0013`, wired to NIC RX `RegNICIntSts` / `NIC.PumpIRQ` in [`pkg/fabric/rtl837x/nic.go`](../../pkg/fabric/rtl837x/nic.go)) are used by all 16 inspected images.
   - `ES0` (`0x0023`) has an RX ISR only in `RTLPlayground` (`0x017B`) and in the 4 KB bootloader of managed full flash dumps (`SWTG018AS-A`, `SWTG115AS`, `SWTG118AS-v2.0`, `SWTG124AS`); in managed update runtimes and unmanaged images, `0x0023` holds mid-function code.
 - **Confirmed (`EX0` gating & `INT2`/`INT3` wakeup priority):**
-  - `EX0` (`int0_n`, `0x0003`): Silicon probing (`IT0 = 0`) confirms switchcore `Reg 0x5F84` (`0x42`) and 10-port mask `Reg 0x5F34` (`0x03FF`) directly gate `int0_n` (`TCON.1` `IE0` clears immediately when either register is zeroed and reasserts when restored). Enabled (`SETB EX0`) **only** by unmanaged images (`SWTG118AS-v1.0-unmanaged@0x1F3F: d2 a8`, `SWTG024AS-v2-RTL8372N`); managed full-dump bootloaders reuse `0x0003` for code (so managed runtimes and `RTLPlayground` explicitly `CLR EX0`). Unmodeled in `pkg/rtl837x`.
-  - `INT2` (`0x0043`, low priority) and `INT3` (`0x004B`, high priority via `SETB PX3`) are enabled in unmanaged images and `RTLPlayground`: `INT2` clears `EXIF.4`, executes `ORL PCON, #0x01` (Idle Mode), and adds `10` to `IRAM[0x1E]` (`'Z'` in `RTLPlayground`), while `INT3` clears `EXIF.5` and adds `20` to `IRAM[0x1E]` (`'W'` in `RTLPlayground`). Silicon probing **Confirms** that inside a low-priority ISR, `PCON.IDL` (`PCON.0 = 1`) **ignores** pending enabled low-priority interrupts and **only wakes when a high-priority interrupt fires** (`TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`), explaining why `INT3` requires `PX3 = 1` (pause/congestion sleep & wake purpose **Inferred** from twin threshold blocks at `Reg 0x5F88`–`0x5FC8`). Unmodeled in `pkg/rtl837x`.
+  - `EX0` (`int0_n`, `0x0003`): Silicon probing (`IT0 = 0`) confirms switchcore `Reg 0x5F84` (`0x42`) and 10-port mask `Reg 0x5F34` (`0x03FF`) directly gate `int0_n` (`TCON.1` `IE0` clears immediately when either register is zeroed and reasserts when restored). Enabled (`SETB EX0`) **only** by unmanaged images (`SWTG118AS-v1.0-unmanaged@0x1F3F: d2 a8`, `SWTG024AS-v2-RTL8372N`); managed full-dump bootloaders reuse `0x0003` for code (so managed runtimes and `RTLPlayground` explicitly `CLR EX0`). Unmodeled in `pkg/fabric/rtl837x`.
+  - `INT2` (`0x0043`, low priority) and `INT3` (`0x004B`, high priority via `SETB PX3`) are enabled in unmanaged images and `RTLPlayground`: `INT2` clears `EXIF.4`, executes `ORL PCON, #0x01` (Idle Mode), and adds `10` to `IRAM[0x1E]` (`'Z'` in `RTLPlayground`), while `INT3` clears `EXIF.5` and adds `20` to `IRAM[0x1E]` (`'W'` in `RTLPlayground`). Silicon probing **Confirms** that inside a low-priority ISR, `PCON.IDL` (`PCON.0 = 1`) **ignores** pending enabled low-priority interrupts and **only wakes when a high-priority interrupt fires** (`TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`), explaining why `INT3` requires `PX3 = 1` (pause/congestion sleep & wake purpose **Inferred** from twin threshold blocks at `Reg 0x5F88`–`0x5FC8`). Unmodeled in `pkg/fabric/rtl837x`.
 - **Strong evidence / Inferred unused:** `ET1` (`0x001B`), `ET2` (`0x002B`, Timer 2 runs only as a baud generator where `TF2` never sets), `INT4` (`0x0053`), `INT5` (`0x005B`), `Serial Port 1` (`ES1`, `0x003B`), `pfi` (`0x0033`), and `wdti` (`0x0063`) never contain an `LJMP` in any of the 16 images—their vector slots hold ordinary code, constant tables, or `RETI` stubs (`pfi`/`wdti`/`ES1`/`EICON` are not modeled in `pkg/mcs51`; `ET1`, `ET2`, and `INT2`–`INT5` are modeled).
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.checkInterrupts`, `CPU.tryDispatchPriorityLevel`, `CPU.dispatchISR`), [`pkg/rtl837x/nic.go`](../../pkg/rtl837x/nic.go) (`NIC.PumpIRQ`)
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.checkInterrupts`, `CPU.tryDispatchPriorityLevel`, `CPU.dispatchISR`), [`pkg/fabric/rtl837x/nic.go`](../../pkg/fabric/rtl837x/nic.go) (`NIC.PumpIRQ`)
 - Relevant constants: `VecExt0` (`0x0003`), `VecTimer0` (`0x000B`), `VecExt1` (`0x0013`), `VecTimer1` (`0x001B`), `VecSerial` (`0x0023`), `VecTimer2` (`0x002B`), `VecExt2` (`0x0043`), `extInterrupts = 4`, `exifFlagShift = 4`, `extVectorStep = 8`
 
 ### Tests
 
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestTimer1AndInterruptPriorityPreemption`, `TestInterruptLatency`, `TestExternalInterrupts`, `TestIdleModePCONWakesOnInterrupt`, `TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`, `TestSerialTXInterruptOneShot`
-  - [`pkg/rtl837x/nic_test.go`](../../pkg/rtl837x/nic_test.go): `TestNICRXInterruptFlow`
+  - [`pkg/fabric/rtl837x/nic_test.go`](../../pkg/fabric/rtl837x/nic_test.go): `TestNICRXInterruptFlow`
 - Needed:
   - Simultaneous pending interrupts at the same programmed priority level resolving strictly in natural priority order (`EX0 > ET0 > EX1 > ET1 > ES0 > ET2 > INT2..INT5`).
 
@@ -127,11 +127,11 @@ The DW8051 samples external interrupt inputs once per instruction cycle on the r
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.tryDispatchPriorityLevel`), [`pkg/rtl837x/nic.go`](../../pkg/rtl837x/nic.go) (`NIC.PumpIRQ`), [`pkg/rtl837x/soc.go`](../../pkg/rtl837x/soc.go) (`SoC.attachUARTSFRs`)
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.tryDispatchPriorityLevel`), [`pkg/fabric/rtl837x/nic.go`](../../pkg/fabric/rtl837x/nic.go) (`NIC.PumpIRQ`), [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.AttachCPU`)
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestExternalInterrupts`, `TestSerialTXInterruptOneShot`; [`pkg/rtl837x/nic_test.go`](../../pkg/rtl837x/nic_test.go) — `TestNICRXInterruptFlow`
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestExternalInterrupts`, `TestSerialTXInterruptOneShot`; [`pkg/fabric/rtl837x/nic_test.go`](../../pkg/fabric/rtl837x/nic_test.go) — `TestNICRXInterruptFlow`
 - Needed: None beyond existing `IT0`/`IT1` and `NIC` level-reassertion coverage.
 
 ### References
