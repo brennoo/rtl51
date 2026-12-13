@@ -1065,12 +1065,13 @@ func TestUnsupportedReporting(t *testing.T) {
 	a.SetPortAttached(0, true)
 	a.SetPortAttached(1, true)
 
-	// Negative checks: modeled tables, LACP rule 58, and zeroed ACL rule must not trigger unsupported.
+	// Negative checks: modeled tables, LACP rule 58, and disabled/init-cleared ACL rules must not trigger unsupported.
 	a.WriteReg(RegTblCtrl, (1<<16)|(0x03<<8)|0x01)
 	a.WriteReg(RegACLActCtrl+4*aclRuleLACP, 0x24)
 	a.WriteReg(RegACLActCtrl+4*7, 0)
+	a.WriteReg(RegACLActCtrl+4*7, 0xFF)
 	if tracker.Len() != 0 {
-		t.Fatalf("unexpected unsupported entries after modeled/zero writes: %+v", tracker.Snapshot())
+		t.Fatalf("unexpected unsupported entries after modeled/zero/init writes: %+v", tracker.Snapshot())
 	}
 
 	// Unmodeled table access, ACL rule != 58, and IGMPActionASIC.

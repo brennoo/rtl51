@@ -151,29 +151,29 @@ func TestReportUnsupportedHelpers(t *testing.T) {
 	ReportUnsupported(nil, "sub", "k", "detail", nil)
 	rules := []UnsupportedRegRule{
 		{
-			Subsystem:   "test-mirror",
-			KeyExact:    "mirror-ctrl",
-			Start:       0x09DA,
-			End:         0x09DA,
-			IgnoreValue: 0,
+			Subsystem:    "test-mirror",
+			KeyExact:     "mirror-ctrl",
+			Start:        0x09DA,
+			End:          0x09DA,
+			IgnoreValues: []uint32{0},
 		},
 		{
-			Subsystem:   "test-acl",
-			KeyPrefix:   "acl-rule-",
-			KeyByIndex:  true,
-			Start:       0x4848,
-			End:         0x4848 + 4*63,
-			Stride:      4,
-			IgnoreValue: 0,
-			SkipReg:     0x4848 + 4*58,
+			Subsystem:    "test-acl",
+			KeyPrefix:    "acl-rule-",
+			KeyByIndex:   true,
+			Start:        0x4848,
+			End:          0x4848 + 4*63,
+			Stride:       4,
+			IgnoreValues: []uint32{0, 0xFF},
+			SkipReg:      0x4848 + 4*58,
 		},
 		{
-			Subsystem:   "test-rate",
-			KeyPrefix:   "rate-",
-			Start:       0x000F,
-			End:         0x00EF,
-			Stride:      0x20,
-			IgnoreValue: 0xFFFF,
+			Subsystem:    "test-rate",
+			KeyPrefix:    "rate-",
+			Start:        0x000F,
+			End:          0x00EF,
+			Stride:       0x20,
+			IgnoreValues: []uint32{0xFFFF},
 		},
 	}
 	allocs := testing.AllocsPerRun(50, func() {
@@ -188,9 +188,12 @@ func TestReportUnsupportedHelpers(t *testing.T) {
 	tracker := NewUnsupportedTracker(nil)
 	ReportUnsupported(tracker, "direct", "k1", "d1", nil)
 
-	// Negative cases: ignored value, skipped reg, unaligned stride, out of range.
+	// Negative cases: ignored values, skipped reg, unaligned stride, out of range.
 	if ReportUnsupportedRegWrite(tracker, rules, 0x09DA, 0, 4, nil) {
-		t.Fatal("IgnoreValue 0 reported")
+		t.Fatal("IgnoreValues 0 reported")
+	}
+	if ReportUnsupportedRegWrite(tracker, rules, 0x4848+4*7, 0xFF, 8, nil) {
+		t.Fatal("IgnoreValues 0xFF reported")
 	}
 	if ReportUnsupportedRegWrite(tracker, rules, 0x4848+4*58, 0x24, 8, nil) {
 		t.Fatal("SkipReg rule 58 reported")
@@ -199,7 +202,7 @@ func TestReportUnsupportedHelpers(t *testing.T) {
 		t.Fatal("unaligned stride reported")
 	}
 	if ReportUnsupportedRegWrite(tracker, rules, 0x002F, 0xFFFF, 4, nil) {
-		t.Fatal("IgnoreValue 0xFFFF reported")
+		t.Fatal("IgnoreValues 0xFFFF reported")
 	}
 	if ReportUnsupportedRegWrite(tracker, rules, 0x9999, 1, 4, nil) {
 		t.Fatal("out-of-range reg reported")

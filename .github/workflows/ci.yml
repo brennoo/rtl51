@@ -75,6 +75,7 @@ jobs:
         run: go test -count=1 -timeout 10m ./...
 
       - name: Test (race, short)
+        # Also runs all Fuzz* seed corpora (none gate on testing.Short()).
         run: go test -race -short -count=1 ./...
 
   build:

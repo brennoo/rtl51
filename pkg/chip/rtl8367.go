@@ -39,7 +39,7 @@ var specRTL8367 = Spec{
 	ReferenceDoc: "reference/rtl8367n-core-configuration.md",
 	models:       []ModelSpec{ModelRTL8367C, ModelRTL8370B},
 	Caps: CapTable{m: map[FeatureID]FeatureSupport{
-		FeatureDW8051Core:    {Status: StatusSupported, Notes: "4-clock core, dual DPTR, CKCON, Timers 0-2, INT0-5"},
+		FeatureDW8051Core:    {Status: StatusSupported, Notes: "4-clock core, dual DPTR, CKCON, Timers 0-2 (incl. T0 Mode 3), Idle mode, INT0-5"},
 		FeatureCodeBanking:   {Status: StatusSupported, Notes: "16 KB common + banked code via PSBANK + SFR_BANK_RET"},
 		FeatureSPIFlash:      {Status: StatusSupported, Notes: "In-memory copy-on-write NOR, 0x4B UID, 0x48 SecReg, 0x5A SFDP, 0x9F JEDEC ID"},
 		FeatureUART:          {Status: StatusSupported, Notes: "UART0 polling console (SCON/SBUF)"},

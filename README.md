@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/brennoo/rtl51/actions/workflows/ci.yml/badge.svg)](https://github.com/brennoo/rtl51/actions/workflows/ci.yml)
 
-Many inexpensive 2.5GbE/10GbE managed switches (HRUI, Horaco, Hasivo, Sirivision, NICGIGA, and similar OEM boxes) are built around a Realtek **RTL8372 / RTL8372N / RTL8373** switch ASIC controlled by an on-die **8051** microcontroller.
+Many inexpensive managed and unmanaged switches (HRUI, Horaco, Hasivo, Sirivision, NICGIGA, TP-Link Easy Smart, and similar OEM boxes) are built around Realtek **RTL8372 / RTL8372N / RTL8373** or **RTL8367C / RTL8370B** switch ASICs controlled by an on-die **8051** microcontroller.
 
 **`rtl51`** emulates the CPU, flash, and L2 switching fabric in pure Go so you can boot unmodified `.bin` firmware on your laptop — Web UI, serial CLI, virtual cabling, and Wireshark capture included. No root, no TAP devices, no hardware required.
 
@@ -54,8 +54,9 @@ Once booted:
 ### Inspect, Checksum & SPI OTP
 
 ```bash
-# Inspect image layout, chip ID, checksums, OTP algo, default IP/MAC, and serial password
+# Inspect image layout, chip ID, checksums, OTP/SignCheck status, default IP/MAC, and serial password
 ./rtl51 inspect ./firmwares/SWTG118AS-v2.0.bin
+./rtl51 inspect -json ./firmwares/tplink.save.bin
 
 # Verify or recalculate 0x12345678 runtime header & payload checksums
 ./rtl51 checksum ./firmwares/HRRF_V200.2.5_ZX310S-4T2XH_0422.bin
@@ -64,6 +65,18 @@ Once booted:
 # Generate SPI Flash Security Register (0x48) payload for a flash chip UID
 ./rtl51 otp -a v1-1       10093f3010093f30   # v1-algo1 (-a v1-2 for v1-algo2)
 ./rtl51 otp -a v2-1       e6632c25a344b330   # v2-algo1 (-a v2-2 for v2-algo2)
+```
+
+### L2 Explain, Hardware Tracing & Unsupported Accesses
+
+```bash
+# Explain L2 forwarding decisions (VLAN, STP, LAG, IGMP, flood/drop) in text or JSON Lines
+./rtl51 boot -explain-l2 ./firmwares/SWTG118AS-v2.0.bin
+./rtl51 boot -trace switch,reg,phy,irq,reset -trace-json -trace-file trace.jsonl ./firmwares/SWTG118AS-v2.0.bin
+
+# Report unmodeled registers, indirect tables, or DW8051 features (use -strict-unsupported to fail fast)
+./rtl51 boot -warn-unsupported ./firmwares/SWTG118AS-v2.0.bin
+./rtl51 boot -strict-unsupported ./firmwares/rtlplayground_v0_1_alpha_5_8c_1s.bin
 ```
 
 ### Multi-Switch Labs & Wireshark Capture
@@ -83,16 +96,20 @@ Cable emulated switches together over localhost UDP and capture traffic across a
 
 | Package | Role | Highlights |
 | :--- | :--- | :--- |
-| `pkg/mcs51` | 8051 CPU | DW8051 core, `PSBANK` code banking, timers 0–2, `CKCON`, idle mode, 2-level IRQ preemption |
-| `pkg/soc` | Shared SoC | SPI NOR flash + OTP, code banker, UART0, SFR register buses, shared NIC DMA engine, `PortMux`, `pcapng` capture |
-| `pkg/fabric` | Switchcore fabric | Family-neutral L2 fabric interface (`rtl837x` 32-bit VLAN/RSTP/LACP/IGMP/RLDP/PoE/SFP+, `rtl8367` 16-bit bring-up) |
+| `pkg/mcs51` | 8051 CPU | DW8051 core, `PSBANK` code banking, timers 0–2 (incl. T0 Mode 3), `CKCON`, idle mode, 2-level IRQ preemption |
+| `pkg/chip` | Silicon metadata | Family descriptors, capabilities, chip IDs, `pkg/chip/regmap` register/bit constants |
+| `pkg/board` | Physical boards | Front-to-chip port maps and physical board profiles (HRUI, TP-Link, `RTLPlayground`) |
+| `pkg/firmware` | Image tools | Auto-detects chip/board/IP/passwords, OTP provisioning, TP-Link `SignCheck`, checksums, standalone `.bin` boot |
+| `pkg/soc` | Shared SoC | SPI NOR flash + OTP, code banker, UART0, SFR register buses, `NICCore` DMA, `PortMux`, `Tracer`, `UnsupportedTracker`, `pcapng` |
+| `pkg/fabric` | Switchcore fabric | Family-neutral L2 fabric (`rtl837x` 32-bit & `rtl8367` 16-bit engines for VLAN, STP, LACP, IGMP, RLDP, MIB, plus `Explain` trace) |
 | `pkg/machine` | Emulator wiring | Dynamic-clock `Machine` root, flag/board/silicon precedence, explicit chip-family dispatch |
 | `pkg/netbridge` | Host networking | User-space gVisor TCP/IP stack, Web UI HTTP proxy, localhost UDP port tunnels |
-| `pkg/firmware` | Image tools | Auto-detects chip/board/IP/passwords, OTP provisioning, checksums, boots web-upgrade `.bin` files without a full SPI dump |
 
-**Not emulated:** sub-instruction bus/baud delays, RMON size-bucket & physical error counters, general hardware ACLs, L2 CAM overflow slots, autonomous ASIC IGMP snooping, and QoS/rate limiting.
+**Compatibility Matrix:** See [`docs/compatibility.md`](docs/compatibility.md) (generated from `pkg/chip`, `pkg/board`, and `pkg/firmware`) for per-family silicon models, hardware/L2 feature support, board profiles, and firmware formats.
 
-Hardware behavior, RTL837x core configuration, custom SFR mappings, and checked timer/baud formulas for the DW8051 core are documented in [`docs/reference/`](docs/reference/README.md).
+**Not emulated:** sub-instruction bus/baud delays, RMON size-bucket & physical error counters, general hardware ACLs (only RTL837x rule 58 LACP trap), L2 CAM overflow slots, autonomous ASIC IGMP snooping, and QoS scheduling/storm control.
+
+Hardware behavior, RTL837x and RTL8367C/RTL8370B core configurations, custom SFR mappings, and checked timer/baud formulas for the DW8051 core are documented in [`docs/reference/`](docs/reference/README.md).
 
 ## Reference Firmwares
 
@@ -104,6 +121,7 @@ The repo doesn't carry vendor firmware. [`firmwares/firmwares.txt`](firmwares/fi
 # drop reference images into firmwares/ first; tests that need a missing image skip
 go test ./...
 go test -race -short ./...
+go test -race -run '^Fuzz' ./...
 ```
 
 Integration tests boot the reference images end-to-end to exercise the Web UI, L2 protocols (VLAN, RSTP, LACP, IGMP, RLDP), MIB counters, soft reset, UDP tunnels, and `pcapng` capture.
