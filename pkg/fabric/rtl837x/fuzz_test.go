@@ -2,12 +2,31 @@ package rtl837x
 
 import (
 	"encoding/binary"
+	"io"
 	"testing"
 
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
+
+func newFuzzFabric(t *testing.T, chipSel byte, switchMAC [6]byte, tracer *soc.Tracer) *Fabric {
+	t.Helper()
+	chipID := uint32(chip8373)
+	if chipSel&1 != 0 {
+		chipID = chip8372
+	}
+	fab, err := New(fabric.Config{
+		ChipID:      chipID,
+		SwitchMAC:   switchMAC,
+		Tracer:      tracer,
+		Unsupported: soc.NewUnsupportedTracker(nil),
+	}, fabric.Callbacks{})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	return fab
+}
 
 func FuzzSwitchIngressAndCPUTX(f *testing.F) {
 	f.Add(byte(0), []byte{0x0F, 0x01, 0x15, 0x03}, []byte{
@@ -24,18 +43,7 @@ func FuzzSwitchIngressAndCPUTX(f *testing.F) {
 		if len(cfg) > 64 || len(ops) > 1024 {
 			return
 		}
-		chipID := uint32(chip8373)
-		if chipSel&1 != 0 {
-			chipID = chip8372
-		}
-		fab, err := New(fabric.Config{
-			ChipID:      chipID,
-			SwitchMAC:   [6]byte{0x02, 0x50, 0x45, 0, 0, 0x99},
-			Unsupported: soc.NewUnsupportedTracker(nil),
-		}, fabric.Callbacks{})
-		if err != nil {
-			t.Fatalf("New failed: %v", err)
-		}
+		fab := newFuzzFabric(t, chipSel, [6]byte{0x02, 0x50, 0x45, 0, 0, 0x99}, nil)
 		a, sw := fab.ASIC, fab.Switch
 		programVendorRegs(a)
 		for p := range uint8(CPUPort) {
@@ -117,17 +125,7 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 		if len(ops) > 1024 {
 			return
 		}
-		chipID := uint32(chip8373)
-		if chipSel&1 != 0 {
-			chipID = chip8372
-		}
-		fab, err := New(fabric.Config{
-			ChipID:      chipID,
-			Unsupported: soc.NewUnsupportedTracker(nil),
-		}, fabric.Callbacks{})
-		if err != nil {
-			t.Fatalf("New failed: %v", err)
-		}
+		fab := newFuzzFabric(t, chipSel, [6]byte{}, nil)
 		a := fab.ASIC
 		cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
 		a.AttachSFRs(cpu)
@@ -163,6 +161,97 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 			}
 			if a.CyclesPerSecond() == 0 {
 				t.Fatal("CyclesPerSecond() == 0")
+			}
+		}
+	})
+}
+
+func FuzzClockAndEX0State(f *testing.F) {
+	// Seed 1: Exercise all four RegClkCtrl (0x6040[5:4]) clock dividers.
+	f.Add(byte(0), []byte{
+		0, 0x01, 0x11, 0x00,
+		0, 0x11, 0x11, 0x00,
+		0, 0x21, 0x11, 0x00,
+		0, 0x31, 0x11, 0x00,
+	})
+	// Seed 2: Level-triggered (IT0=0) EX0 gating, W1C, and Reset.
+	f.Add(byte(1), []byte{
+		2, 0, 0x42, 0x00,
+		2, 1, 0xFF, 0x03,
+		1, 2, 0x01, 0x00,
+		2, 0, 0x00, 0x00,
+		2, 0, 0x42, 0x00,
+		2, 2, 0x04, 0x00,
+		4, 0, 0x00, 0x00,
+	})
+	// Seed 3: Edge-triggered (IT0=1) EX0 transitions + W1C clearing.
+	f.Add(byte(0), []byte{
+		3, 0x01, 0x00, 0x00,
+		2, 0, 0x42, 0x00,
+		2, 1, 0xFF, 0x03,
+		1, 1, 0x01, 0x00,
+		3, 0x01, 0x00, 0x00,
+		2, 2, 0x02, 0x00,
+		1, 1, 0x00, 0x00,
+	})
+
+	intrRegs := [...]uint16{RegIntrGlbCtrl, RegIntrLinkMask, RegIntrLinkSts, RegIntrMiscCtrl}
+
+	f.Fuzz(func(t *testing.T, chipSel byte, ops []byte) {
+		if len(ops) > 512 {
+			return
+		}
+		tracer := soc.NewTracer(io.Discard, soc.TraceReg|soc.TraceIRQ, soc.TraceText)
+		fab := newFuzzFabric(t, chipSel, [6]byte{}, tracer)
+		a := fab.ASIC
+		cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+		a.AttachSFRs(cpu)
+
+		for i := 0; i+4 <= len(ops); i += 4 {
+			switch ops[i] % 5 {
+			case 0:
+				val := uint32(ops[i+1]) | (uint32(ops[i+2]) << 8)
+				a.WriteReg(RegClkCtrl, val)
+				wantCPS := SystemClockHzFromClkCtrl(a.ReadReg(RegClkCtrl)) / clocksPerCycle
+				if got := a.CyclesPerSecond(); got == 0 || got != wantCPS {
+					t.Fatalf("CyclesPerSecond() = %d, want %d (clk=0x%08X)", got, wantCPS, a.ReadReg(RegClkCtrl))
+				}
+			case 1:
+				a.SetPortAttached(ops[i+1]%numChipPorts, ops[i+2]&1 != 0)
+				a.PumpEX0IRQ(cpu)
+			case 2:
+				reg := intrRegs[int(ops[i+1])%len(intrRegs)]
+				val := uint32(ops[i+2]) | (uint32(ops[i+3]) << 8)
+				a.WriteReg(reg, val)
+				a.PumpEX0IRQ(cpu)
+			case 3:
+				cpu.SetRawSFR(mcs51.SFR_TCON, ops[i+1]&0x03)
+				a.PumpEX0IRQ(cpu)
+			case 4:
+				a.Reset()
+				a.PumpEX0IRQ(cpu)
+				if got := a.CyclesPerSecond(); got != CyclesPerSecond {
+					t.Fatalf("after Reset CyclesPerSecond() = %d, want %d", got, CyclesPerSecond)
+				}
+				if got := a.ReadReg(RegIntrLinkSts); got != 0 {
+					t.Fatalf("after Reset RegIntrLinkSts = 0x%03X, want 0", got)
+				}
+				if a.EX0Pending() {
+					t.Fatal("after Reset EX0Pending() = true, want false")
+				}
+			}
+
+			wantPending := (a.ReadReg(RegIntrGlbCtrl)&IntrGlbLinkBit) != 0 &&
+				(a.ReadReg(RegIntrLinkSts)&a.ReadReg(RegIntrLinkMask)&0x03FF) != 0
+			if got := a.EX0Pending(); got != wantPending {
+				t.Fatalf("EX0Pending() = %v, want %v (5F84=0x%X 5F30=0x%X 5F34=0x%X)",
+					got, wantPending, a.ReadReg(RegIntrGlbCtrl), a.ReadReg(RegIntrLinkSts), a.ReadReg(RegIntrLinkMask))
+			}
+			if (cpu.RawSFR(mcs51.SFR_TCON) & 0x01) == 0 {
+				ie0 := (cpu.RawSFR(mcs51.SFR_TCON) & 0x02) != 0
+				if ie0 != wantPending {
+					t.Fatalf("level mode IE0 = %v, want %v (TCON=0x%02X)", ie0, wantPending, cpu.RawSFR(mcs51.SFR_TCON))
+				}
 			}
 		}
 	})

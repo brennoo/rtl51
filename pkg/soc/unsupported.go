@@ -201,15 +201,15 @@ func ReportUnsupported(r UnsupportedReporter, subsystem, key, detail string, cpu
 
 // UnsupportedRegRule declaratively matches an unmodeled register range and maps writes to UnsupportedReporter.
 type UnsupportedRegRule struct {
-	Subsystem   string
-	KeyPrefix   string
-	KeyExact    string
-	KeyByIndex  bool
-	Start       uint16
-	End         uint16
-	Stride      uint16
-	IgnoreValue uint32
-	SkipReg     uint16
+	Subsystem    string
+	KeyPrefix    string
+	KeyExact     string
+	KeyByIndex   bool
+	Start        uint16
+	End          uint16
+	Stride       uint16
+	IgnoreValues []uint32
+	SkipReg      uint16
 }
 
 // ReportUnsupportedRegWrite reports writes matching any rule in rules to r with zero allocation when r is nil.
@@ -228,7 +228,7 @@ func ReportUnsupportedRegWrite(r UnsupportedReporter, rules []UnsupportedRegRule
 		if (reg-rule.Start)%stride != 0 {
 			continue
 		}
-		if val == rule.IgnoreValue {
+		if slices.Contains(rule.IgnoreValues, val) {
 			return false
 		}
 		var key, detail string

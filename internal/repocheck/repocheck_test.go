@@ -173,6 +173,16 @@ func TestReferenceDocsLinksAndIndex(t *testing.T) {
 		}
 		checkMarkdownRelativeLinks(t, mdPath)
 	}
+
+	rootReadmePath := filepath.Join(root, "README.md")
+	rootReadmeRaw, err := os.ReadFile(rootReadmePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", rootReadmePath, err)
+	}
+	if !strings.Contains(string(rootReadmeRaw), "docs/compatibility.md") {
+		t.Errorf("README.md does not link to docs/compatibility.md")
+	}
+	checkMarkdownRelativeLinks(t, rootReadmePath)
 }
 
 func TestPackageImportDAG(t *testing.T) {

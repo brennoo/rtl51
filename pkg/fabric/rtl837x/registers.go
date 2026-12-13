@@ -205,14 +205,18 @@ type ASIC struct {
 
 var rtl837xUnsupportedRegRules = []soc.UnsupportedRegRule{
 	{
-		Subsystem:   "rtl837x-acl",
-		KeyPrefix:   "acl-rule-",
-		KeyByIndex:  true,
-		Start:       RegACLActCtrl,
-		End:         RegACLActCtrl + 4*63,
-		Stride:      4,
-		IgnoreValue: 0,
-		SkipReg:     RegACLActCtrl + 4*aclRuleLACP,
+		// Ignore 0x00 (disabled) and 0xFF (inferred clear/inactive entry written by both the 96-rule
+		// boot-init sweep in SWTG118AS-v2.0.bin@0x0A896A / @0x0A8987 and runtime rule delete
+		// @0x0A88F9). Trade-off: 0xFF has bit 5 (FWD) set, so suppressing 0xFF globally would also
+		// silence an active non-vendor unmodeled rule that deliberately writes 0x000000FF.
+		Subsystem:    "rtl837x-acl",
+		KeyPrefix:    "acl-rule-",
+		KeyByIndex:   true,
+		Start:        RegACLActCtrl,
+		End:          RegACLActCtrl + 4*63,
+		Stride:       4,
+		IgnoreValues: []uint32{0, 0xFF},
+		SkipReg:      RegACLActCtrl + 4*aclRuleLACP,
 	},
 }
 

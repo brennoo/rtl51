@@ -17,7 +17,7 @@ This matrix is generated from the authoritative descriptors in [`pkg/chip`](../p
 
 | Category | Feature | RTL8372 / RTL8373 | RTL8367C / RTL8370B |
 | :--- | :--- | :--- | :--- |
-| Core | DW8051 4-clock CPU, timers 0-2, extended IRQ | **supported** — 4-clock core, dual DPTR, CKCON, Timers 0-2, INT0-5 | **supported** — 4-clock core, dual DPTR, CKCON, Timers 0-2, INT0-5 |
+| Core | DW8051 4-clock CPU, timers 0-2, extended IRQ | **supported** — 4-clock core, dual DPTR, CKCON, Timers 0-2 (incl. T0 Mode 3), Idle mode, INT0-5 | **supported** — 4-clock core, dual DPTR, CKCON, Timers 0-2 (incl. T0 Mode 3), Idle mode, INT0-5 |
 | Core | PSBANK (0x96) + SFR_BANK_RET (0xBB) code banking | **supported** — 16 KB common + 85 banks (4 MB max) via PSBANK + SFR_BANK_RET | **supported** — 16 KB common + banked code via PSBANK + SFR_BANK_RET |
 | Peripherals | SPI NOR flash controller (0x03/0x0B/0xBB, 0x48/0x4B/0x5A/0x9F) | **supported** — In-memory copy-on-write NOR, 0x4B UID, 0x48 SecReg, 0x5A SFDP, 0x9F JEDEC ID | **supported** — In-memory copy-on-write NOR, 0x4B UID, 0x48 SecReg, 0x5A SFDP, 0x9F JEDEC ID |
 | Peripherals | UART0 serial console (SCON/SBUF) | **supported** — UART0 polling and IRQ-driven TX/RX | **supported** — UART0 polling console (SCON/SBUF) |
