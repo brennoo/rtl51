@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/brennoo/rtl51/pkg/fabric"
+	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
@@ -128,12 +129,16 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 			t.Fatalf("New failed: %v", err)
 		}
 		a := fab.ASIC
+		cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+		a.AttachSFRs(cpu)
 		regs := []uint16{
 			RegTblCtrl, RegTblDataInA, RegTblDataInB, RegTblDataInC,
 			RegL2FlushCtrl, RegStatGet, RegStatReset, RegStatPortReset,
 			RegI2CCtrl, RegI2CRegAddr, RegI2CData, RegRLDPCtrl,
 			RegACLActCtrl, RegACLActCtrl + 4*3, RegACLActCtrl + 4*aclRuleLACP,
-			RegVLANPortPVID, RegMSTPState, RegClkCtrl, RegReset,
+			RegVLANPortPVID, RegMSTPState,
+			RegIntrLinkSts, RegIntrLinkMask, RegIntrGlbCtrl, RegIntrMiscCtrl,
+			RegClkCtrl, RegReset,
 		}
 		for i := 0; i+6 <= len(ops); i += 6 {
 			isWrite := ops[i]&1 != 0
@@ -149,6 +154,10 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 			} else {
 				_ = a.ReadReg(reg)
 			}
+			if ops[i]&4 != 0 {
+				cpu.SetRawSFR(mcs51.SFR_TCON, ops[i+2]&0x01)
+			}
+			a.PumpEX0IRQ(cpu)
 			if a.highestL2Idx < 0 || a.highestL2Idx >= len(a.L2Table) {
 				t.Fatalf("highestL2Idx out of range: %d", a.highestL2Idx)
 			}

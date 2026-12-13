@@ -77,13 +77,17 @@ const (
 	RegL2DataOutA      = regmap.RTL837xL2DataOutA
 	RegL2DataOutB      = regmap.RTL837xL2DataOutB
 	RegL2DataOutC      = regmap.RTL837xL2DataOutC
-	RegClkCtrl         = regmap.RTL837xClkCtrl     // bits 5:4: DW8051 clock selector (0=125MHz, 1=62.5MHz, 2=31.25MHz, 3=20.8MHz)
-	RegSMIPortMask     = regmap.RTL837xSMIPortMask // bitmask of copper PHY ports polled over SMI [PROBE]
-	RegLinksSts        = regmap.RTL837xLinksSts    // bits 9:0 LINK_STS, bits 25:16 MAC_LINK_STS [SDK]
-	RegLinks           = regmap.RTL837xLinks       // speed nibble per port (ports 0..7)
-	RegLinks89         = regmap.RTL837xLinks89     // speed nibble per port (ports 8..9)
-	RegLinksDuplex     = regmap.RTL837xLinksDuplex // bit p: full duplex [assumed]; LACP only runs on set ports [PROBE]
-	RegLinksPause      = regmap.RTL837xLinksPause  // bits 9:0 TX pause status, bits 25:16 RX pause status [PROBE]
+	RegIntrLinkSts     = regmap.RTL837xIntrLinkSts  // bits 9:0: W1C per-port link-change pending status
+	RegIntrLinkMask    = regmap.RTL837xIntrLinkMask // bits 9:0: per-port link-change interrupt enable mask
+	RegIntrGlbCtrl     = regmap.RTL837xIntrGlbCtrl  // bit 1 (0x02): global link-change EX0 enable
+	RegIntrMiscCtrl    = regmap.RTL837xIntrMiscCtrl // misc switchcore interrupt control (init clears/sets bits 20:19)
+	RegClkCtrl         = regmap.RTL837xClkCtrl      // bits 5:4: DW8051 clock selector (0=125MHz, 1=62.5MHz, 2=31.25MHz, 3=20.8MHz)
+	RegSMIPortMask     = regmap.RTL837xSMIPortMask  // bitmask of copper PHY ports polled over SMI [PROBE]
+	RegLinksSts        = regmap.RTL837xLinksSts     // bits 9:0 LINK_STS, bits 25:16 MAC_LINK_STS [SDK]
+	RegLinks           = regmap.RTL837xLinks        // speed nibble per port (ports 0..7)
+	RegLinks89         = regmap.RTL837xLinks89      // speed nibble per port (ports 8..9)
+	RegLinksDuplex     = regmap.RTL837xLinksDuplex  // bit p: full duplex [assumed]; LACP only runs on set ports [PROBE]
+	RegLinksPause      = regmap.RTL837xLinksPause   // bits 9:0 TX pause status, bits 25:16 RX pause status [PROBE]
 	RegNICRXCmd        = regmap.RTL837xNICRXCmd
 	RegNICTXCmd        = regmap.RTL837xNICTXCmd
 	RegNICIntSts       = regmap.RTL837xNICIntSts // bit 1: RXIS (write-1-to-clear) [RP]
@@ -108,6 +112,7 @@ const (
 	ResetChipBit   = regmap.RTL837xResetChipBit // full chip / SoC soft reset (SW_CHIP_RST / RESET_SOC_BIT)
 	ResetNICBit    = regmap.RTL837xResetNICBit  // CPU NIC DMA ring reset (SW_NIC_RST / RESET_NIC_BIT)
 	ClkCtrlDefault = regmap.RTL837xClkCtrlDefault
+	IntrGlbLinkBit = regmap.RTL837xIntrGlbLinkBit
 )
 
 // SystemClockHzFromClkCtrl decodes the DW8051 clock frequency in Hz from RegClkCtrl (0x6040[5:4]).
@@ -187,6 +192,7 @@ type ASIC struct {
 	portAdminDisabled uint16 // bit p set when front chip port p is administratively disabled
 
 	cpu             *mcs51.CPU
+	ex0PrevPending  bool
 	tracer          atomic.Pointer[soc.Tracer]
 	unsupported     soc.UnsupportedReporter
 	cyclesPerSecond atomic.Uint64
@@ -260,6 +266,8 @@ func (a *ASIC) Reset() {
 	a.portAdminDisabled = 0
 	a.initDefaults()
 	a.refreshAllFrontPorts()
+	a.Regs[RegIntrLinkSts] = 0
+	a.ex0PrevPending = false
 }
 
 func (a *ASIC) initDefaults() {
@@ -523,6 +531,7 @@ func (a *ASIC) nextRand32() uint32 {
 
 // WriteReg writes a 32-bit Switchcore register and executes any hardware table/reset state machines.
 func (a *ASIC) WriteReg(reg uint16, val uint32) {
+	prev := a.Regs[reg]
 	a.Regs[reg] = val
 
 	switch reg {
@@ -673,6 +682,9 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 			a.Regs[RegTblCtrl] = val &^ 0x01
 		}
 
+	case RegIntrLinkSts:
+		a.Regs[RegIntrLinkSts] = prev &^ val
+
 	case RegClkCtrl:
 		hz := SystemClockHzFromClkCtrl(val)
 		cps := hz / clocksPerCycle
@@ -697,4 +709,17 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 	if a.OnRegWrite != nil {
 		a.OnRegWrite(reg, val)
 	}
+}
+
+// EX0Pending reports whether an enabled RTL837x port link-change interrupt is asserting int0_n.
+func (a *ASIC) EX0Pending() bool {
+	if (a.Regs[RegIntrGlbCtrl] & IntrGlbLinkBit) == 0 {
+		return false
+	}
+	return (a.Regs[RegIntrLinkSts] & a.Regs[RegIntrLinkMask] & regmap.RTL837xIntrLinkPortMsk) != 0
+}
+
+// PumpEX0IRQ drives cpu's EX0 (TCON.1 / IE0) from EX0Pending and emits TraceIRQ events on transitions.
+func (a *ASIC) PumpEX0IRQ(cpu *mcs51.CPU) {
+	soc.PumpEX0IRQ(cpu, a.EX0Pending(), &a.ex0PrevPending, a.tracer.Load(), "rtl837x-link")
 }

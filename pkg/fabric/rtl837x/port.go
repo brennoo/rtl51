@@ -180,8 +180,14 @@ func (a *ASIC) refreshPortStatus(port uint8) {
 		a.portAdminDisabled |= 1 << port
 	}
 
+	prevUp := (a.Regs[RegLinksSts] & bit) != 0
+	nextUp := a.portAttached[port] && adminEnabled && linkOK
+	if nextUp != prevUp {
+		a.Regs[RegIntrLinkSts] |= bit
+	}
+
 	a.Regs[spdReg] &^= 0xF << shift
-	if a.portAttached[port] && adminEnabled && linkOK {
+	if nextUp {
 		a.Regs[RegLinksSts] |= bit | bit<<16
 		a.Regs[spdReg] |= speed << shift
 		if fullDuplex {
