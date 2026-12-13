@@ -15,7 +15,7 @@ While binary-compatible with standard 8051 object code (flags, arithmetic result
 ### Applicability to RTL837x
 
 - **Confirmed:** RTL837x embeds a 4-clock DW8051 core. Both vendor Keil C51 firmware and open-source SDCC (`RTLPlayground`) firmware program `CKCON` (`0x8E`) and DW8051 4-clock timer/baud dividers.
-- **Confirmed *(for managed images and `RTLPlayground`)*:** Emulated wall-clock timing in `rtl51` uses `SystemClockHz = 125_000_000` (`125 MHz`), giving `CyclesPerSecond = 31_250_000` instruction cycles per second (`32 ns` per instruction cycle). Unmanaged images select `20.8 MHz` via `Reg 0x6040[5:4] = 3`, making fixed `CyclesPerSecond` wall-clock intervals ~6x fast on unmanaged firmware; see [`rtl837x-core-configuration.md`](rtl837x-core-configuration.md#system-clock-and-timebase).
+- **Confirmed *(for managed images, `RTLPlayground`, and unmanaged images via `Reg 0x6040`)*:** Power-on default `Reg 0x6040 = 0x00001101` runs at `SystemClockHz = 125_000_000` (`125 MHz`, `CyclesPerSecond = 31_250_000`). Writes to `Reg 0x6040[5:4]` dynamically update `Fabric.CyclesPerSecond()` via `SystemClockHzFromClkCtrl` / `CyclesPerSecondFromClkCtrl` in [`pkg/fabric/rtl837x/registers.go`](../../pkg/fabric/rtl837x/registers.go) (`20.8 MHz` -> `5,200,000` cycles/s for unmanaged images); see [`rtl837x-core-configuration.md`](rtl837x-core-configuration.md#system-clock-and-timebase).
 
 ### Implementation
 

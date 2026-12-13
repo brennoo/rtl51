@@ -1,6 +1,13 @@
 package rtl837x
 
-import "testing"
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"github.com/brennoo/rtl51/pkg/fabric"
+	"github.com/brennoo/rtl51/pkg/soc"
+)
 
 const (
 	tblExec  = 0x01
@@ -314,5 +321,63 @@ func TestStandaloneASICResetBits(t *testing.T) {
 	if nicResets != 2 || a.VLANTable[2] != 0 || a.MIB[3][MIBTxGoodCnt] != 0 || a.Regs[RegModelNameInfo] != chip8372 {
 		t.Fatalf("standalone ResetChipBit: nicResets=%d vlan=%X mib=%d chip=0x%08X",
 			nicResets, a.VLANTable[2], a.MIB[3][MIBTxGoodCnt], a.Regs[RegModelNameInfo])
+	}
+}
+
+func TestClkCtrlDynamicCyclesPerSecond(t *testing.T) {
+	var traceBuf bytes.Buffer
+	tr := soc.NewTracer(&traceBuf, soc.TraceReg, soc.TraceText)
+	fab, err := New(fabric.Config{ChipID: chip8373, Tracer: tr}, fabric.Callbacks{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a := fab.ASIC
+
+	if a.Regs[RegClkCtrl] != ClkCtrlDefault {
+		t.Fatalf("power-on RegClkCtrl = 0x%08X, want 0x%08X", a.Regs[RegClkCtrl], ClkCtrlDefault)
+	}
+	if got := fab.CyclesPerSecond(); got != 31_250_000 {
+		t.Fatalf("power-on CyclesPerSecond() = %d, want 31250000", got)
+	}
+
+	// Same selector (0 -> 125 MHz) is a no-op for rate-change tracing.
+	a.WriteReg(RegClkCtrl, 0x00001001)
+	if got := fab.CyclesPerSecond(); got != 31_250_000 {
+		t.Fatalf("selector 0 CyclesPerSecond() = %d, want 31250000", got)
+	}
+	if traceBuf.Len() != 0 {
+		t.Fatalf("expected silent no-op write for matching selector, got %q", traceBuf.String())
+	}
+
+	for _, tc := range []struct {
+		name string
+		val  uint32
+		want uint64
+		hz   string
+	}{
+		{"62.5MHz", 0x00001011, 15_625_000, "62500000Hz"},
+		{"31.25MHz", 0x00001021, 7_812_500, "31250000Hz"},
+		{"20.8MHz", 0x00001031, 5_200_000, "20800000Hz"},
+		{"125MHz", 0x00001101, 31_250_000, "125000000Hz"},
+	} {
+		traceBuf.Reset()
+		a.WriteReg(RegClkCtrl, tc.val)
+		if got := fab.CyclesPerSecond(); got != tc.want {
+			t.Fatalf("%s: CyclesPerSecond() = %d, want %d", tc.name, got, tc.want)
+		}
+		if a.ReadReg(RegClkCtrl) != tc.val {
+			t.Fatalf("%s: ReadReg(0x6040) = 0x%08X, want 0x%08X", tc.name, a.ReadReg(RegClkCtrl), tc.val)
+		}
+		out := traceBuf.String()
+		if !strings.Contains(out, "rtl837x-clk") || !strings.Contains(out, tc.hz) {
+			t.Fatalf("%s: trace output %q missing rtl837x-clk / %s", tc.name, out, tc.hz)
+		}
+	}
+
+	// Reset restores power-on ClkCtrlDefault and 125 MHz cycle rate.
+	a.WriteReg(RegClkCtrl, 0x00001031)
+	fab.Reset()
+	if a.Regs[RegClkCtrl] != ClkCtrlDefault || fab.CyclesPerSecond() != 31_250_000 {
+		t.Fatalf("after Reset: RegClkCtrl=0x%08X CyclesPerSecond=%d", a.Regs[RegClkCtrl], fab.CyclesPerSecond())
 	}
 }

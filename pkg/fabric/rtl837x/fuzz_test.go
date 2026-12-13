@@ -133,7 +133,7 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 			RegL2FlushCtrl, RegStatGet, RegStatReset, RegStatPortReset,
 			RegI2CCtrl, RegI2CRegAddr, RegI2CData, RegRLDPCtrl,
 			RegACLActCtrl, RegACLActCtrl + 4*3, RegACLActCtrl + 4*aclRuleLACP,
-			RegVLANPortPVID, RegMSTPState, RegReset,
+			RegVLANPortPVID, RegMSTPState, RegClkCtrl, RegReset,
 		}
 		for i := 0; i+6 <= len(ops); i += 6 {
 			isWrite := ops[i]&1 != 0
@@ -151,6 +151,9 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 			}
 			if a.highestL2Idx < 0 || a.highestL2Idx >= len(a.L2Table) {
 				t.Fatalf("highestL2Idx out of range: %d", a.highestL2Idx)
+			}
+			if a.CyclesPerSecond() == 0 {
+				t.Fatal("CyclesPerSecond() == 0")
 			}
 		}
 	})

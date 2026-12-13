@@ -13,7 +13,7 @@ var specRTL837x = Spec{
 		FeatureSPIFlash:      {Status: StatusSupported, Notes: "In-memory copy-on-write NOR, 0x4B UID, 0x48 SecReg, 0x5A SFDP, 0x9F JEDEC ID"},
 		FeatureUART:          {Status: StatusSupported, Notes: "UART0 polling and IRQ-driven TX/RX"},
 		FeatureRegBus:        {Status: StatusSupported, Notes: "32-bit switchcore + SDS (0x93/0x94) + SMI (0xC2..0xC5)"},
-		FeatureDynamicClock:  {Status: StatusUnsupported, Notes: "Fixed at 125 MHz; Reg 0x6040 clock divider not yet modeled"},
+		FeatureDynamicClock:  {Status: StatusSupported, Notes: "Reg 0x6040[5:4] clock divider (125 / 62.5 / 31.25 / 20.8 MHz)"},
 		FeaturePortLinkIRQ:   {Status: StatusUnsupported, Notes: "Reg 0x5F84/0x5F34 EX0 (int0_n) link IRQ not yet modeled"},
 		FeatureNICDMA:        {Status: StatusSupported, Notes: "0x2800 RX / 0x1000 TX rings, 0x8899 v4 tags, checksum offload, EX1"},
 		FeaturePHYMDIO:       {Status: StatusSupported, Notes: "Clause 45 copper PHY + SerDes indirect/direct pages"},

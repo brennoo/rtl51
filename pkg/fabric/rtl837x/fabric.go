@@ -107,9 +107,9 @@ func (f *Fabric) PumpIRQ(cpu *mcs51.CPU) {
 	f.NIC.PumpIRQ(cpu)
 }
 
-// CyclesPerSecond returns the current DW8051 instruction clock rate for this silicon.
+// CyclesPerSecond returns the current DW8051 instruction clock rate derived from RegClkCtrl (0x6040).
 func (f *Fabric) CyclesPerSecond() uint64 {
-	return CyclesPerSecond
+	return f.ASIC.CyclesPerSecond()
 }
 
 // SecondTick runs L2 aging and RLDP loop-detection timers at each 1 Hz emulated-second boundary.
