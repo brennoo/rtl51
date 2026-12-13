@@ -21,6 +21,8 @@ const (
 	RTL8367RegRMALLDPEn              uint16 = 0x0833
 	RTL8367RegPortIsolationBase      uint16 = 0x08A2
 	RTL8367RegPortSecurityCtrl       uint16 = 0x08C8
+	RTL8367RegPortTrunkCtrl          uint16 = 0x08CF
+	RTL8367RegPortTrunkGroupMask     uint16 = 0x08D0
 	RTL8367RegMSTI0Ctrl0             uint16 = 0x0A00
 	RTL8367RegMSTI0Ctrl1             uint16 = 0x0A01
 	RTL8367RegLUTPort0LearnLimit     uint16 = 0x0A20
@@ -149,6 +151,9 @@ const (
 	RTL8367RMATrapDefault     uint16 = 1 << RTL8367RMAOpShift
 	RTL8367MSTI0Ctrl0Default  uint16 = 0xFFFF
 	RTL8367MSTI0Ctrl1Default  uint16 = 0x003F
+
+	RTL8367PortTrunkHashMask  uint16 = 0x007F
+	RTL8367PortTrunkMaxGroups        = 3
 
 	RTL8367CPUCtrlTagRXByteCountBit uint16 = 1 << 7
 

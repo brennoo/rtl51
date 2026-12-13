@@ -2,6 +2,7 @@ package fabricconf
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"testing"
 
 	"github.com/brennoo/rtl51/pkg/chip"
@@ -40,6 +41,7 @@ type Target struct {
 	SetPortLearnLimit func(f fabric.Fabric, port uint8, limit uint16, dropOnOver bool)
 	SetPortSTPState   func(f fabric.Fabric, port uint8, state fabric.STPState)
 	SetRMAAction      func(f fabric.Fabric, index uint8, action fabric.RMAAction)
+	SetLAGGroup       func(f fabric.Fabric, group uint8, memberMask uint16, hashSel uint8)
 }
 
 // Run executes the cross-family L2 fabric conformance suite against target.
@@ -573,6 +575,89 @@ func Run(t *testing.T, target Target) {
 			target.SetRMAAction(f, 0x03, fabric.RMAForwardNoCPU)
 			if got := egressPortMask(f.Ingress(target.PortA, frame)); got != frontFlood {
 				t.Fatalf("RMAForwardNoCPU egress = %#x, want %#x", got, frontFlood)
+			}
+		})
+
+		t.Run("StaticLAGAndLACPTrap", func(t *testing.T) {
+			if target.SetLAGGroup == nil || target.SetRMAAction == nil {
+				t.Skip("SetLAGGroup or SetRMAAction hook not provided")
+			}
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			cpuMask := uint16(1) << target.Model.CPUPort
+			lagMask := uint16(1<<target.PortA) | uint16(1<<target.PortB)
+			mbr := lagMask | uint16(1<<target.PortC) | cpuMask
+			target.ConfigureVLAN(f, 1, mbr, mbr)
+			target.SetPortVLAN(f, target.PortA, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortC, 1, fabric.AcceptAll, true)
+
+			target.SetLAGGroup(f, 0, lagMask, fabric.LAGHashSMAC)
+
+			// Flood from external PortC hits one LAG member + CPU; flood from member PortA skips LAG.
+			if got := egressPortMask(f.Ingress(target.PortC, makeFrame(bcast, macA, 0x0806))); bits.OnesCount16(got&lagMask) != 1 || got&cpuMask == 0 {
+				t.Fatalf("flood into LAG from PortC = %#x, want 1 LAG member + CPU", got)
+			}
+			if got := egressPortMask(f.Ingress(target.PortA, makeFrame(bcast, macB, 0x0806))); got&lagMask != 0 {
+				t.Fatalf("flood from LAG member PortA looped back into LAG: %#x", got)
+			}
+			if gotPort, ok := target.LookupMAC(f, macB, 1); !ok || gotPort != target.PortA {
+				t.Fatalf("macB learned port = (%d, %v), want (%d, true)", gotPort, ok, target.PortA)
+			}
+
+			// Seeing macB again on sibling member PortB keeps it pinned on PortA (no flapping).
+			f.Ingress(target.PortB, makeFrame(bcast, macB, 0x0806))
+			if gotPort, ok := target.LookupMAC(f, macB, 1); !ok || gotPort != target.PortA {
+				t.Fatalf("macB moved within LAG to port %d, want %d", gotPort, target.PortA)
+			}
+			if out := f.Ingress(target.PortB, makeFrame(macB, macC, 0x0800)); len(out) != 0 {
+				t.Fatalf("unicast between LAG members should drop, got %+v", out)
+			}
+
+			// Deterministic SMAC hashing spreads across both LAG members.
+			var used uint16
+			for i := range uint8(32) {
+				pkt := makeFrame(macB, [6]byte{0x02, 0, 0, 0, 1, i}, 0x0800)
+				got := egressPortMask(f.Ingress(target.PortC, pkt))
+				if bits.OnesCount16(got) != 1 || got&lagMask == 0 {
+					t.Fatalf("unicast to LAG = %#x, want 1 member of %#x", got, lagMask)
+				}
+				if again := egressPortMask(f.Ingress(target.PortC, pkt)); again != got {
+					t.Fatalf("LAG hash not deterministic: %#x vs %#x", got, again)
+				}
+				used |= got
+			}
+			if used != lagMask {
+				t.Fatalf("32 SMACs covered %#x, want %#x", used, lagMask)
+			}
+
+			// Failover on member detach and admin-disable.
+			f.SetPortAttached(target.PortA, false)
+			for i := range uint8(16) {
+				if got := egressPortMask(f.Ingress(target.PortC, makeFrame(macB, [6]byte{0x02, 0, 0, 0, 1, i}, 0x0800))); got != 1<<target.PortB {
+					t.Fatalf("detach failover = %#x, want PortB %#x", got, 1<<target.PortB)
+				}
+			}
+			f.SetPortAttached(target.PortA, true)
+			target.SetPortAdmin(f, target.PortB, false)
+			for i := range uint8(16) {
+				if got := egressPortMask(f.Ingress(target.PortC, makeFrame(macB, [6]byte{0x02, 0, 0, 0, 1, i}, 0x0800))); got != 1<<target.PortA {
+					t.Fatalf("admin-disable failover = %#x, want PortA %#x", got, 1<<target.PortA)
+				}
+			}
+			target.SetPortAdmin(f, target.PortB, true)
+
+			// LACP trap + ALLOW=0 CPU TX to both physical LAG members.
+			lacpFrame := makeFrame([6]byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x02}, macA, 0x8809)
+			target.SetRMAAction(f, 0x02, fabric.RMATrap)
+			if got := egressPortMask(f.Ingress(target.PortA, lacpFrame)); got != cpuMask {
+				t.Fatalf("LACP trap egress = %#x, want CPU %#x", got, cpuMask)
+			}
+			if got := egressPortMask(f.CPUTX(lacpFrame, soc.CPUTag{Allow: false, PortMask: lagMask}, true)); got != lagMask {
+				t.Fatalf("CPUTX ALLOW=0 LACP egress = %#x, want %#x", got, lagMask)
 			}
 		})
 	})

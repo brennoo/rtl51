@@ -62,6 +62,8 @@ const (
 	RegRMALLDPEn              = regmap.RTL8367RegRMALLDPEn
 	RegPortIsolationBase      = regmap.RTL8367RegPortIsolationBase
 	RegPortSecurityCtrl       = regmap.RTL8367RegPortSecurityCtrl
+	RegPortTrunkCtrl          = regmap.RTL8367RegPortTrunkCtrl
+	RegPortTrunkGroupMask     = regmap.RTL8367RegPortTrunkGroupMask
 	RegMSTI0Ctrl0             = regmap.RTL8367RegMSTI0Ctrl0
 	RegMSTI0Ctrl1             = regmap.RTL8367RegMSTI0Ctrl1
 	RegLUTPort0LearnLimit     = regmap.RTL8367RegLUTPort0LearnLimit
