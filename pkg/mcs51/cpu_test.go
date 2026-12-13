@@ -1082,3 +1082,492 @@ func TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority(t *testing.T) {
 		t.Fatalf("IRAM[0x22]=0x%02X, IRAM[0x21]=0x%02X; want 0x55, 0xAA", cpu.IRAM[0x22], cpu.IRAM[0x21])
 	}
 }
+
+func TestTimer0Mode3AndTimer1Coexistence(t *testing.T) {
+	// Timer 0 in Mode 3 splits TL0 (TR0->TF0) and TH0 (TR1->TF1), while Timer 1 runs in its own
+	// TMOD[5:4] mode (0/1/2) without gating on TR1 and without setting TF1.
+	t.Run("mode2_free_run_when_TR1_clear", func(t *testing.T) {
+		cpu := newFlatCPU(nil)
+		cpu.WriteDirect(SFR_CKCON, 0x19) // T0M=1, T1M=1 (1 tick/cycle)
+		cpu.WriteDirect(SFR_TMOD, 0x23)  // T1=Mode 2 (8-bit auto-reload), T0=Mode 3
+		cpu.WriteDirect(SFR_TH1, 0xF0)
+		cpu.WriteDirect(SFR_TL1, 0xFE)
+		cpu.WriteDirect(SFR_TL0, 0xFC)
+		cpu.WriteDirect(SFR_TH0, 0xFD)
+		cpu.WriteDirect(SFR_TCON, 0x00) // TR0=0, TR1=0
+
+		cpu.StepTimersAndInterrupts(4)
+		// TL1 overflows (0xFE + 4 = 0x102 -> reload 0xF0 + 2 = 0xF2), without setting TF1.
+		if got := cpu.ReadDirect(SFR_TL1); got != 0xF2 {
+			t.Fatalf("TL1 in T0 Mode 3 (TR1=0) = 0x%02X, want 0xF2", got)
+		}
+		if tcon := cpu.ReadDirect(SFR_TCON); tcon != 0 {
+			t.Fatalf("TCON = 0x%02X, want 0x00 (TF1 must stay 0)", tcon)
+		}
+		if cpu.ReadDirect(SFR_TL0) != 0xFC || cpu.ReadDirect(SFR_TH0) != 0xFD {
+			t.Fatalf("TL0/TH0 changed while TR0=TR1=0: TL0=0x%02X TH0=0x%02X", cpu.ReadDirect(SFR_TL0), cpu.ReadDirect(SFR_TH0))
+		}
+
+		// Enabling TR0 advances TL0 and sets TF0; TH0 stays stopped while TR1=0.
+		cpu.WriteDirect(SFR_TCON, 1<<4) // TR0=1
+		cpu.StepTimersAndInterrupts(5)
+		if cpu.ReadDirect(SFR_TL0) != 0x01 || cpu.ReadDirect(SFR_TH0) != 0xFD {
+			t.Fatalf("TL0/TH0 after TR0=1: TL0=0x%02X TH0=0x%02X", cpu.ReadDirect(SFR_TL0), cpu.ReadDirect(SFR_TH0))
+		}
+		if tcon := cpu.ReadDirect(SFR_TCON); tcon&(1<<5) == 0 || tcon&(1<<7) != 0 {
+			t.Fatalf("TCON after TL0 overflow = 0x%02X, want TF0=1 TF1=0", tcon)
+		}
+
+		// Enabling TR1 advances TH0 and sets TF1 on overflow.
+		cpu.WriteDirect(SFR_TCON, 1<<6) // TR1=1, TF0=0
+		cpu.StepTimersAndInterrupts(3)
+		if cpu.ReadDirect(SFR_TH0) != 0x00 || cpu.ReadDirect(SFR_TCON)&(1<<7) == 0 {
+			t.Fatalf("TH0=0x%02X TCON=0x%02X, want TH0=0x00 TF1=1", cpu.ReadDirect(SFR_TH0), cpu.ReadDirect(SFR_TCON))
+		}
+	})
+
+	t.Run("mode0_and_mode1_run_mode3_and_CT1_halt", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			tmod    byte
+			initTH1 byte
+			initTL1 byte
+			ticks   uint32
+			wantTH1 byte
+			wantTL1 byte
+		}{
+			{"mode0_runs", 0x03, 0xFF, 0x1F, 2, 0x00, 0x01},
+			{"mode1_runs", 0x13, 0xFF, 0xFF, 2, 0x00, 0x01},
+			{"mode3_halts", 0x33, 0x12, 0x34, 5, 0x12, 0x34},
+			{"ct1_halts", 0x63, 0x12, 0x34, 5, 0x12, 0x34},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cpu := newFlatCPU(nil)
+				cpu.WriteDirect(SFR_CKCON, 0x19) // T1M=1
+				cpu.WriteDirect(SFR_TMOD, tc.tmod)
+				cpu.WriteDirect(SFR_TH1, tc.initTH1)
+				cpu.WriteDirect(SFR_TL1, tc.initTL1)
+				cpu.WriteDirect(SFR_TCON, 0x00) // TR1=0
+				cpu.StepTimersAndInterrupts(tc.ticks)
+				if cpu.ReadDirect(SFR_TH1) != tc.wantTH1 || cpu.ReadDirect(SFR_TL1) != tc.wantTL1 {
+					t.Fatalf("TH1:TL1 = 0x%02X:%02X, want 0x%02X:%02X",
+						cpu.ReadDirect(SFR_TH1), cpu.ReadDirect(SFR_TL1), tc.wantTH1, tc.wantTL1)
+				}
+				if cpu.ReadDirect(SFR_TCON)&(1<<7) != 0 {
+					t.Fatalf("TF1 set while Timer 0 in Mode 3: TCON=0x%02X", cpu.ReadDirect(SFR_TCON))
+				}
+			})
+		}
+	})
+}
+
+func TestTimerMode2BoundaryReloadsAndRolloverEdges(t *testing.T) {
+	// 1. Mode 2 THn = 0x00 (period 256) and THn = 0xFF (period 1) for both Timer 0 and Timer 1.
+	for _, timer := range []int{0, 1} {
+		tmod, tlReg, thReg, trBit, tfBit, tconM := byte(0x02), SFR_TL0, SFR_TH0, byte(1<<4), byte(1<<5), byte(1<<3)
+		if timer == 1 {
+			tmod, tlReg, thReg, trBit, tfBit, tconM = 0x20, SFR_TL1, SFR_TH1, 1<<6, 1<<7, 1<<4
+		}
+
+		// THn = 0x00: 255 ticks from 0x00 reaches 0xFF without overflow; 1 more overflows to 0x00 and sets TFn.
+		cpu := newFlatCPU(nil)
+		cpu.WriteDirect(SFR_CKCON, tconM)
+		cpu.WriteDirect(SFR_TMOD, tmod)
+		cpu.WriteDirect(thReg, 0x00)
+		cpu.WriteDirect(tlReg, 0x00)
+		cpu.WriteDirect(SFR_TCON, trBit)
+		cpu.StepTimersAndInterrupts(255)
+		if cpu.ReadDirect(tlReg) != 0xFF || cpu.ReadDirect(SFR_TCON)&tfBit != 0 {
+			t.Fatalf("timer %d TH=0x00 @255 ticks: TL=0x%02X TCON=0x%02X", timer, cpu.ReadDirect(tlReg), cpu.ReadDirect(SFR_TCON))
+		}
+		cpu.StepTimersAndInterrupts(1)
+		if cpu.ReadDirect(tlReg) != 0x00 || cpu.ReadDirect(SFR_TCON)&tfBit == 0 {
+			t.Fatalf("timer %d TH=0x00 @256 ticks: TL=0x%02X TCON=0x%02X", timer, cpu.ReadDirect(tlReg), cpu.ReadDirect(SFR_TCON))
+		}
+
+		// THn = 0xFF: every tick overflows and reloads 0xFF.
+		cpu.WriteDirect(SFR_TCON, 0)
+		cpu.WriteDirect(thReg, 0xFF)
+		cpu.WriteDirect(tlReg, 0xFF)
+		cpu.WriteDirect(SFR_TCON, trBit)
+		for tick := range 3 {
+			cpu.StepTimersAndInterrupts(1)
+			if cpu.ReadDirect(tlReg) != 0xFF || cpu.ReadDirect(SFR_TCON)&tfBit == 0 {
+				t.Fatalf("timer %d TH=0xFF tick %d: TL=0x%02X TCON=0x%02X", timer, tick, cpu.ReadDirect(tlReg), cpu.ReadDirect(SFR_TCON))
+			}
+			cpu.WriteDirect(SFR_TCON, trBit) // clear TFn
+		}
+	}
+
+	// 2. Mode 0 (0x1FFE -> 0x1FFF -> 0x0000) and Mode 1 (0xFFFE -> 0xFFFF -> 0x0000) rollover edges.
+	for _, tc := range []struct {
+		name           string
+		tmod           byte
+		thReg, tlReg   byte
+		ckconM         byte
+		trBit, tfBit   byte
+		initTH, initTL byte
+		edgeTH, edgeTL byte
+		wrapTH, wrapTL byte
+	}{
+		{"T0_mode0", 0x00, SFR_TH0, SFR_TL0, 1 << 3, 1 << 4, 1 << 5, 0xFF, 0x1E, 0xFF, 0x1F, 0x00, 0x00},
+		{"T1_mode0", 0x00, SFR_TH1, SFR_TL1, 1 << 4, 1 << 6, 1 << 7, 0xFF, 0x1E, 0xFF, 0x1F, 0x00, 0x00},
+		{"T0_mode1", 0x01, SFR_TH0, SFR_TL0, 1 << 3, 1 << 4, 1 << 5, 0xFF, 0xFE, 0xFF, 0xFF, 0x00, 0x00},
+		{"T1_mode1", 0x10, SFR_TH1, SFR_TL1, 1 << 4, 1 << 6, 1 << 7, 0xFF, 0xFE, 0xFF, 0xFF, 0x00, 0x00},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cpu := newFlatCPU(nil)
+			cpu.WriteDirect(SFR_CKCON, tc.ckconM)
+			cpu.WriteDirect(SFR_TMOD, tc.tmod)
+			cpu.WriteDirect(tc.thReg, tc.initTH)
+			cpu.WriteDirect(tc.tlReg, tc.initTL)
+			cpu.WriteDirect(SFR_TCON, tc.trBit)
+
+			cpu.StepTimersAndInterrupts(1)
+			if cpu.ReadDirect(tc.thReg) != tc.edgeTH || cpu.ReadDirect(tc.tlReg) != tc.edgeTL || cpu.ReadDirect(SFR_TCON)&tc.tfBit != 0 {
+				t.Fatalf("before rollover: TH=0x%02X TL=0x%02X TCON=0x%02X",
+					cpu.ReadDirect(tc.thReg), cpu.ReadDirect(tc.tlReg), cpu.ReadDirect(SFR_TCON))
+			}
+			cpu.StepTimersAndInterrupts(1)
+			if cpu.ReadDirect(tc.thReg) != tc.wrapTH || cpu.ReadDirect(tc.tlReg) != tc.wrapTL || cpu.ReadDirect(SFR_TCON)&tc.tfBit == 0 {
+				t.Fatalf("at rollover: TH=0x%02X TL=0x%02X TCON=0x%02X",
+					cpu.ReadDirect(tc.thReg), cpu.ReadDirect(tc.tlReg), cpu.ReadDirect(SFR_TCON))
+			}
+		})
+	}
+
+	// 3. clk/12 prescaler phase continuity across 1-cycle + 2-cycle instructions (1 + 2 = 3 -> 1 tick).
+	cpu := newFlatCPU([]byte{
+		0x00,       // NOP (1 cycle)
+		0x74, 0x00, // MOV A, #0x00 (2 cycles)
+	})
+	cpu.WriteDirect(SFR_CKCON, 0x01) // T0M=0 -> clk/12
+	cpu.WriteDirect(SFR_TMOD, 0x01)
+	cpu.WriteDirect(SFR_TCON, 1<<4) // TR0=1
+	cpu.Step()                      // 1 cycle -> TL0 still 0
+	if got := cpu.ReadDirect(SFR_TL0); got != 0 {
+		t.Fatalf("TL0 after 1 clk/12 cycle = %d, want 0", got)
+	}
+	cpu.Step() // +2 cycles = 3 -> TL0 = 1
+	if got := cpu.ReadDirect(SFR_TL0); got != 1 {
+		t.Fatalf("TL0 after 1+2 clk/12 cycles = %d, want 1", got)
+	}
+}
+
+func TestSFRResetDefaultsAndHardwiredBits(t *testing.T) {
+	cpu := newFlatCPU([]byte{
+		0x75, SFR_PCON, 0x00, // MOV PCON, #0x00 -> bits 5:4 hardwired 1 (0x30)
+		0x75, SFR_EXIF, 0xF7, // MOV EXIF, #0xF7 -> bit 3=1, bits 2:0=0 -> 0xF8
+		0x75, SFR_IP, 0x00, // MOV IP, #0x00 -> bit 7=1 (0x80)
+		0x75, SFR_EICON, 0xFF, // MOV EICON, #0xFF -> bit 6=1, bits 2:0=0 -> 0xF8
+		0x75, SFR_EICON, 0x00, // MOV EICON, #0x00 -> 0x40
+		0x75, SFR_EIE, 0x00, // MOV EIE, #0x00 -> bits 7:5=1 (0xE0)
+		0x75, SFR_EIP, 0x00, // MOV EIP, #0x00 -> bits 7:5=1 (0xE0)
+		0x75, SFR_SPC_FNC, 0xFF, // MOV SPC_FNC, #0xFF -> bits 7:1=0 (0x01)
+		0x75, SFR_DPS, 0xFF, // MOV DPS, #0xFF -> 0x01
+		0x05, SFR_DPS, // INC DPS -> 0x02 & 1 = 0x00
+	})
+	var calls int
+	cpu.OnUnsupported = func(string, string) { calls++ }
+
+	// Mutate registers before calling Reset().
+	cpu.SetRawSFR(SFR_PCON, 0xFF)
+	cpu.SetRawSFR(SFR_EXIF, 0xFF)
+	cpu.SetRawSFR(SFR_IP, 0x01)
+	cpu.SetRawSFR(SFR_EICON, 0x00)
+	cpu.SetRawSFR(SFR_EIE, 0x1F)
+	cpu.SetRawSFR(SFR_EIP, 0x1F)
+	cpu.SetRawSFR(SFR_DPS, 0xFF)
+	cpu.SetRawSFR(SFR_SPC_FNC, 0xFF)
+	cpu.SetRawSFR(SFR_PSBANK, 0x07)
+	cpu.SetRawSFR(SFR_SP, 0x55)
+	cpu.SetRawSFR(SFR_CKCON, 0x3F)
+	cpu.Reset()
+
+	if cpu.OnUnsupported == nil {
+		t.Fatal("Reset cleared OnUnsupported callback")
+	}
+	for _, tc := range []struct {
+		addr byte
+		want byte
+		name string
+	}{
+		{SFR_SP, 0x07, "SP"},
+		{SFR_CKCON, 0x01, "CKCON"},
+		{SFR_PSBANK, 0x01, "PSBANK"},
+		{SFR_P0, 0xFF, "P0"},
+		{SFR_P1, 0xFF, "P1"},
+		{SFR_P2, 0xFF, "P2"},
+		{SFR_P3, 0xFF, "P3"},
+		{SFR_PCON, 0x30, "PCON"},
+		{SFR_EXIF, 0x08, "EXIF"},
+		{SFR_IP, 0x80, "IP"},
+		{SFR_EICON, 0x40, "EICON"},
+		{SFR_EIE, 0xE0, "EIE"},
+		{SFR_EIP, 0xE0, "EIP"},
+		{SFR_DPS, 0x00, "DPS"},
+		{SFR_SPC_FNC, 0x00, "SPC_FNC"},
+	} {
+		if got := cpu.ReadDirect(tc.addr); got != tc.want {
+			t.Fatalf("%s reset = 0x%02X, want 0x%02X", tc.name, got, tc.want)
+		}
+	}
+
+	checks := []struct {
+		addr byte
+		want byte
+		name string
+	}{
+		{SFR_PCON, 0x30, "PCON=0x00"},
+		{SFR_EXIF, 0xF8, "EXIF=0xF7"},
+		{SFR_IP, 0x80, "IP=0x00"},
+		{SFR_EICON, 0xF8, "EICON=0xFF"},
+		{SFR_EICON, 0x40, "EICON=0x00"},
+		{SFR_EIE, 0xE0, "EIE=0x00"},
+		{SFR_EIP, 0xE0, "EIP=0x00"},
+		{SFR_SPC_FNC, 0x01, "SPC_FNC=0xFF"},
+		{SFR_DPS, 0x01, "DPS=0xFF"},
+		{SFR_DPS, 0x00, "INC DPS"},
+	}
+	for _, c := range checks {
+		cpu.Step()
+		if got := cpu.ReadDirect(c.addr); got != c.want {
+			t.Fatalf("%s -> ReadDirect = 0x%02X, want 0x%02X", c.name, got, c.want)
+		}
+	}
+	if calls != 2 { // SPC_FNC=0xFF and EICON=0xFF
+		t.Fatalf("OnUnsupported calls = %d, want 2", calls)
+	}
+}
+
+func TestNaturalAndEqualPriorityInterruptArbitration(t *testing.T) {
+	// 1. Natural priority order when all equal-priority sources are pending simultaneously:
+	// EX0 > ET0 > EX1 > ET1 > ES0 > ET2 > INT2 > INT3 > INT4 > INT5.
+	order := []struct {
+		vec   uint16
+		clear func(c *CPU)
+	}{
+		{VecExt0, func(c *CPU) { c.WriteDirect(SFR_IE, c.ReadDirect(SFR_IE)&^0x01) }},
+		{VecTimer0, func(c *CPU) { c.WriteDirect(SFR_IE, c.ReadDirect(SFR_IE)&^0x02) }},
+		{VecExt1, func(c *CPU) { c.WriteDirect(SFR_IE, c.ReadDirect(SFR_IE)&^0x04) }},
+		{VecTimer1, func(c *CPU) { c.WriteDirect(SFR_IE, c.ReadDirect(SFR_IE)&^0x08) }},
+		{VecSerial, func(c *CPU) { c.WriteDirect(SFR_SCON, 0); c.WriteDirect(SFR_IE, c.ReadDirect(SFR_IE)&^0x10) }},
+		{VecTimer2, func(c *CPU) { c.WriteDirect(SFR_T2CON, 0); c.WriteDirect(SFR_IE, c.ReadDirect(SFR_IE)&^0x20) }},
+		{VecExt2, func(c *CPU) { c.WriteDirect(SFR_EXIF, c.ReadDirect(SFR_EXIF)&^0x10) }},
+		{VecExt2 + 8, func(c *CPU) { c.WriteDirect(SFR_EXIF, c.ReadDirect(SFR_EXIF)&^0x20) }},
+		{VecExt2 + 16, func(c *CPU) { c.WriteDirect(SFR_EXIF, c.ReadDirect(SFR_EXIF)&^0x40) }},
+		{VecExt2 + 24, func(c *CPU) { c.WriteDirect(SFR_EXIF, c.ReadDirect(SFR_EXIF)&^0x80) }},
+	}
+
+	rom := make([]byte, 0x200)
+	for i := range rom {
+		rom[i] = 0x32 // RETI at every vector so irqActiveMask clears cleanly if needed
+	}
+	cpu := newFlatCPU(rom)
+	cpu.SetRawSFR(SFR_TCON, 0xAA) // IE0, TF0, IE1, TF1 all set
+	cpu.SetRawSFR(SFR_SCON, 0x01) // RI set
+	cpu.SetRawSFR(SFR_T2CON, 0x80)
+	cpu.WriteDirect(SFR_EXIF, 0xF0)
+	cpu.WriteDirect(SFR_EIE, 0x0F)
+	cpu.WriteDirect(SFR_IE, 0xBF) // EA + ET2 + ES0 + ET1 + EX1 + ET0 + EX0
+
+	for i, step := range order {
+		cpu.irqActiveMask = 0
+		cpu.irqInhibit = false
+		cpu.checkInterrupts()
+		if cpu.PC != step.vec {
+			t.Fatalf("natural priority #%d: PC = 0x%04X, want 0x%04X", i, cpu.PC, step.vec)
+		}
+		step.clear(cpu)
+	}
+
+	// 2. Higher natural priority at equal priority level does NOT preempt active Low ISR until RETI + 1 instr.
+	rom2 := make([]byte, 0x100)
+	copy(rom2[0x00:], []byte{0x80, 0xFE})                // 0x0000: SJMP $
+	copy(rom2[VecExt0:], []byte{0x75, 0x30, 0xAA, 0x32}) // EX0: MOV 0x30, #0xAA; RETI
+	copy(rom2[VecTimer1:], []byte{
+		0x00, // NOP inside Low ET1 ISR
+		0x32, // RETI
+	})
+	cpu2 := newFlatCPU(rom2)
+	cpu2.WriteDirect(SFR_IE, 0x89) // EA=1, ET1=1, EX0=1 (both Low priority)
+	cpu2.SetRawSFR(SFR_TCON, 1<<7) // TF1=1 -> vector to ET1
+	cpu2.Step()
+	if cpu2.PC != VecTimer1 {
+		t.Fatalf("PC = 0x%04X, want VecTimer1", cpu2.PC)
+	}
+	// Assert higher-natural-priority EX0 while ET1 is active.
+	cpu2.SetRawSFR(SFR_TCON, 1<<1)
+	cpu2.Step() // NOP in ET1: EX0 must not preempt
+	if cpu2.PC != VecTimer1+1 {
+		t.Fatalf("EX0 preempted equal-priority ET1: PC = 0x%04X", cpu2.PC)
+	}
+	cpu2.Step() // RETI -> returns to 0x0000 with 1-instruction hold-off
+	if cpu2.PC != 0x0000 {
+		t.Fatalf("after RETI PC = 0x%04X, want 0x0000 before EX0 vectors", cpu2.PC)
+	}
+	cpu2.Step() // executes 1 instruction (SJMP $) after RETI, then EX0 vectors
+	if cpu2.PC != VecExt0 {
+		t.Fatalf("after post-RETI instruction PC = 0x%04X, want VecExt0", cpu2.PC)
+	}
+
+	// 3. Disabled pending flag does NOT clear PCON.0 (Idle Mode) under either ET0=0 (with EA=1) or EA=0 (with ET0=1).
+	for _, tc := range []struct {
+		name string
+		ie   byte
+	}{
+		{"et0_masked", 0x80}, // EA=1, ET0=0
+		{"ea_masked", 0x02},  // EA=0, ET0=1
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idleROM := []byte{
+				0x43, SFR_PCON, 0x01, // ORL PCON, #0x01
+				0x00,
+			}
+			cpuIdle := newFlatCPU(idleROM)
+			cpuIdle.WriteDirect(SFR_IE, tc.ie)
+			cpuIdle.SetRawSFR(SFR_TCON, 1<<5) // TF0=1 pending, masked
+			cpuIdle.Step()                    // ORL PCON, #0x01
+			cpuIdle.Step()
+			if cpuIdle.ReadDirect(SFR_PCON)&0x01 == 0 || cpuIdle.PC != 0x0003 {
+				t.Fatalf("masked TF0 woke Idle Mode: PCON=0x%02X PC=0x%04X", cpuIdle.ReadDirect(SFR_PCON), cpuIdle.PC)
+			}
+		})
+	}
+
+	// 4. 1-instruction hold-off on writes to IP, EIE, and EIP.
+	for _, tc := range []struct {
+		name string
+		code []byte
+		prep func(c *CPU)
+		want uint16
+	}{
+		{
+			name: "write_EIE_holdoff",
+			code: []byte{0x75, SFR_EIE, 0x01, 0x00, 0x80, 0xFE},
+			prep: func(c *CPU) {
+				c.WriteDirect(SFR_IE, 0x80)
+				c.WriteDirect(SFR_EXIF, 0x10)
+			},
+			want: VecExt2,
+		},
+		{
+			name: "write_EIP_holdoff",
+			code: []byte{0x75, SFR_EIP, 0x01, 0x00, 0x80, 0xFE},
+			prep: func(c *CPU) {
+				c.WriteDirect(SFR_IE, 0x80)
+				c.WriteDirect(SFR_EIE, 0x01)
+				c.WriteDirect(SFR_EXIF, 0x10)
+				c.irqActiveMask = 0x01 // Low ISR active; only High EIP promotes INT2
+			},
+			want: VecExt2,
+		},
+		{
+			name: "write_IP_holdoff",
+			code: []byte{0x75, SFR_IP, 0x02, 0x00, 0x80, 0xFE},
+			prep: func(c *CPU) {
+				c.WriteDirect(SFR_IE, 0x82) // EA + ET0
+				c.SetRawSFR(SFR_TCON, 1<<5)
+				c.irqActiveMask = 0x01 // Low ISR active; only High IP promotes ET0
+			},
+			want: VecTimer0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := make([]byte, 0x100)
+			copy(r, tc.code)
+			c := newFlatCPU(r)
+			tc.prep(c)
+			c.Step() // MOV sfr, #val -> hold-off active, must NOT vector yet
+			if c.PC != 0x0003 {
+				t.Fatalf("vectored without 1-instruction hold-off: PC = 0x%04X", c.PC)
+			}
+			c.Step() // NOP executes, then vectors
+			if c.PC != tc.want {
+				t.Fatalf("after hold-off instruction PC = 0x%04X, want 0x%04X", c.PC, tc.want)
+			}
+		})
+	}
+}
+
+func TestCPUOnUnsupported(t *testing.T) {
+	// Negative: nil callback must not panic, and allowed/benign writes stay quiet.
+	cpuNil := newFlatCPU(nil)
+	cpuNil.WriteDirect(SFR_PCON, 0x02)
+	cpuNil.WriteDirect(SFR_SBUF1, 0x55)
+
+	var events []string
+	cpu := newFlatCPU(nil)
+	cpu.OnUnsupported = func(key, detail string) {
+		events = append(events, key+":"+detail)
+	}
+
+	// Quiet writes: PCON.IDL/SMOD0, SPC_FNC=0, SCON1=0, EICON=0x00/0x40.
+	cpu.WriteDirect(SFR_PCON, 0x81)
+	cpu.WriteDirect(SFR_SPC_FNC, 0x00)
+	cpu.WriteDirect(SFR_SCON1, 0x00)
+	cpu.WriteDirect(SFR_EICON, 0x00)
+	cpu.WriteDirect(SFR_EICON, 0x40)
+	if len(events) != 0 {
+		t.Fatalf("benign writes emitted unsupported events: %v", events)
+	}
+
+	// Positive writes across all 5 triggers.
+	cpu.WriteDirect(SFR_PCON, 0x02)
+	cpu.WriteDirect(SFR_SPC_FNC, 0x01)
+	cpu.WriteDirect(SFR_SCON1, 0x80)
+	cpu.WriteDirect(SFR_SBUF1, 0x55)
+	cpu.WriteDirect(SFR_EICON, 0x08) // WDTI
+
+	// Reset preserves OnUnsupported callback.
+	cpu.Reset()
+	cpu.WriteDirect(SFR_PCON, 0x02)
+
+	want := []string{
+		"pcon-stop:PCON=0x02",
+		"spc-fnc:SPC_FNC=0x01",
+		"scon1:SCON1=0x80",
+		"sbuf1:SBUF1=0x55",
+		"eicon:EICON=0x08",
+		"pcon-stop:PCON=0x02",
+	}
+	if len(events) != len(want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("events[%d] = %q, want %q", i, events[i], want[i])
+		}
+	}
+
+	// Hooks installed on normalized/watched SFRs must still enforce hardwired masks and OnUnsupported.
+	var hookedReadVal, hookedWriteVal byte
+	cpuHooked := newFlatCPU(nil)
+	var hookedEvents []string
+	cpuHooked.OnUnsupported = func(key, detail string) {
+		hookedEvents = append(hookedEvents, key+":"+detail)
+	}
+	cpuHooked.SetSFRHooks(SFR_EXIF, func(*CPU, byte) byte {
+		return hookedReadVal
+	}, func(_ *CPU, _ byte, v byte) {
+		hookedWriteVal = v
+	})
+	cpuHooked.SetSFRHooks(SFR_PCON, nil, func(c *CPU, a, v byte) {
+		c.SetRawSFR(a, v)
+	})
+	hookedReadVal = 0xF7
+	if got := cpuHooked.ReadDirect(SFR_EXIF); got != 0xF8 {
+		t.Fatalf("hooked ReadDirect(EXIF) = 0x%02X, want 0xF8", got)
+	}
+	cpuHooked.WriteDirect(SFR_EXIF, 0xF7)
+	if hookedWriteVal != 0xF8 {
+		t.Fatalf("hooked WriteDirect(EXIF) delivered 0x%02X, want 0xF8", hookedWriteVal)
+	}
+	cpuHooked.WriteDirect(SFR_PCON, 0x02)
+	if cpuHooked.RawSFR(SFR_PCON) != 0x32 {
+		t.Fatalf("hooked RawSFR(PCON) = 0x%02X, want 0x32", cpuHooked.RawSFR(SFR_PCON))
+	}
+	if len(hookedEvents) != 1 || hookedEvents[0] != "pcon-stop:PCON=0x02" {
+		t.Fatalf("hooked OnUnsupported = %v, want [pcon-stop:PCON=0x02]", hookedEvents)
+	}
+}

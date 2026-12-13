@@ -83,6 +83,11 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 	banker := soc.NewCodeBanker(flashCtrl)
 	uart := soc.NewUARTConsole(opts.SerialOut, info.SerialIRQDrivenTX)
 	cpu := mcs51.NewCPU(banker.ReadCode)
+	if opts.Unsupported != nil {
+		cpu.OnUnsupported = func(key, detail string) {
+			soc.ReportUnsupported(opts.Unsupported, "dw8051", key, detail, cpu)
+		}
+	}
 
 	m := &Machine{
 		CPU:               cpu,

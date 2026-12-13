@@ -29,8 +29,7 @@ Although a DW8051 instruction cycle is `4 clk` cycles long, Timers 0, 1, and 2 d
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimerTicksOncePerMachineCycle`, `TestTimerClocksFollowCKCON`
-- Needed: Verify `clk/12` prescaler phase continuity across mixed 1-, 2-, and 4-cycle instructions (`1 + 2 = 3` cycles producing exactly `1` tick).
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimerTicksOncePerMachineCycle`, `TestTimerClocksFollowCKCON`, `TestTimerMode2BoundaryReloadsAndRolloverEdges` (verifies `clk/12` prescaler phase continuity across mixed `1` + `2` cycle instructions).
 
 ### References
 
@@ -78,11 +77,7 @@ Operating modes selected by `M1:M0`:
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimersHoldInExternalCounterMode`, `TestTimer1AndInterruptPriorityPreemption`, `TestTimerTicksOncePerMachineCycle`, `TestTimerClocksFollowCKCON`, `TestAutoReloadTimersReloadOnEveryOverflow`, `TestIdleModePCONWakesOnInterrupt`
-- Needed:
-  - Mode 2 boundary reload values `THn = 0x00` (period `256` ticks) and `THn = 0xFF` (period `1` tick, overflowing on every tick) for both Timer 0 and Timer 1.
-  - Exact overflow boundary checks (`0x1FFE -> 0x1FFF` without `TFn`, then `0x1FFF -> 0x0000` setting `TFn` in Mode 0; `0xFFFE -> 0xFFFF` vs. `0xFFFF -> 0x0000` in Mode 1).
-  - Timer 0 Mode 3 internal-clock overflow on `TL0` (`TF0`) and `TH0` holding when `TR1 = 0`.
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimersHoldInExternalCounterMode`, `TestTimer1AndInterruptPriorityPreemption`, `TestTimerTicksOncePerMachineCycle`, `TestTimerClocksFollowCKCON`, `TestAutoReloadTimersReloadOnEveryOverflow`, `TestIdleModePCONWakesOnInterrupt`, `TestTimer0Mode3AndTimer1Coexistence`, `TestTimerMode2BoundaryReloadsAndRolloverEdges`
 
 ### References
 

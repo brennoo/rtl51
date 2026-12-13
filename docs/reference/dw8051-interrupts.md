@@ -55,10 +55,8 @@ Control SFR addresses and bit-addressability:
 ### Tests
 
 - Existing:
-  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestTimer1AndInterruptPriorityPreemption`, `TestInterruptLatency`, `TestExternalInterrupts`, `TestIdleModePCONWakesOnInterrupt`, `TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`, `TestSerialTXInterruptOneShot`
+  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestTimer1AndInterruptPriorityPreemption`, `TestInterruptLatency`, `TestExternalInterrupts`, `TestIdleModePCONWakesOnInterrupt`, `TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`, `TestSerialTXInterruptOneShot`, `TestNaturalAndEqualPriorityInterruptArbitration`
   - [`pkg/fabric/rtl837x/nic_test.go`](../../pkg/fabric/rtl837x/nic_test.go): `TestNICRXInterruptFlow`
-- Needed:
-  - Simultaneous pending interrupts at the same programmed priority level resolving strictly in natural priority order (`EX0 > ET0 > EX1 > ET1 > ES0 > ET2 > INT2..INT5`).
 
 ### References
 
@@ -97,8 +95,7 @@ Executing `RETI` (`0x32`) pops the 16-bit return `PC` from the internal RAM stac
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimer1AndInterruptPriorityPreemption` (Timer 1 High preempting Timer 0 Low), `TestExternalInterrupts` (`INT2` High via `EIP.0` preempting Timer 0 Low)
-- Needed: Verify that an equal-priority interrupt with *higher* natural priority (e.g., Low `EX0` arriving during Low `ET1` ISR) does **not** preempt the running Low ISR until `RETI`.
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimer1AndInterruptPriorityPreemption` (Timer 1 High preempting Timer 0 Low), `TestExternalInterrupts` (`INT2` High via `EIP.0` preempting Timer 0 Low), `TestNaturalAndEqualPriorityInterruptArbitration` (verifies higher-natural-priority equal-level sources wait until `RETI`)
 
 ### References
 
@@ -164,8 +161,7 @@ The DW8051 samples external interrupt inputs once per instruction cycle on the r
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestInterruptLatency` (verifies 1-instruction hold-off after `SETB EA`, 1-instruction hold-off after `RETI`, and `vectorCycles = 4` cycle accounting)
-- Needed: Verify 1-instruction hold-off on writes to `IP`, `EIE`, and `EIP` (in addition to `IE` and `RETI`).
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestInterruptLatency` (verifies 1-instruction hold-off after `SETB EA`, 1-instruction hold-off after `RETI`, and `vectorCycles = 4` cycle accounting), `TestNaturalAndEqualPriorityInterruptArbitration` (verifies 1-instruction hold-off on writes to `IP`, `EIE`, and `EIP`)
 
 ### References
 

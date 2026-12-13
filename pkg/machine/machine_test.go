@@ -391,3 +391,44 @@ func TestFabricSetTracerPostAttach(t *testing.T) {
 		})
 	}
 }
+
+func TestMachineCPUUnsupportedWiring(t *testing.T) {
+	tracker := soc.NewUnsupportedTracker(nil)
+	raw := minimalLoopImage()
+	prog := []byte{
+		0x75, mcs51.SFR_PCON, 0x02, // MOV PCON, #0x02 (Stop mode)
+		0x75, mcs51.SFR_SPC_FNC, 0x01, // MOV SPC_FNC, #0x01 (WRS)
+		0x75, mcs51.SFR_SCON1, 0x80, // MOV SCON1, #0x80
+		0x75, mcs51.SFR_SBUF1, 0x55, // MOV SBUF1, #0x55
+		0x75, mcs51.SFR_EICON, 0x20, // MOV EICON, #0x20 (EPFI)
+		0x80, 0xFE, // SJMP $
+	}
+	copy(raw[2+0x0010:], prog)
+
+	m, err := New(raw, firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.FamilyRTL837x,
+	}, Options{
+		Unsupported: tracker,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	m.CPU.PC = 0x0010
+	m.StepBatch(8)
+
+	snap := tracker.Snapshot()
+	got := make(map[string]soc.UnsupportedEvent, len(snap))
+	for _, ev := range snap {
+		got[ev.Subsystem+":"+ev.Key] = ev
+	}
+	for _, key := range []string{"dw8051:pcon-stop", "dw8051:spc-fnc", "dw8051:scon1", "dw8051:sbuf1", "dw8051:eicon"} {
+		ev, ok := got[key]
+		if !ok {
+			t.Fatalf("missing CPU unsupported event %q; snapshot=%+v", key, snap)
+		}
+		if !ev.HasCPU || ev.FirstPC < 0x0010 {
+			t.Fatalf("event %q missing CPU context: %+v", key, ev)
+		}
+	}
+}
