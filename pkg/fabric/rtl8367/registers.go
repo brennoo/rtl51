@@ -60,10 +60,19 @@ const (
 	RegRMACtrlCSSTP           = regmap.RTL8367RegRMACtrlCSSTP
 	RegRMACtrlLLDP            = regmap.RTL8367RegRMACtrlLLDP
 	RegRMALLDPEn              = regmap.RTL8367RegRMALLDPEn
+	RegUnknUCFloodMask        = regmap.RTL8367RegUnknUCFloodMask
+	RegUnknMCFloodMask        = regmap.RTL8367RegUnknMCFloodMask
+	RegBCFloodMask            = regmap.RTL8367RegBCFloodMask
 	RegPortIsolationBase      = regmap.RTL8367RegPortIsolationBase
 	RegPortSecurityCtrl       = regmap.RTL8367RegPortSecurityCtrl
+	RegUnknIP4MCBehavior0     = regmap.RTL8367RegUnknIP4MCBehavior0
+	RegUnknIP4MCBehavior1     = regmap.RTL8367RegUnknIP4MCBehavior1
+	RegUnknIP6MCBehavior0     = regmap.RTL8367RegUnknIP6MCBehavior0
+	RegUnknIP6MCBehavior1     = regmap.RTL8367RegUnknIP6MCBehavior1
+	RegUnknL2MCBehavior0      = regmap.RTL8367RegUnknL2MCBehavior0
 	RegPortTrunkCtrl          = regmap.RTL8367RegPortTrunkCtrl
 	RegPortTrunkGroupMask     = regmap.RTL8367RegPortTrunkGroupMask
+	RegUnknL2MCBehavior1      = regmap.RTL8367RegUnknL2MCBehavior1
 	RegMSTI0Ctrl0             = regmap.RTL8367RegMSTI0Ctrl0
 	RegMSTI0Ctrl1             = regmap.RTL8367RegMSTI0Ctrl1
 	RegLUTPort0LearnLimit     = regmap.RTL8367RegLUTPort0LearnLimit
@@ -101,6 +110,8 @@ const (
 	RegNICCTXCPRH             = regmap.RTL8367RegNICCTXCPRH
 	RegNICSTXCURPKTRL         = regmap.RTL8367RegNICSTXCURPKTRL
 	RegNICSTXCURPKTRH         = regmap.RTL8367RegNICSTXCURPKTRH
+	RegIGMPPort0Ctrl          = regmap.RTL8367RegIGMPPort0Ctrl
+	RegIGMPExtPort0Ctrl       = regmap.RTL8367RegIGMPExtPort0Ctrl
 	RegGPHYOCPMSB0            = regmap.RTL8367RegGPHYOCPMSB0 // CPU_OCPADR[15:10] in bits [11:6]
 	RegGPIOIn0                = regmap.RTL8367RegGPIOIn0     // GPIO input pins 0..15 (active-low reset button pulled high)
 	RegGPIOIn1                = regmap.RTL8367RegGPIOIn1     // GPIO input pins 16..31
@@ -392,6 +403,9 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegRMACtrl00] = regmap.RTL8367RMATrapDefault
 	a.Regs[RegMSTI0Ctrl0] = regmap.RTL8367MSTI0Ctrl0Default
 	a.Regs[RegMSTI0Ctrl1] = regmap.RTL8367MSTI0Ctrl1Default
+	a.Regs[RegUnknUCFloodMask] = regmap.RTL8367FloodMaskDefault
+	a.Regs[RegUnknMCFloodMask] = regmap.RTL8367FloodMaskDefault
+	a.Regs[RegBCFloodMask] = regmap.RTL8367FloodMaskDefault
 
 	a.Regs[RegPort0Status+uint16(a.cpuPort)] = PortStatusSpeed1000M | PortStatusDuplexBit | PortStatusLinkBit
 	a.bmsrLinkLatchedLow = 0xFF

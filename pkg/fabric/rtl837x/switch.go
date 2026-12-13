@@ -44,9 +44,6 @@ const (
 )
 
 const (
-	igmpTrap = 2 // IGMP_PORT_CTRL: 0 ASIC (snooping engine, not modelled), 1 flood, 2 trap, 3 drop
-	igmpDrop = 3
-
 	aclRuleLACP = 58             // vendor ACL rule trapping DA 01:80:C2:00:00:02 + EtherType 0x8809 [PROBE]
 	cpuTagKeep  = soc.CPUTagKeep // CPU TX flags: KEEP
 	cpuMask     = uint16(1) << CPUPort
@@ -57,10 +54,7 @@ const (
 	rldpProto = 0x03 // RLDP protocol byte after EtherType 0x8899 [assumed]
 )
 
-var (
-	bcastDA = []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
-	ipv4MC  = []byte{0x01, 0x00, 0x5E} // IPv4-mapped multicast DA prefix
-)
+var bcastDA = []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 
 // CPUTag is the 0x8899 protocol-4 tag on CPU TX: 88 99 | 04 | reason | flags | port word, big-endian [K][RP].
 type CPUTag = soc.CPUTag
@@ -373,13 +367,14 @@ func (s *Switch) learn(p uint8, f *fabric.Frame, vid uint16) bool {
 // forward decides the egress set of a classified frame from p; limit is the ALLOW=1 pmask or excludes the CPU.
 func (s *Switch) forward(p uint8, f *fabric.Frame, vid, limit uint16, keep bool) []Egress {
 	if p != CPUPort {
-		if shift, ok := igmpShift(f); ok {
-			switch s.reg(RegIGMPPortCtrl+4*uint16(p)) >> shift & 3 {
-			case igmpTrap:
+		if proto := fabric.ClassifyIGMPMLD(f); proto != fabric.IGMPProtoNone {
+			shift, _ := proto.Shift()
+			switch fabric.IGMPAction(s.reg(RegIGMPPortCtrl+4*uint16(p)) >> shift & 3) {
+			case fabric.IGMPActionTrap:
 				out := s.trap(f, p)
 				s.emitExplain(p, f.Raw, f, vid, cpuMask, fabric.ActionTrap, "", "igmp", out)
 				return out
-			case igmpDrop:
+			case fabric.IGMPActionDrop:
 				s.emitExplain(p, f.Raw, f, vid, 0, fabric.ActionDrop, "igmp", "", nil)
 				return nil
 			}
@@ -524,7 +519,7 @@ func (s *Switch) mcastLookup(f *fabric.Frame, vid uint16) (uint16, bool) {
 		return 0, false
 	}
 	want, keyA, keyB := l2Multicast, uint32(0), uint32(0)
-	ipv4Mapped := f.Etype == 0x0800 && len(f.Body) >= 22 && bytes.Equal(dst[:3], ipv4MC)
+	ipv4Mapped := f.Etype == 0x0800 && len(f.Body) >= 22 && fabric.IsIPv4MulticastMAC(dst[:])
 	if s.reg(RegL2Ctrl)&(1<<3) != 0 && ipv4Mapped {
 		want, keyB = l3Multicast, binary.BigEndian.Uint32(f.Body[18:22])&0x0FFFFFFF|1<<28
 	} else {
@@ -544,9 +539,9 @@ func (s *Switch) floodMask(f *fabric.Frame) uint16 {
 		r = RegL2UnknUCFloodMsk
 	case bytes.Equal(dst, bcastDA):
 		r = RegL2BCFloodMsk
-	case f.Etype == 0x0800 && bytes.Equal(dst[:3], ipv4MC):
+	case f.Etype == 0x0800 && fabric.IsIPv4MulticastMAC(dst):
 		r = RegIPv4UnknMCFloodMsk
-	case f.Etype == 0x86DD && dst[0] == 0x33 && dst[1] == 0x33:
+	case f.Etype == 0x86DD && fabric.IsIPv6MulticastMAC(dst):
 		r = RegIPv6UnknMCFloodMsk
 	}
 	return uint16(s.reg(r)) & allPorts
@@ -573,58 +568,4 @@ func (s *Switch) emit(f *fabric.Frame, vid, set uint16, src uint8, keep bool) []
 		out = append(out, Egress{Port: q, SrcPort: src, Frame: b})
 	}
 	return out
-}
-
-// igmpShift returns the IGMP_PORT_CTRL field offset of an IGMPv1/v2/v3 (0/2/4) or MLDv1/v2 (6/8) message.
-func igmpShift(f *fabric.Frame) (uint, bool) {
-	l3 := f.Body[2:]
-	switch f.Etype {
-	case 0x0800:
-		if len(l3) < 20 || l3[9] != 2 {
-			return 0, false
-		}
-		ihl, total := int(l3[0]&0x0F)*4, int(binary.BigEndian.Uint16(l3[2:4]))
-		if ihl < 20 || len(l3) < ihl+8 {
-			return 0, false
-		}
-		switch igmp := l3[ihl:]; igmp[0] {
-		case 0x12:
-			return 0, true
-		case 0x16, 0x17:
-			return 2, true
-		case 0x22:
-			return 4, true
-		case 0x11: // query: v3 is 12+ bytes, v1 has a zero max-response code [RFC 3376 7.1]
-			switch {
-			case total-ihl >= 12:
-				return 4, true
-			case igmp[1] == 0:
-				return 0, true
-			}
-			return 2, true
-		}
-	case 0x86DD:
-		if len(l3) < 40 {
-			return 0, false
-		}
-		next, off, end := l3[6], 40, 40+int(binary.BigEndian.Uint16(l3[4:6]))
-		if next == 0 && len(l3) >= off+8 { // hop-by-hop router alert
-			next, off = l3[off], off+(int(l3[off+1])+1)*8
-		}
-		if next != 58 || len(l3) < off+4 {
-			return 0, false
-		}
-		switch l3[off] {
-		case 131, 132:
-			return 6, true
-		case 143:
-			return 8, true
-		case 130: // query: MLDv2 is 28+ bytes [RFC 3810 8.1]
-			if end-off >= 28 {
-				return 8, true
-			}
-			return 6, true
-		}
-	}
-	return 0, false
 }

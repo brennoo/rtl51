@@ -59,6 +59,18 @@ func EncodeL2Multicast(mac [6]byte, vid uint16, fid uint8, ivl bool, mbr uint16)
 	return rec
 }
 
+// EncodeIPMCv4 packs an RTL8367C/RTL8370B 6-word L3 IPv4 multicast (SIP, DIP) LUT entry.
+func EncodeIPMCv4(sip, dip [4]byte, mbr uint16) [6]uint16 {
+	var rec [6]uint16
+	rec[0] = (uint16(sip[2]) << 8) | uint16(sip[3])
+	rec[1] = (uint16(sip[0]) << 8) | uint16(sip[1])
+	rec[2] = (uint16(dip[2]) << 8) | uint16(dip[3])
+	rec[3] = (uint16(dip[0]&0x0F) << 8) | uint16(dip[1]) | L2Word3L3LookupBit | (((mbr >> 8) & 0x0003) << 14)
+	rec[4] = mbr & 0x00FF
+	rec[5] = ((mbr >> 10) & 0x0001) << 7
+	return rec
+}
+
 // DecodeL2Unicast unpacks a 6-word L2 unicast LUT entry.
 func DecodeL2Unicast(rec [6]uint16) (mac [6]byte, vid uint16, fid uint8, ivl bool, port uint8, isStatic bool, age uint8) {
 	mac = decodeMACWords(rec)
@@ -111,9 +123,7 @@ func l2McastMask(rec [6]uint16) uint16 {
 
 func l2RecValid(rec [6]uint16) bool {
 	switch l2KindOf(rec) {
-	case l3Multicast:
-		return true
-	case l2Multicast:
+	case l3Multicast, l2Multicast:
 		return l2McastMask(rec) != 0
 	default:
 		if rec[0] == 0 && rec[1] == 0 && rec[2] == 0 {
@@ -216,6 +226,44 @@ func (a *ASIC) LookupL2Unicast(mac [6]byte, vid uint16, fid uint8, ivl bool) ([6
 	probe := EncodeL2Unicast(mac, vid, fid, ivl, 0, false, 0)
 	if idx := a.findL2(probe); idx >= 0 && l2KindOf(a.L2Table[idx]) == l2Unicast {
 		return a.L2Table[idx], true
+	}
+	return [6]uint16{}, false
+}
+
+// LookupL2Multicast finds the valid L2 multicast LUT entry matching (mac, vid/fid, ivl).
+func (a *ASIC) LookupL2Multicast(mac [6]byte, vid uint16, fid uint8, ivl bool) ([6]uint16, bool) {
+	if !fabric.IsMulticastMAC(mac) || fabric.IsBroadcastMAC(mac) {
+		return [6]uint16{}, false
+	}
+	probe := EncodeL2Multicast(mac, vid, fid, ivl, 0)
+	if idx := a.findL2(probe); idx >= 0 && l2KindOf(a.L2Table[idx]) == l2Multicast {
+		return a.L2Table[idx], true
+	}
+	return [6]uint16{}, false
+}
+
+// LookupIPMCv4 finds a valid L3 IPv4 multicast entry matching exact (sip, dip) or (*, dip).
+func (a *ASIC) LookupIPMCv4(sip, dip [4]byte) ([6]uint16, bool) {
+	probe := EncodeIPMCv4(sip, dip, 0)
+	wantWild := sip != ([4]byte{})
+	wildIdx := -1
+	for i := range a.highestL2Idx + 1 {
+		rec := a.L2Table[i]
+		if !l2RecValid(rec) || l2KindOf(rec) != l3Multicast {
+			continue
+		}
+		if rec[2] != probe[2] || (rec[3]^probe[3])&0x3FFF != 0 {
+			continue
+		}
+		if rec[0] == probe[0] && rec[1] == probe[1] {
+			return rec, true
+		}
+		if wantWild && wildIdx < 0 && rec[0] == 0 && rec[1] == 0 {
+			wildIdx = i
+		}
+	}
+	if wildIdx >= 0 {
+		return a.L2Table[wildIdx], true
 	}
 	return [6]uint16{}, false
 }

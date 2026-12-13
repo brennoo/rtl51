@@ -21,27 +21,31 @@ type PortLinkState struct {
 
 // Target parameterizes a switchcore fabric implementation under conformance testing.
 type Target struct {
-	Name              string
-	Family            chip.Family
-	Model             chip.ModelSpec
-	PortA             uint8
-	PortB             uint8
-	PortC             uint8
-	New               func(t *testing.T, switchMAC [6]byte) fabric.Fabric
-	PrepareL2         func(f fabric.Fabric)
-	SetPortAdmin      func(f fabric.Fabric, port uint8, enabled bool)
-	ReadPortLink      func(f fabric.Fabric, port uint8) PortLinkState
-	ConfigureVLAN     func(f fabric.Fabric, vid, mbr, untag uint16)
-	SetPortVLAN       func(f fabric.Fabric, port uint8, pvid uint16, aft fabric.AcceptFrameType, ingressFilter bool)
-	SetPortIsolation  func(f fabric.Fabric, port uint8, allowedMask uint16)
-	AddStaticMAC      func(f fabric.Fabric, mac [6]byte, vid uint16, port uint8)
-	LookupMAC         func(f fabric.Fabric, mac [6]byte, vid uint16) (port uint8, ok bool)
-	FlushMACs         func(f fabric.Fabric, portMask uint16, vid uint16, byVID, includeStatic bool)
-	SetFastAging      func(f fabric.Fabric)
-	SetPortLearnLimit func(f fabric.Fabric, port uint8, limit uint16, dropOnOver bool)
-	SetPortSTPState   func(f fabric.Fabric, port uint8, state fabric.STPState)
-	SetRMAAction      func(f fabric.Fabric, index uint8, action fabric.RMAAction)
-	SetLAGGroup       func(f fabric.Fabric, group uint8, memberMask uint16, hashSel uint8)
+	Name                string
+	Family              chip.Family
+	Model               chip.ModelSpec
+	PortA               uint8
+	PortB               uint8
+	PortC               uint8
+	New                 func(t *testing.T, switchMAC [6]byte) fabric.Fabric
+	PrepareL2           func(f fabric.Fabric)
+	SetPortAdmin        func(f fabric.Fabric, port uint8, enabled bool)
+	ReadPortLink        func(f fabric.Fabric, port uint8) PortLinkState
+	ConfigureVLAN       func(f fabric.Fabric, vid, mbr, untag uint16)
+	SetPortVLAN         func(f fabric.Fabric, port uint8, pvid uint16, aft fabric.AcceptFrameType, ingressFilter bool)
+	SetPortIsolation    func(f fabric.Fabric, port uint8, allowedMask uint16)
+	AddStaticMAC        func(f fabric.Fabric, mac [6]byte, vid uint16, port uint8)
+	LookupMAC           func(f fabric.Fabric, mac [6]byte, vid uint16) (port uint8, ok bool)
+	FlushMACs           func(f fabric.Fabric, portMask uint16, vid uint16, byVID, includeStatic bool)
+	SetFastAging        func(f fabric.Fabric)
+	SetPortLearnLimit   func(f fabric.Fabric, port uint8, limit uint16, dropOnOver bool)
+	SetPortSTPState     func(f fabric.Fabric, port uint8, state fabric.STPState)
+	SetRMAAction        func(f fabric.Fabric, index uint8, action fabric.RMAAction)
+	SetLAGGroup         func(f fabric.Fabric, group uint8, memberMask uint16, hashSel uint8)
+	SetIGMPAction       func(f fabric.Fabric, port uint8, proto fabric.IGMPProtocol, action fabric.IGMPAction)
+	AddL2Multicast      func(f fabric.Fabric, mac [6]byte, vid uint16, memberMask uint16)
+	AddIPv4Multicast    func(f fabric.Fabric, dip [4]byte, vid uint16, memberMask uint16)
+	SetUnknownFloodMask func(f fabric.Fabric, unknownUC, unknownMC, broadcast uint16)
 }
 
 // Run executes the cross-family L2 fabric conformance suite against target.
@@ -660,6 +664,83 @@ func Run(t *testing.T, target Target) {
 				t.Fatalf("CPUTX ALLOW=0 LACP egress = %#x, want %#x", got, lagMask)
 			}
 		})
+
+		t.Run("IGMPMLDPortActions", func(t *testing.T) {
+			if target.SetIGMPAction == nil {
+				t.Skip("SetIGMPAction hook not provided")
+			}
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			cpuMask := uint16(1) << target.Model.CPUPort
+			mbr := uint16(1<<target.PortA) | uint16(1<<target.PortB) | uint16(1<<target.PortC) | cpuMask
+			target.ConfigureVLAN(f, 1, mbr, mbr)
+			target.SetPortVLAN(f, target.PortA, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortC, 1, fabric.AcceptAll, true)
+
+			report := makeIGMPv2Report([6]byte{0x01, 0x00, 0x5E, 0x01, 0x02, 0x03}, macA, [4]byte{10, 0, 0, 1}, [4]byte{239, 1, 2, 3})
+			mld := makeMLDv1Report([6]byte{0x33, 0x33, 0x00, 0x00, 0x00, 0x01}, macA)
+
+			target.SetIGMPAction(f, target.PortA, fabric.IGMPv2, fabric.IGMPActionTrap)
+			target.SetIGMPAction(f, target.PortA, fabric.MLDv1, fabric.IGMPActionDrop)
+			if got := egressPortMask(f.Ingress(target.PortA, report)); got != cpuMask {
+				t.Fatalf("IGMPv2 trap egress = %#x, want CPU %#x", got, cpuMask)
+			}
+			if out := f.Ingress(target.PortA, mld); len(out) != 0 {
+				t.Fatalf("MLDv1 drop = %+v, want nil", out)
+			}
+
+			target.SetIGMPAction(f, target.PortA, fabric.IGMPv2, fabric.IGMPActionFlood)
+			wantFlood := uint16(1<<target.PortB) | uint16(1<<target.PortC)
+			if got := egressPortMask(f.Ingress(target.PortA, report)) & target.Model.FrontPortMask; got != wantFlood {
+				t.Fatalf("IGMPv2 flood front egress = %#x, want %#x", got, wantFlood)
+			}
+		})
+
+		t.Run("MulticastLUTAndUnknownFloodMasks", func(t *testing.T) {
+			if target.AddL2Multicast == nil || target.AddIPv4Multicast == nil || target.SetUnknownFloodMask == nil {
+				t.Skip("multicast or flood-mask hooks not provided")
+			}
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			cpuMask := uint16(1) << target.Model.CPUPort
+			mbr := uint16(1<<target.PortA) | uint16(1<<target.PortB) | uint16(1<<target.PortC) | cpuMask
+			target.ConfigureVLAN(f, 1, mbr, mbr)
+			target.SetPortVLAN(f, target.PortA, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortC, 1, fabric.AcceptAll, true)
+
+			l2MC := [6]byte{0x01, 0x11, 0x22, 0x33, 0x44, 0x55}
+			target.AddL2Multicast(f, l2MC, 1, (1<<target.PortC)|cpuMask)
+			if got := egressPortMask(f.Ingress(target.PortA, makeFrame(l2MC, macA, 0x88B5))); got != (1<<target.PortC)|cpuMask {
+				t.Fatalf("L2MC hit = %#x, want PortC+CPU %#x", got, (1<<target.PortC)|cpuMask)
+			}
+
+			ipmcMAC := [6]byte{0x01, 0x00, 0x5E, 0x02, 0x03, 0x04}
+			dip := [4]byte{239, 2, 3, 4}
+			target.AddIPv4Multicast(f, dip, 1, 1<<target.PortB)
+			if got := egressPortMask(f.Ingress(target.PortA, makeIPv4UDPFrame(ipmcMAC, macA, [4]byte{10, 0, 0, 1}, dip))); got != 1<<target.PortB {
+				t.Fatalf("IPv4 multicast hit = %#x, want PortB %#x", got, 1<<target.PortB)
+			}
+
+			// Unknown flood masks restrict unknown UC, unknown MC, and broadcast.
+			target.SetUnknownFloodMask(f, 1<<target.PortB, 1<<target.PortC, (1<<target.PortB)|cpuMask)
+			if got := egressPortMask(f.Ingress(target.PortA, makeFrame(macC, macA, 0x0800))) & target.Model.FrontPortMask; got != 1<<target.PortB {
+				t.Fatalf("unknownUC front flood = %#x, want PortB %#x", got, 1<<target.PortB)
+			}
+			if got := egressPortMask(f.Ingress(target.PortA, makeIPv4UDPFrame([6]byte{0x01, 0x00, 0x5E, 0x09, 0x09, 0x09}, macA, [4]byte{10, 0, 0, 1}, [4]byte{239, 9, 9, 9}))) & target.Model.FrontPortMask; got != 1<<target.PortC {
+				t.Fatalf("unknownMC front flood = %#x, want PortC %#x", got, 1<<target.PortC)
+			}
+			if got := egressPortMask(f.Ingress(target.PortA, makeFrame(bcast, macA, 0x0806))); got != (1<<target.PortB)|cpuMask {
+				t.Fatalf("broadcast flood = %#x, want PortB+CPU %#x", got, (1<<target.PortB)|cpuMask)
+			}
+		})
 	})
 }
 
@@ -678,6 +759,46 @@ func makeTaggedFrame(dst, src [6]byte, vid, innerEtype uint16) []byte {
 	binary.BigEndian.PutUint16(f[12:14], 0x8100)
 	binary.BigEndian.PutUint16(f[14:16], vid&0x0FFF)
 	binary.BigEndian.PutUint16(f[16:18], innerEtype)
+	return f
+}
+
+func makeIPv4UDPFrame(dst, src [6]byte, sip, dip [4]byte) []byte {
+	f := make([]byte, 60)
+	copy(f[0:6], dst[:])
+	copy(f[6:12], src[:])
+	binary.BigEndian.PutUint16(f[12:14], 0x0800)
+	f[14] = 0x45
+	f[23] = 17
+	copy(f[26:30], sip[:])
+	copy(f[30:34], dip[:])
+	return f
+}
+
+func makeIGMPv2Report(dst, src [6]byte, sip, dip [4]byte) []byte {
+	f := make([]byte, 60)
+	copy(f[0:6], dst[:])
+	copy(f[6:12], src[:])
+	binary.BigEndian.PutUint16(f[12:14], 0x0800)
+	f[14] = 0x45
+	binary.BigEndian.PutUint16(f[16:18], 28)
+	f[23] = 2
+	copy(f[26:30], sip[:])
+	copy(f[30:34], dip[:])
+	f[34] = 0x16
+	copy(f[38:42], dip[:])
+	return f
+}
+
+func makeMLDv1Report(dst, src [6]byte) []byte {
+	f := make([]byte, 78)
+	copy(f[0:6], dst[:])
+	copy(f[6:12], src[:])
+	binary.BigEndian.PutUint16(f[12:14], 0x86DD)
+	l3 := f[14:]
+	l3[0] = 0x60
+	binary.BigEndian.PutUint16(l3[4:6], 24)
+	l3[6] = 58
+	l3[40] = 131
 	return f
 }
 

@@ -1,6 +1,7 @@
 package fabricconf_test
 
 import (
+	"encoding/binary"
 	"testing"
 
 	fabricconf "github.com/brennoo/rtl51/internal/conformance/fabric"
@@ -325,6 +326,71 @@ func setRTL8367LAGGroup(f fabric.Fabric, group uint8, memberMask uint16, hashSel
 	a.WriteReg16(rtl8367.RegPortTrunkCtrl, uint16(hashSel&0x7F))
 }
 
+func setRTL837xIGMPAction(f fabric.Fabric, port uint8, proto fabric.IGMPProtocol, action fabric.IGMPAction) {
+	shift, ok := proto.Shift()
+	if !ok {
+		return
+	}
+	a := f.(*rtl837x.Fabric).ASIC
+	reg := rtl837x.RegIGMPPortCtrl + 4*uint16(port)
+	a.Regs[reg] = (a.Regs[reg] &^ (3 << shift)) | (uint32(action&3) << shift)
+}
+
+func addRTL837xL2Multicast(f fabric.Fabric, mac [6]byte, vid uint16, memberMask uint16) {
+	a := f.(*rtl837x.Fabric).ASIC
+	rec := rtl837x.EncodeL2Unicast(mac, vid, 0, false, 0)
+	rec[1] = (rec[1] &^ 0xC0000000) | (1 << 29) | (uint32(memberMask&3) << 30)
+	rec[2] = uint32(memberMask >> 2)
+	a.Regs[rtl837x.RegTblDataInA] = rec[0]
+	a.Regs[rtl837x.RegTblDataInB] = rec[1]
+	a.Regs[rtl837x.RegTblDataInC] = rec[2]
+	a.WriteReg(rtl837x.RegTblCtrl, (0x04<<8)|0x03)
+}
+
+func addRTL837xIPv4Multicast(f fabric.Fabric, dip [4]byte, _ uint16, memberMask uint16) {
+	a := f.(*rtl837x.Fabric).ASIC
+	a.Regs[rtl837x.RegL2Ctrl] |= 1 << 3 // LUT_IPMC_HASH
+	a.Regs[rtl837x.RegTblDataInA] = 0
+	a.Regs[rtl837x.RegTblDataInB] = (uint32(memberMask&3) << 30) | (1 << 28) | (binary.BigEndian.Uint32(dip[:]) & 0x0FFFFFFF)
+	a.Regs[rtl837x.RegTblDataInC] = uint32(memberMask >> 2)
+	a.WriteReg(rtl837x.RegTblCtrl, (0x04<<8)|0x03)
+}
+
+func setRTL837xUnknownFloodMask(f fabric.Fabric, unknownUC, unknownMC, broadcast uint16) {
+	a := f.(*rtl837x.Fabric).ASIC
+	a.Regs[rtl837x.RegL2UnknUCFloodMsk] = uint32(unknownUC)
+	a.Regs[rtl837x.RegL2UnknMCFloodMsk] = uint32(unknownMC)
+	a.Regs[rtl837x.RegIPv4UnknMCFloodMsk] = uint32(unknownMC)
+	a.Regs[rtl837x.RegIPv6UnknMCFloodMsk] = uint32(unknownMC)
+	a.Regs[rtl837x.RegL2BCFloodMsk] = uint32(broadcast)
+}
+
+func setRTL8367IGMPAction(f fabric.Fabric, port uint8, proto fabric.IGMPProtocol, action fabric.IGMPAction) {
+	f.(*rtl8367.Fabric).ASIC.SetIGMPAction(port, proto, action)
+}
+
+func writeRTL8367L2(a *rtl8367.ASIC, rec [6]uint16) {
+	for i := range uint16(6) {
+		a.WriteReg16(rtl8367.RegTableWriteData0+i, rec[i])
+	}
+	a.WriteReg16(rtl8367.RegTableAccessCtrl, rtl8367.TableCmdWrite|rtl8367.TableTypeL2)
+}
+
+func addRTL8367L2Multicast(f fabric.Fabric, mac [6]byte, vid uint16, memberMask uint16) {
+	writeRTL8367L2(f.(*rtl8367.Fabric).ASIC, rtl8367.EncodeL2Multicast(mac, vid, 0, true, memberMask))
+}
+
+func addRTL8367IPv4Multicast(f fabric.Fabric, dip [4]byte, _ uint16, memberMask uint16) {
+	writeRTL8367L2(f.(*rtl8367.Fabric).ASIC, rtl8367.EncodeIPMCv4([4]byte{}, dip, memberMask))
+}
+
+func setRTL8367UnknownFloodMask(f fabric.Fabric, unknownUC, unknownMC, broadcast uint16) {
+	a := f.(*rtl8367.Fabric).ASIC
+	a.WriteReg16(rtl8367.RegUnknUCFloodMask, unknownUC)
+	a.WriteReg16(rtl8367.RegUnknMCFloodMask, unknownMC)
+	a.WriteReg16(rtl8367.RegBCFloodMask, broadcast)
+}
+
 func TestFabricConformance(t *testing.T) {
 	targets := []fabricconf.Target{
 		{
@@ -342,20 +408,24 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			PrepareL2:         prepareRTL837xVendorL2,
-			SetPortAdmin:      setRTL837xPortAdmin,
-			ReadPortLink:      readRTL837xPortLink,
-			ConfigureVLAN:     configureRTL837xVLAN,
-			SetPortVLAN:       setRTL837xPortVLAN,
-			SetPortIsolation:  setRTL837xPortIsolation,
-			AddStaticMAC:      addRTL837xStaticMAC,
-			LookupMAC:         lookupRTL837xMAC,
-			FlushMACs:         flushRTL837xMACs,
-			SetFastAging:      setRTL837xFastAging,
-			SetPortLearnLimit: setRTL837xPortLearnLimit,
-			SetPortSTPState:   setRTL837xPortSTPState,
-			SetRMAAction:      setRTL837xRMAAction,
-			SetLAGGroup:       setRTL837xLAGGroup,
+			PrepareL2:           prepareRTL837xVendorL2,
+			SetPortAdmin:        setRTL837xPortAdmin,
+			ReadPortLink:        readRTL837xPortLink,
+			ConfigureVLAN:       configureRTL837xVLAN,
+			SetPortVLAN:         setRTL837xPortVLAN,
+			SetPortIsolation:    setRTL837xPortIsolation,
+			AddStaticMAC:        addRTL837xStaticMAC,
+			LookupMAC:           lookupRTL837xMAC,
+			FlushMACs:           flushRTL837xMACs,
+			SetFastAging:        setRTL837xFastAging,
+			SetPortLearnLimit:   setRTL837xPortLearnLimit,
+			SetPortSTPState:     setRTL837xPortSTPState,
+			SetRMAAction:        setRTL837xRMAAction,
+			SetLAGGroup:         setRTL837xLAGGroup,
+			SetIGMPAction:       setRTL837xIGMPAction,
+			AddL2Multicast:      addRTL837xL2Multicast,
+			AddIPv4Multicast:    addRTL837xIPv4Multicast,
+			SetUnknownFloodMask: setRTL837xUnknownFloodMask,
 		},
 		{
 			Name:   "RTL8372",
@@ -372,20 +442,24 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			PrepareL2:         prepareRTL837xVendorL2,
-			SetPortAdmin:      setRTL837xPortAdmin,
-			ReadPortLink:      readRTL837xPortLink,
-			ConfigureVLAN:     configureRTL837xVLAN,
-			SetPortVLAN:       setRTL837xPortVLAN,
-			SetPortIsolation:  setRTL837xPortIsolation,
-			AddStaticMAC:      addRTL837xStaticMAC,
-			LookupMAC:         lookupRTL837xMAC,
-			FlushMACs:         flushRTL837xMACs,
-			SetFastAging:      setRTL837xFastAging,
-			SetPortLearnLimit: setRTL837xPortLearnLimit,
-			SetPortSTPState:   setRTL837xPortSTPState,
-			SetRMAAction:      setRTL837xRMAAction,
-			SetLAGGroup:       setRTL837xLAGGroup,
+			PrepareL2:           prepareRTL837xVendorL2,
+			SetPortAdmin:        setRTL837xPortAdmin,
+			ReadPortLink:        readRTL837xPortLink,
+			ConfigureVLAN:       configureRTL837xVLAN,
+			SetPortVLAN:         setRTL837xPortVLAN,
+			SetPortIsolation:    setRTL837xPortIsolation,
+			AddStaticMAC:        addRTL837xStaticMAC,
+			LookupMAC:           lookupRTL837xMAC,
+			FlushMACs:           flushRTL837xMACs,
+			SetFastAging:        setRTL837xFastAging,
+			SetPortLearnLimit:   setRTL837xPortLearnLimit,
+			SetPortSTPState:     setRTL837xPortSTPState,
+			SetRMAAction:        setRTL837xRMAAction,
+			SetLAGGroup:         setRTL837xLAGGroup,
+			SetIGMPAction:       setRTL837xIGMPAction,
+			AddL2Multicast:      addRTL837xL2Multicast,
+			AddIPv4Multicast:    addRTL837xIPv4Multicast,
+			SetUnknownFloodMask: setRTL837xUnknownFloodMask,
 		},
 		{
 			Name:   "RTL8370B",
@@ -402,19 +476,23 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			SetPortAdmin:      setRTL8367PortAdmin,
-			ReadPortLink:      readRTL8367PortLink,
-			ConfigureVLAN:     configureRTL8367VLAN,
-			SetPortVLAN:       setRTL8367PortVLAN,
-			SetPortIsolation:  setRTL8367PortIsolation,
-			AddStaticMAC:      addRTL8367StaticMAC,
-			LookupMAC:         lookupRTL8367MAC,
-			FlushMACs:         flushRTL8367MACs,
-			SetFastAging:      setRTL8367FastAging,
-			SetPortLearnLimit: setRTL8367PortLearnLimit,
-			SetPortSTPState:   setRTL8367PortSTPState,
-			SetRMAAction:      setRTL8367RMAAction,
-			SetLAGGroup:       setRTL8367LAGGroup,
+			SetPortAdmin:        setRTL8367PortAdmin,
+			ReadPortLink:        readRTL8367PortLink,
+			ConfigureVLAN:       configureRTL8367VLAN,
+			SetPortVLAN:         setRTL8367PortVLAN,
+			SetPortIsolation:    setRTL8367PortIsolation,
+			AddStaticMAC:        addRTL8367StaticMAC,
+			LookupMAC:           lookupRTL8367MAC,
+			FlushMACs:           flushRTL8367MACs,
+			SetFastAging:        setRTL8367FastAging,
+			SetPortLearnLimit:   setRTL8367PortLearnLimit,
+			SetPortSTPState:     setRTL8367PortSTPState,
+			SetRMAAction:        setRTL8367RMAAction,
+			SetLAGGroup:         setRTL8367LAGGroup,
+			SetIGMPAction:       setRTL8367IGMPAction,
+			AddL2Multicast:      addRTL8367L2Multicast,
+			AddIPv4Multicast:    addRTL8367IPv4Multicast,
+			SetUnknownFloodMask: setRTL8367UnknownFloodMask,
 		},
 		{
 			Name:   "RTL8367C",
@@ -431,19 +509,23 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			SetPortAdmin:      setRTL8367PortAdmin,
-			ReadPortLink:      readRTL8367PortLink,
-			ConfigureVLAN:     configureRTL8367VLAN,
-			SetPortVLAN:       setRTL8367PortVLAN,
-			SetPortIsolation:  setRTL8367PortIsolation,
-			AddStaticMAC:      addRTL8367StaticMAC,
-			LookupMAC:         lookupRTL8367MAC,
-			FlushMACs:         flushRTL8367MACs,
-			SetFastAging:      setRTL8367FastAging,
-			SetPortLearnLimit: setRTL8367PortLearnLimit,
-			SetPortSTPState:   setRTL8367PortSTPState,
-			SetRMAAction:      setRTL8367RMAAction,
-			SetLAGGroup:       setRTL8367LAGGroup,
+			SetPortAdmin:        setRTL8367PortAdmin,
+			ReadPortLink:        readRTL8367PortLink,
+			ConfigureVLAN:       configureRTL8367VLAN,
+			SetPortVLAN:         setRTL8367PortVLAN,
+			SetPortIsolation:    setRTL8367PortIsolation,
+			AddStaticMAC:        addRTL8367StaticMAC,
+			LookupMAC:           lookupRTL8367MAC,
+			FlushMACs:           flushRTL8367MACs,
+			SetFastAging:        setRTL8367FastAging,
+			SetPortLearnLimit:   setRTL8367PortLearnLimit,
+			SetPortSTPState:     setRTL8367PortSTPState,
+			SetRMAAction:        setRTL8367RMAAction,
+			SetLAGGroup:         setRTL8367LAGGroup,
+			SetIGMPAction:       setRTL8367IGMPAction,
+			AddL2Multicast:      addRTL8367L2Multicast,
+			AddIPv4Multicast:    addRTL8367IPv4Multicast,
+			SetUnknownFloodMask: setRTL8367UnknownFloodMask,
 		},
 	}
 
