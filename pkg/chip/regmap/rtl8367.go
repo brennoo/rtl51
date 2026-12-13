@@ -54,6 +54,14 @@ const (
 	RTL8367RegDW8051Rdy              uint16 = 0x1336
 	RTL8367RegPort0Status            uint16 = 0x1352
 	RTL8367RegMagicID                uint16 = 0x13C2
+	RTL8367RegRLDPCtrl0              uint16 = 0x18E0
+	RTL8367RegRLDPRetryPeriodLoop    uint16 = 0x18E2
+	RTL8367RegRLDPRetryPeriodChk     uint16 = 0x18E3
+	RTL8367RegRLDPTxPortMask         uint16 = 0x18E4
+	RTL8367RegRLDPMagicNum0          uint16 = 0x18E8
+	RTL8367RegRLDPMagicNum1          uint16 = 0x18E9
+	RTL8367RegRLDPMagicNum2          uint16 = 0x18EA
+	RTL8367RegRLDPLoopPortMask       uint16 = 0x18F1
 	RTL8367RegNICRXRDRL              uint16 = 0x1A04
 	RTL8367RegNICRXRDRH              uint16 = 0x1A05
 	RTL8367RegNICTXASRL              uint16 = 0x1A08
@@ -171,6 +179,9 @@ const (
 
 	RTL8367NICIntRXIS uint16 = 0x0080
 	RTL8367NICIntRXIE uint16 = 0x0080
+
+	RTL8367RLDPEnableBit     uint16 = 1 << 0
+	RTL8367RLDPTxMaskDefault uint16 = 0x07FF
 
 	RTL8367MIBCtrl0GlobalResetBit uint16 = 1 << 1
 

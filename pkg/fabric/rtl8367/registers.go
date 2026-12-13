@@ -96,6 +96,14 @@ const (
 	RegDW8051Rdy              = regmap.RTL8367RegDW8051Rdy
 	RegPort0Status            = regmap.RTL8367RegPort0Status // PORT0_STATUS + port
 	RegMagicID                = regmap.RTL8367RegMagicID
+	RegRLDPCtrl0              = regmap.RTL8367RegRLDPCtrl0
+	RegRLDPRetryPeriodLoop    = regmap.RTL8367RegRLDPRetryPeriodLoop
+	RegRLDPRetryPeriodChk     = regmap.RTL8367RegRLDPRetryPeriodChk
+	RegRLDPTxPortMask         = regmap.RTL8367RegRLDPTxPortMask
+	RegRLDPMagicNum0          = regmap.RTL8367RegRLDPMagicNum0
+	RegRLDPMagicNum1          = regmap.RTL8367RegRLDPMagicNum1
+	RegRLDPMagicNum2          = regmap.RTL8367RegRLDPMagicNum2
+	RegRLDPLoopPortMask       = regmap.RTL8367RegRLDPLoopPortMask
 	RegNICRXRDRL              = regmap.RTL8367RegNICRXRDRL
 	RegNICRXRDRH              = regmap.RTL8367RegNICRXRDRH
 	RegNICTXASRL              = regmap.RTL8367RegNICTXASRL
@@ -128,6 +136,12 @@ const (
 const (
 	NICIntRXIS = regmap.RTL8367NICIntRXIS
 	NICIntRXIE = regmap.RTL8367NICIntRXIE
+)
+
+// RLDP control and default port-mask bits.
+const (
+	RLDPEnableBit     = regmap.RTL8367RLDPEnableBit
+	RLDPTxMaskDefault = regmap.RTL8367RLDPTxMaskDefault
 )
 
 // Indirect table controller, VLAN, and port isolation bit definitions.
@@ -406,6 +420,7 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegUnknUCFloodMask] = regmap.RTL8367FloodMaskDefault
 	a.Regs[RegUnknMCFloodMask] = regmap.RTL8367FloodMaskDefault
 	a.Regs[RegBCFloodMask] = regmap.RTL8367FloodMaskDefault
+	a.Regs[RegRLDPTxPortMask] = RLDPTxMaskDefault
 
 	a.Regs[RegPort0Status+uint16(a.cpuPort)] = PortStatusSpeed1000M | PortStatusDuplexBit | PortStatusLinkBit
 	a.bmsrLinkLatchedLow = 0xFF

@@ -46,6 +46,8 @@ type Target struct {
 	AddL2Multicast      func(f fabric.Fabric, mac [6]byte, vid uint16, memberMask uint16)
 	AddIPv4Multicast    func(f fabric.Fabric, dip [4]byte, vid uint16, memberMask uint16)
 	SetUnknownFloodMask func(f fabric.Fabric, unknownUC, unknownMC, broadcast uint16)
+	ConfigureRLDP       func(f fabric.Fabric, enabled bool, periodMS uint16, magic [6]byte)
+	ReadRLDPLoopedMask  func(f fabric.Fabric) uint16
 }
 
 // Run executes the cross-family L2 fabric conformance suite against target.
@@ -739,6 +741,79 @@ func Run(t *testing.T, target Target) {
 			}
 			if got := egressPortMask(f.Ingress(target.PortA, makeFrame(bcast, macA, 0x0806))); got != (1<<target.PortB)|cpuMask {
 				t.Fatalf("broadcast flood = %#x, want PortB+CPU %#x", got, (1<<target.PortB)|cpuMask)
+			}
+		})
+
+		t.Run("RLDPLoopDetection", func(t *testing.T) {
+			if target.ConfigureRLDP == nil || target.ReadRLDPLoopedMask == nil {
+				t.Skip("RLDP hooks not provided")
+			}
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+			if target.SetPortSTPState != nil {
+				// Hardware RLDP probes ignore STP port states.
+				target.SetPortSTPState(f, target.PortA, fabric.STPDisabled)
+			}
+
+			if out := f.SecondTick(); len(out) != 0 {
+				t.Fatalf("SecondTick while RLDP disabled = %+v, want nil", out)
+			}
+
+			magic := [6]byte{0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC}
+			target.ConfigureRLDP(f, true, 2000, magic)
+
+			if out := f.SecondTick(); len(out) != 0 {
+				t.Fatalf("tick 1 before 2s period emitted %+v", out)
+			}
+			probes := f.SecondTick()
+			var probeA []byte
+			for _, e := range probes {
+				if e.Port == target.PortA {
+					probeA = e.Frame
+					break
+				}
+			}
+			if probeA == nil {
+				t.Fatalf("no RLDP probe emitted on STP-disabled PortA (%d): %+v", target.PortA, probes)
+			}
+
+			if out := f.Ingress(target.PortB, probeA); len(out) != 0 {
+				t.Fatalf("own RLDP probe forwarded: %+v", out)
+			}
+			wantMask := uint16(1<<target.PortA) | uint16(1<<target.PortB)
+			if got := target.ReadRLDPLoopedMask(f); got != wantMask {
+				t.Fatalf("looped mask = %#04x, want %#04x", got, wantMask)
+			}
+
+			foreign := append([]byte(nil), probeA...)
+			foreign[6] ^= 0x02
+			if out := f.Ingress(target.PortC, foreign); len(out) == 0 {
+				t.Fatalf("foreign RLDP probe was consumed instead of forwarded")
+			}
+			if got := target.ReadRLDPLoopedMask(f); got != wantMask {
+				t.Fatalf("foreign probe altered looped mask = %#04x", got)
+			}
+
+			// Retained across one check period, cleared after a quiet period.
+			f.SecondTick()
+			f.SecondTick()
+			if got := target.ReadRLDPLoopedMask(f); got != wantMask {
+				t.Fatalf("looped mask after 1 period = %#04x, want retained %#04x", got, wantMask)
+			}
+			f.SecondTick()
+			f.SecondTick()
+			if got := target.ReadRLDPLoopedMask(f); got != 0 {
+				t.Fatalf("looped mask after quiet period = %#04x, want 0", got)
+			}
+
+			// Disabling clears pending state.
+			f.Ingress(target.PortB, probeA)
+			target.ConfigureRLDP(f, false, 0, [6]byte{})
+			f.SecondTick()
+			if got := target.ReadRLDPLoopedMask(f); got != 0 {
+				t.Fatalf("looped mask after disable = %#04x, want 0", got)
 			}
 		})
 	})
