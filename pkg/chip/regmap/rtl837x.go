@@ -68,6 +68,7 @@ const (
 	RTL837xL2DataOutA         uint16 = 0x5CCC
 	RTL837xL2DataOutB         uint16 = 0x5CD0
 	RTL837xL2DataOutC         uint16 = 0x5CD4
+	RTL837xClkCtrl            uint16 = 0x6040
 	RTL837xSMIPortMask        uint16 = 0x6334
 	RTL837xLinksSts           uint16 = 0x63E8
 	RTL837xLinks              uint16 = 0x63F0
@@ -87,10 +88,13 @@ const (
 	RTL837xBondInfo           uint16 = 0x7F60
 )
 
-// RTL837x NIC interrupt and software reset register bits.
+// RTL837x NIC interrupt, software reset, and clock control register bits.
 const (
-	RTL837xNICIntRXIS   uint32 = 1 << 1
-	RTL837xNICIntRXIE   uint32 = 1 << 1
-	RTL837xResetChipBit uint32 = 1 << 0
-	RTL837xResetNICBit  uint32 = 1 << 2
+	RTL837xNICIntRXIS      uint32 = 1 << 1
+	RTL837xNICIntRXIE      uint32 = 1 << 1
+	RTL837xResetChipBit    uint32 = 1 << 0
+	RTL837xResetNICBit     uint32 = 1 << 2
+	RTL837xClkCtrlDefault  uint32 = 0x00001101
+	RTL837xClkCtrlSelShift        = 4
+	RTL837xClkCtrlSelMask  uint32 = 0x3
 )

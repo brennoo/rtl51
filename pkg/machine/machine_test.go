@@ -432,3 +432,66 @@ func TestMachineCPUUnsupportedWiring(t *testing.T) {
 		}
 	}
 }
+
+func TestRTL837xDynamicClockReg6040AgingAndReset(t *testing.T) {
+	var traceBuf bytes.Buffer
+	tr := soc.NewTracer(&traceBuf, soc.TraceReg, soc.TraceText)
+
+	raw := minimalLoopImage()
+	// At PC=0x0010, write 0x00001031 (bits 5:4 = 3 -> 20.8 MHz) to RegClkCtrl (0x6040), then loop at 0x0000.
+	prog := []byte{
+		0x75, soc.SFR_REG_ADDRH, 0x60,
+		0x75, soc.SFR_REG_ADDRL, 0x40,
+		0x75, soc.SFR_DATA_24, 0x00,
+		0x75, soc.SFR_DATA_16, 0x00,
+		0x75, soc.SFR_DATA_8, 0x10,
+		0x75, soc.SFR_DATA_0, 0x31,
+		0x75, soc.SFR_EXEC_GO, soc.ExecWriteReg,
+		0x02, 0x00, 0x00, // LJMP 0x0000
+	}
+	copy(raw[2+0x0010:], prog)
+
+	m, err := New(raw, firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.FamilyRTL837x,
+	}, Options{Tracer: tr})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if m.CyclesPerSecond() != rtl837x.CyclesPerSecond {
+		t.Fatalf("initial CyclesPerSecond = %d, want %d", m.CyclesPerSecond(), rtl837x.CyclesPerSecond)
+	}
+
+	m.CPU.PC = 0x0010
+	m.StepBatch(32)
+	const cps20M8 = 5_200_000
+	if got := m.CyclesPerSecond(); got != cps20M8 {
+		t.Fatalf("after 0x6040=0x1031 CyclesPerSecond = %d, want %d", got, cps20M8)
+	}
+	out := traceBuf.String()
+	if !strings.Contains(out, "addr=0x6040") || !strings.Contains(out, "rtl837x-clk") || !strings.Contains(out, "20800000Hz") {
+		t.Fatalf("trace output missing 0x6040 clock transition:\n%s", out)
+	}
+
+	// Verify 1 Hz L2 aging tracks the 5.2M cycles/s rate instead of 31.25M.
+	f := m.Fabric.(*rtl837x.Fabric)
+	a := f.ASIC
+	a.Regs[rtl837x.RegL2AgeCtrl] = 1
+	rec := rtl837x.EncodeL2Unicast([6]byte{2, 0, 0, 0, 0, 1}, 1, 2, false, 7)
+	a.Regs[rtl837x.RegTblDataInA], a.Regs[rtl837x.RegTblDataInB], a.Regs[rtl837x.RegTblDataInC] = rec[0], rec[1], rec[2]
+	a.WriteReg(rtl837x.RegTblCtrl, (0x04<<8)|0x03)
+
+	base := m.Cycles()
+	for m.Cycles()-base < cps20M8 {
+		m.StepBatch(100_000)
+	}
+	if got := (a.L2Table[0][2] >> 2) & 0x07; got != 6 {
+		t.Fatalf("L2 entry age after 5.2M cycles @20.8MHz = %d, want 6", got)
+	}
+
+	// Soft reset restores default 125 MHz clock.
+	a.WriteReg(rtl837x.RegReset, rtl837x.ResetChipBit)
+	if got := m.CyclesPerSecond(); got != rtl837x.CyclesPerSecond {
+		t.Fatalf("after soft reset CyclesPerSecond = %d, want %d", got, rtl837x.CyclesPerSecond)
+	}
+}

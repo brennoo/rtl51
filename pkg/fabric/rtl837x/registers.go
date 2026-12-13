@@ -77,6 +77,7 @@ const (
 	RegL2DataOutA      = regmap.RTL837xL2DataOutA
 	RegL2DataOutB      = regmap.RTL837xL2DataOutB
 	RegL2DataOutC      = regmap.RTL837xL2DataOutC
+	RegClkCtrl         = regmap.RTL837xClkCtrl     // bits 5:4: DW8051 clock selector (0=125MHz, 1=62.5MHz, 2=31.25MHz, 3=20.8MHz)
 	RegSMIPortMask     = regmap.RTL837xSMIPortMask // bitmask of copper PHY ports polled over SMI [PROBE]
 	RegLinksSts        = regmap.RTL837xLinksSts    // bits 9:0 LINK_STS, bits 25:16 MAC_LINK_STS [SDK]
 	RegLinks           = regmap.RTL837xLinks       // speed nibble per port (ports 0..7)
@@ -104,9 +105,29 @@ const (
 
 // RegReset (0x0024) self-clearing software reset trigger bits [SDK/PROBE].
 const (
-	ResetChipBit = regmap.RTL837xResetChipBit // full chip / SoC soft reset (SW_CHIP_RST / RESET_SOC_BIT)
-	ResetNICBit  = regmap.RTL837xResetNICBit  // CPU NIC DMA ring reset (SW_NIC_RST / RESET_NIC_BIT)
+	ResetChipBit   = regmap.RTL837xResetChipBit // full chip / SoC soft reset (SW_CHIP_RST / RESET_SOC_BIT)
+	ResetNICBit    = regmap.RTL837xResetNICBit  // CPU NIC DMA ring reset (SW_NIC_RST / RESET_NIC_BIT)
+	ClkCtrlDefault = regmap.RTL837xClkCtrlDefault
 )
+
+// SystemClockHzFromClkCtrl decodes the DW8051 clock frequency in Hz from RegClkCtrl (0x6040[5:4]).
+func SystemClockHzFromClkCtrl(reg6040 uint32) uint64 {
+	switch (reg6040 >> regmap.RTL837xClkCtrlSelShift) & regmap.RTL837xClkCtrlSelMask {
+	case 0:
+		return 125_000_000
+	case 1:
+		return 62_500_000
+	case 2:
+		return 31_250_000
+	default:
+		return 20_800_000
+	}
+}
+
+// CyclesPerSecondFromClkCtrl converts RegClkCtrl (0x6040) to DW8051 instruction cycles/s.
+func CyclesPerSecondFromClkCtrl(reg6040 uint32) uint64 {
+	return SystemClockHzFromClkCtrl(reg6040) / clocksPerCycle
+}
 
 // Port MIB counters by hardware MIB_ID [SDK rtk_stat_port_type_t / 2]. Ids 0..7, 46 and 47 are 64-bit.
 // The others are two 32-bit counters: the even SDK id in the high word (read from 0x0F64) and the odd
@@ -165,9 +186,10 @@ type ASIC struct {
 	portPeerSpeed     [numChipPorts]PortSpeed
 	portAdminDisabled uint16 // bit p set when front chip port p is administratively disabled
 
-	cpu         *mcs51.CPU
-	tracer      atomic.Pointer[soc.Tracer]
-	unsupported soc.UnsupportedReporter
+	cpu             *mcs51.CPU
+	tracer          atomic.Pointer[soc.Tracer]
+	unsupported     soc.UnsupportedReporter
+	cyclesPerSecond atomic.Uint64
 
 	OnRegWrite  func(reg uint16, val uint32)
 	OnRegRead   func(reg uint16) (uint32, bool)
@@ -196,6 +218,14 @@ func (a *ASIC) SetTracer(t *soc.Tracer) {
 // Tracer returns the currently attached switchcore Tracer.
 func (a *ASIC) Tracer() *soc.Tracer {
 	return a.tracer.Load()
+}
+
+// CyclesPerSecond returns the current DW8051 instruction cycle rate derived from RegClkCtrl (0x6040).
+func (a *ASIC) CyclesPerSecond() uint64 {
+	if cps := a.cyclesPerSecond.Load(); cps > 0 {
+		return cps
+	}
+	return CyclesPerSecond
 }
 
 // NewASIC initializes the Switchcore register file with the RTL8372/RTL8373 Rev C power-on defaults
@@ -234,6 +264,8 @@ func (a *ASIC) Reset() {
 
 func (a *ASIC) initDefaults() {
 	a.Regs[RegModelNameInfo] = a.chipID
+	a.Regs[RegClkCtrl] = ClkCtrlDefault
+	a.cyclesPerSecond.Store(CyclesPerSecondFromClkCtrl(ClkCtrlDefault))
 	// RTL8373_CHIP_INFO_ADDR (0x000C): RL_VID (bits 31:28) = 2 (Rev C), RL_ID = 0x6818
 	a.Regs[RegChipInfo] = 0x20006818
 	// Deterministic non-zero chip UUID, lot number, and RNG seed for RTLPlayground LAA MAC & session IDs.
@@ -639,6 +671,23 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 				}
 			}
 			a.Regs[RegTblCtrl] = val &^ 0x01
+		}
+
+	case RegClkCtrl:
+		hz := SystemClockHzFromClkCtrl(val)
+		cps := hz / clocksPerCycle
+		if prev := a.cyclesPerSecond.Swap(cps); prev != cps {
+			if tr := a.tracer.Load(); tr.Enabled(soc.TraceReg) {
+				tr.EmitCPU(soc.TraceReg, a.cpu, soc.TraceEvent{
+					Op:       "clock",
+					Target:   "rtl837x-clk",
+					Addr:     uint32(RegClkCtrl),
+					HasAddr:  true,
+					Value:    val,
+					HasValue: true,
+					Detail:   fmt.Sprintf("%dHz (%d cycles/s)", hz, cps),
+				})
+			}
 		}
 
 	default:
