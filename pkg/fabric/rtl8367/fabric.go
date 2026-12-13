@@ -81,10 +81,10 @@ func (f *Fabric) CyclesPerSecond() uint64 {
 	return f.ASIC.CyclesPerSecond()
 }
 
-// SecondTick performs per-second fabric housekeeping (dynamic L2 LUT aging).
+// SecondTick performs per-second fabric housekeeping (dynamic L2 LUT aging and RLDP probes).
 func (f *Fabric) SecondTick() []soc.Egress {
 	f.Switch.AgeTick()
-	return nil
+	return f.Switch.RLDPTick()
 }
 
 // Reset restores volatile switchcore, NIC DMA, and forwarding state to power-on defaults.

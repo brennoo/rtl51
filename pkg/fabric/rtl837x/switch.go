@@ -51,7 +51,6 @@ const (
 	frontPorts  = allPorts &^ cpuMask
 
 	trkGroups = 4
-	rldpProto = 0x03 // RLDP protocol byte after EtherType 0x8899 [assumed]
 )
 
 var bcastDA = []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
@@ -66,11 +65,10 @@ type Egress = soc.Egress
 // Switch is the RTL837x forwarding engine; all forwarding state lives in the ASIC's registers and tables.
 // It reads Regs directly (ReadReg hooks take the NIC lock) and must run serialised with the CPU.
 type Switch struct {
-	MAC       [6]byte // switch MAC: RLDP probe SA
-	asic      *ASIC
-	ageClock  fabric.AgeClock // AgeTick calls since the last aging pass
-	rldpTicks uint32          // RLDPTick calls since the last probe round
-	rldpSeen  uint16          // ports that received an own probe this period
+	MAC      [6]byte // switch MAC: RLDP probe SA
+	asic     *ASIC
+	ageClock fabric.AgeClock  // AgeTick calls since the last aging pass
+	rldp     fabric.RLDPState // 1 Hz RLDP check timer and looped-port accumulator
 }
 
 // NewSwitch creates a forwarding engine over asic's tables and registers.
@@ -81,8 +79,7 @@ func NewSwitch(asic *ASIC) *Switch {
 // Reset clears volatile forwarding-engine timer and RLDP loop-detection state.
 func (s *Switch) Reset() {
 	s.ageClock.Reset()
-	s.rldpTicks = 0
-	s.rldpSeen = 0
+	s.rldp.Reset()
 }
 
 func (s *Switch) reg(r uint16) uint32 { return s.asic.Regs[r] }
@@ -442,37 +439,28 @@ func (s *Switch) lagSelect(p uint8, f *fabric.Frame, set, cands uint16) uint16 {
 	return fabric.ApplyLAG(p, f, groups[:], set, cands, up)
 }
 
+func (s *Switch) rldpMagic() [8]byte {
+	var magic [8]byte
+	binary.BigEndian.PutUint32(magic[0:4], s.reg(RegRLDPMagic0))
+	binary.BigEndian.PutUint32(magic[4:8], s.reg(RegRLDPMagic1))
+	return magic
+}
+
 // RLDPTick is one tick of the emulated 1 Hz clock. With RLDP_EN, every check period it publishes the
 // ports that saw an own probe since the last round to LOOPED_STATE and sends an untagged probe out of
 // every link-up front port, regardless of STP and VLAN. Probe: broadcast, SA switch MAC, 0x8899,
 // proto 3, magic, tx port [assumed format].
 func (s *Switch) RLDPTick() []Egress {
 	if s.reg(RegRLDPCtrl)&1 == 0 {
-		s.asic.Regs[RegRLDPLoopedState], s.rldpSeen, s.rldpTicks = 0, 0, 0
+		s.rldp.Reset()
+		s.asic.Regs[RegRLDPLoopedState] = 0
 		return nil
 	}
-	period := max(1, (s.reg(RegRLDPTimeCtrl)&0xFFFF+999)/1000)
-	if s.rldpTicks++; s.rldpTicks < period {
-		return nil
-	}
-	s.rldpTicks = 0
-	s.asic.Regs[RegRLDPLoopedState] = uint32(s.rldpSeen)
-	s.rldpSeen = 0
-	probe := append(bytes.Clone(bcastDA), s.MAC[:]...)
-	probe = append(probe, 0x88, 0x99, rldpProto)
-	probe = binary.BigEndian.AppendUint32(probe, s.reg(RegRLDPMagic0))
-	probe = binary.BigEndian.AppendUint32(probe, s.reg(RegRLDPMagic1))
-	portOff := len(probe)
-	probe = append(probe, make([]byte, 60-portOff)...)
-	var out []Egress
-	up := s.activePorts() & uint16(s.reg(RegLinksSts))
-	for q := range uint8(CPUPort) {
-		if up>>q&1 == 0 {
-			continue
-		}
-		b := bytes.Clone(probe)
-		b[portOff] = q
-		out = append(out, Egress{Port: q, SrcPort: CPUPort, Frame: b})
+	magic := s.rldpMagic()
+	txMask := s.activePorts() & uint16(s.reg(RegLinksSts))
+	looped, out, update := s.rldp.Tick(true, s.reg(RegRLDPTimeCtrl)&0xFFFF, txMask, s.MAC, magic[:], CPUPort, CPUPort)
+	if update {
+		s.asic.Regs[RegRLDPLoopedState] = uint32(looped)
 	}
 	return out
 }
@@ -480,16 +468,15 @@ func (s *Switch) RLDPTick() []Egress {
 // rldpReceive consumes an own probe (SA switch MAC, matching magic), marking the receive and transmit
 // ports looped.
 func (s *Switch) rldpReceive(p uint8, f *fabric.Frame) bool {
-	b := f.Body
-	if s.reg(RegRLDPCtrl)&1 == 0 || f.Tagged || f.Etype != RTLTagEtherType || len(b) < 12 || b[2] != rldpProto ||
-		!bytes.Equal(f.Src(), s.MAC[:]) ||
-		binary.BigEndian.Uint32(b[3:7]) != s.reg(RegRLDPMagic0) || binary.BigEndian.Uint32(b[7:11]) != s.reg(RegRLDPMagic1) {
+	if s.reg(RegRLDPCtrl)&1 == 0 || f.Tagged || f.Etype != fabric.RLDPEtherType {
 		return false
 	}
-	looped := uint16(1)<<p | (uint16(1)<<(b[11]&0x0F))&frontPorts
-	s.rldpSeen |= looped
-	s.asic.Regs[RegRLDPLoopedState] |= uint32(looped)
-	return true
+	magic := s.rldpMagic()
+	looped, consumed := s.rldp.Receive(true, p, f, s.MAC, magic[:], frontPorts)
+	if consumed {
+		s.asic.Regs[RegRLDPLoopedState] |= uint32(looped)
+	}
+	return consumed
 }
 
 // ucastLookup finds a known unicast destination (IVL key MAC+VID).

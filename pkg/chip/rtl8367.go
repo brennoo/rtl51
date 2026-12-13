@@ -56,7 +56,7 @@ var specRTL8367 = Spec{
 		FeatureRSTP:          {Status: StatusSupported, Notes: "MSTI 0 per-port states (0x0A00..0x0A01) with BPDU bypass; RMA 0x0800..0x0833 (incl. CDP/CSSTP/LLDP)"},
 		FeatureLACP:          {Status: StatusSupported, Notes: "Static LAG groups (0x08D0, 4-port slices), 7-bit hash selector (0x08CF), LACP trap via RMA 0x0802"},
 		FeatureIGMP:          {Status: StatusPartial, Notes: "Per-port IGMP/MLD trap/drop/flood (0x1C05..0x1C0C, 0x1CB0..0x1CB2), L2MC/IPMCv4 LUT, unknown MC behavior & flood masks (0x0890..0x0892, 0x08C9..0x08CD/0x08D5); no autonomous ASIC snooping"},
-		FeatureRLDP:          {Status: StatusUnsupported, Notes: "Pending Phase 2 L2 port"},
+		FeatureRLDP:          {Status: StatusSupported, Notes: "1 Hz RLDP probes (0x18E0, 0x18E2..0x18E4, 0x18E8..0x18EA) and RLDP_LOOP_PMSK (0x18F1) detection"},
 		FeatureSFPDDM:        {Status: StatusNotApplicable, Notes: "UTP copper family; no SFP+ I2C cages"},
 		FeaturePoE:           {Status: StatusUnsupported, Notes: "External PSE controller unmodeled"},
 		FeatureACL:           {Status: StatusUnsupported, Notes: "General hardware ACL engine unmodeled"},

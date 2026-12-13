@@ -15,6 +15,7 @@ type Switch struct {
 	cpuPort   uint8
 	frontMask uint16
 	ageClock  fabric.AgeClock
+	rldp      fabric.RLDPState
 }
 
 // NewSwitch constructs a forwarding engine matching asic's chip port topology.
@@ -30,6 +31,7 @@ func NewSwitch(asic *ASIC) *Switch {
 // Reset clears forwarding-engine aging state while preserving switch identity and port topology.
 func (s *Switch) Reset() {
 	s.ageClock.Reset()
+	s.rldp.Reset()
 }
 
 // AgeTick advances the 1 Hz L2 aging clock and expires dynamic LUT entries whose age reaches zero.
@@ -159,6 +161,10 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 		return nil
 	}
 	s.asic.CountRX(srcPort, raw)
+	if s.rldpReceive(srcPort, &f) {
+		s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionDrop, "rldp-probe", "", 0, nil)
+		return nil
+	}
 	da := [6]byte(f.Dst())
 	sa := [6]byte(f.Src())
 

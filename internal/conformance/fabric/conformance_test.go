@@ -391,6 +391,38 @@ func setRTL8367UnknownFloodMask(f fabric.Fabric, unknownUC, unknownMC, broadcast
 	a.WriteReg16(rtl8367.RegBCFloodMask, broadcast)
 }
 
+func configureRTL837xRLDP(f fabric.Fabric, enabled bool, periodMS uint16, magic [6]byte) {
+	a := f.(*rtl837x.Fabric).ASIC
+	if !enabled {
+		a.Regs[rtl837x.RegRLDPCtrl] = 0
+		return
+	}
+	a.Regs[rtl837x.RegRLDPCtrl] = 0x21
+	a.Regs[rtl837x.RegRLDPTimeCtrl] = (uint32(periodMS) << 16) | uint32(periodMS)
+	a.Regs[rtl837x.RegRLDPMagic0] = binary.BigEndian.Uint32(magic[0:4])
+	a.Regs[rtl837x.RegRLDPMagic1] = uint32(binary.BigEndian.Uint16(magic[4:6])) << 16
+}
+
+func readRTL837xRLDPLoopedMask(f fabric.Fabric) uint16 {
+	return uint16(f.(*rtl837x.Fabric).ASIC.Regs[rtl837x.RegRLDPLoopedState])
+}
+
+func configureRTL8367RLDP(f fabric.Fabric, enabled bool, periodMS uint16, magic [6]byte) {
+	a := f.(*rtl8367.Fabric).ASIC
+	if !enabled {
+		a.WriteReg16(rtl8367.RegRLDPCtrl0, 0)
+		return
+	}
+	a.WriteReg16(rtl8367.RegRLDPRetryPeriodChk, periodMS)
+	a.WriteReg16(rtl8367.RegRLDPRetryPeriodLoop, periodMS)
+	a.SetRLDPMagic(magic)
+	a.WriteReg16(rtl8367.RegRLDPCtrl0, rtl8367.RLDPEnableBit)
+}
+
+func readRTL8367RLDPLoopedMask(f fabric.Fabric) uint16 {
+	return f.(*rtl8367.Fabric).ASIC.ReadReg16(rtl8367.RegRLDPLoopPortMask)
+}
+
 func TestFabricConformance(t *testing.T) {
 	targets := []fabricconf.Target{
 		{
@@ -426,6 +458,8 @@ func TestFabricConformance(t *testing.T) {
 			AddL2Multicast:      addRTL837xL2Multicast,
 			AddIPv4Multicast:    addRTL837xIPv4Multicast,
 			SetUnknownFloodMask: setRTL837xUnknownFloodMask,
+			ConfigureRLDP:       configureRTL837xRLDP,
+			ReadRLDPLoopedMask:  readRTL837xRLDPLoopedMask,
 		},
 		{
 			Name:   "RTL8372",
@@ -460,6 +494,8 @@ func TestFabricConformance(t *testing.T) {
 			AddL2Multicast:      addRTL837xL2Multicast,
 			AddIPv4Multicast:    addRTL837xIPv4Multicast,
 			SetUnknownFloodMask: setRTL837xUnknownFloodMask,
+			ConfigureRLDP:       configureRTL837xRLDP,
+			ReadRLDPLoopedMask:  readRTL837xRLDPLoopedMask,
 		},
 		{
 			Name:   "RTL8370B",
@@ -493,6 +529,8 @@ func TestFabricConformance(t *testing.T) {
 			AddL2Multicast:      addRTL8367L2Multicast,
 			AddIPv4Multicast:    addRTL8367IPv4Multicast,
 			SetUnknownFloodMask: setRTL8367UnknownFloodMask,
+			ConfigureRLDP:       configureRTL8367RLDP,
+			ReadRLDPLoopedMask:  readRTL8367RLDPLoopedMask,
 		},
 		{
 			Name:   "RTL8367C",
@@ -526,6 +564,8 @@ func TestFabricConformance(t *testing.T) {
 			AddL2Multicast:      addRTL8367L2Multicast,
 			AddIPv4Multicast:    addRTL8367IPv4Multicast,
 			SetUnknownFloodMask: setRTL8367UnknownFloodMask,
+			ConfigureRLDP:       configureRTL8367RLDP,
+			ReadRLDPLoopedMask:  readRTL8367RLDPLoopedMask,
 		},
 	}
 
