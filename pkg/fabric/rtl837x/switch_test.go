@@ -1053,3 +1053,43 @@ func TestExplainDisabledTracerNoOp(t *testing.T) {
 		t.Fatalf("disabled emitExplain allocated %v or wrote %q", allocs, out.String())
 	}
 }
+
+func TestUnsupportedReporting(t *testing.T) {
+	tracker := soc.NewUnsupportedTracker(nil)
+	f, err := New(fabric.Config{ChipID: chip8373, Unsupported: tracker}, fabric.Callbacks{})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	a, sw := f.ASIC, f.Switch
+	programVendorRegs(a)
+	a.SetPortAttached(0, true)
+	a.SetPortAttached(1, true)
+
+	// Negative checks: modeled tables, LACP rule 58, and zeroed ACL rule must not trigger unsupported.
+	a.WriteReg(RegTblCtrl, (1<<16)|(0x03<<8)|0x01)
+	a.WriteReg(RegACLActCtrl+4*aclRuleLACP, 0x24)
+	a.WriteReg(RegACLActCtrl+4*7, 0)
+	if tracker.Len() != 0 {
+		t.Fatalf("unexpected unsupported entries after modeled/zero writes: %+v", tracker.Snapshot())
+	}
+
+	// Unmodeled table access, ACL rule != 58, and IGMPActionASIC.
+	a.WriteReg(RegTblCtrl, (5<<16)|(0x07<<8)|0x03)
+	a.WriteReg(RegACLActCtrl+4*3, 0x20)
+	shift, _ := fabric.IGMPv2.Shift()
+	a.WriteReg(RegIGMPPortCtrl, uint32(fabric.IGMPActionASIC)<<shift)
+	igmp := eth([6]byte{0x01, 0x00, 0x5E, 0x00, 0x00, 0x16}, macA, -1, 0x0800,
+		0x45, 0x00, 0x00, 0x1C, 0, 0, 0, 0, 1, 2, 0, 0, 192, 168, 1, 10, 224, 0, 0, 0x16,
+		0x16, 0x00, 0x00, 0x00, 224, 0, 0, 1)
+	sw.Ingress(0, igmp)
+
+	got := make(map[string]bool)
+	for _, ev := range tracker.Snapshot() {
+		got[ev.Subsystem+":"+ev.Key] = true
+	}
+	for _, want := range []string{"rtl837x-table:tbl-0x07", "rtl837x-acl:acl-rule-3", "rtl837x-igmp:igmp-asic-port-0"} {
+		if !got[want] {
+			t.Fatalf("missing unsupported event %q; snapshot=%+v", want, tracker.Snapshot())
+		}
+	}
+}

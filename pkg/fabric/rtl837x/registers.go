@@ -2,6 +2,7 @@ package rtl837x
 
 import (
 	"bytes"
+	"fmt"
 	"sync/atomic"
 
 	"github.com/brennoo/rtl51/pkg/chip"
@@ -164,6 +165,7 @@ type ASIC struct {
 	portPeerSpeed     [numChipPorts]PortSpeed
 	portAdminDisabled uint16 // bit p set when front chip port p is administratively disabled
 
+	cpu         *mcs51.CPU
 	tracer      atomic.Pointer[soc.Tracer]
 	unsupported soc.UnsupportedReporter
 
@@ -171,6 +173,19 @@ type ASIC struct {
 	OnRegRead   func(reg uint16) (uint32, bool)
 	OnSoftReset func()
 	OnNICReset  func()
+}
+
+var rtl837xUnsupportedRegRules = []soc.UnsupportedRegRule{
+	{
+		Subsystem:   "rtl837x-acl",
+		KeyPrefix:   "acl-rule-",
+		KeyByIndex:  true,
+		Start:       RegACLActCtrl,
+		End:         RegACLActCtrl + 4*63,
+		Stride:      4,
+		IgnoreValue: 0,
+		SkipReg:     RegACLActCtrl + 4*aclRuleLACP,
+	},
 }
 
 // SetTracer attaches an optional Tracer for switchcore register and PHY events.
@@ -335,6 +350,7 @@ func (a *ASIC) WriteSMI(phyMask uint16, dev uint8, reg uint16, val uint16) {
 
 // AttachSFRs hooks SFR_EXEC_GO (0xA0) and SFR_EXEC_STATUS (0xA1) onto the DW8051 CPU.
 func (a *ASIC) AttachSFRs(cpu *mcs51.CPU) {
+	a.cpu = cpu
 	soc.AttachRegBus32(cpu, a)
 }
 
@@ -617,9 +633,16 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 				}
 			case 0x04: // TBL_L2_UNICAST
 				a.handleL2TableAccess(int(entry), isWrite)
+			default:
+				if a.unsupported != nil {
+					soc.ReportUnsupported(a.unsupported, "rtl837x-table", fmt.Sprintf("tbl-0x%02X", tblType), fmt.Sprintf("entry=0x%04X write=%v", entry, isWrite), a.cpu)
+				}
 			}
 			a.Regs[RegTblCtrl] = val &^ 0x01
 		}
+
+	default:
+		soc.ReportUnsupportedRegWrite(a.unsupported, rtl837xUnsupportedRegRules, reg, val, 8, a.cpu)
 	}
 
 	if a.OnRegWrite != nil {

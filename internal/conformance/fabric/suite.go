@@ -1,8 +1,11 @@
 package fabricconf
 
 import (
+	"bytes"
 	"encoding/binary"
+	jsonv2 "encoding/json/v2"
 	"math/bits"
+	"strings"
 	"testing"
 
 	"github.com/brennoo/rtl51/pkg/chip"
@@ -931,6 +934,125 @@ func Run(t *testing.T, target Target) {
 			mibCPU := target.ReadPortMIB(f, cpuPort)
 			if mibCPU.OutDiscards != 1 {
 				t.Fatalf("CPU OutDiscards = %d, want 1", mibCPU.OutDiscards)
+			}
+		})
+
+		t.Run("ExplainTraceCompleteness", func(t *testing.T) {
+			if target.ConfigureVLAN == nil || target.SetPortVLAN == nil || target.SetPortSTPState == nil {
+				t.Skip("VLAN or STP hooks not provided")
+			}
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			var buf bytes.Buffer
+			tr := soc.NewTracer(&buf, soc.TraceSwitch, soc.TraceJSONL)
+			traceable, ok := f.(soc.Traceable)
+			if !ok {
+				t.Fatalf("%T does not implement soc.Traceable", f)
+			}
+			traceable.SetTracer(tr)
+
+			cpuPort := target.Model.CPUPort
+			cpuMask := uint16(1) << cpuPort
+			mbr := uint16(1<<target.PortA) | uint16(1<<target.PortB) | uint16(1<<target.PortC) | cpuMask
+			untag := uint16(1 << target.PortB) // PortB egresses untagged; PortA/PortC egress tagged
+			target.ConfigureVLAN(f, 100, mbr, untag)
+			target.SetPortVLAN(f, target.PortA, 100, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 100, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortC, 100, fabric.AcceptAll, true)
+
+			type switchTraceLine struct {
+				Category string         `json:"category"`
+				Fields   fabric.Explain `json:"fields"`
+			}
+			lastExplain := func(t *testing.T) fabric.Explain {
+				t.Helper()
+				raw := strings.TrimSpace(buf.String())
+				if raw == "" {
+					t.Fatal("expected TraceSwitch output, got empty buffer")
+				}
+				lines := strings.Split(raw, "\n")
+				var rec switchTraceLine
+				if err := jsonv2.Unmarshal([]byte(lines[len(lines)-1]), &rec); err != nil {
+					t.Fatalf("unmarshal explain line %q: %v", lines[len(lines)-1], err)
+				}
+				if rec.Category != "switch" {
+					t.Fatalf("category = %q, want %q", rec.Category, "switch")
+				}
+				buf.Reset()
+				return rec.Fields
+			}
+
+			// 1. Unknown unicast floods (macA learned on PortA; PortB untagged, PortC tagged VID 100).
+			f.Ingress(target.PortA, makeFrame(macB, macA, 0x0800))
+			ex := lastExplain(t)
+			if ex.Action != fabric.ActionFlood || ex.Classified != 100 || ex.SrcPort != target.PortA || len(ex.EgressPorts) == 0 {
+				t.Fatalf("flood explain = %+v", ex)
+			}
+			var sawPortB, sawPortC bool
+			for _, ed := range ex.EgressPorts {
+				switch ed.Port {
+				case target.PortB:
+					sawPortB = true
+					if ed.Tagged {
+						t.Fatalf("PortB should egress untagged, got %+v", ed)
+					}
+				case target.PortC:
+					sawPortC = true
+					if !ed.Tagged || ed.VID != 100 {
+						t.Fatalf("PortC should egress tagged VID 100, got %+v", ed)
+					}
+				}
+			}
+			if !sawPortB || !sawPortC {
+				t.Fatalf("flood explain missing PortB/PortC in egress: %+v", ex.EgressPorts)
+			}
+
+			// 2. Learned unicast forwards to PortA (tagged VID 100).
+			f.Ingress(target.PortB, makeFrame(macA, macB, 0x0800))
+			ex = lastExplain(t)
+			if ex.Action != fabric.ActionForward || ex.Classified != 100 || len(ex.EgressPorts) != 1 ||
+				ex.EgressPorts[0].Port != target.PortA || !ex.EgressPorts[0].Tagged || ex.EgressPorts[0].VID != 100 {
+				t.Fatalf("forward explain = %+v", ex)
+			}
+
+			// 3. BPDU traps to CPU port with TrapReason.
+			f.Ingress(target.PortA, makeFrame(bpdu, macA, 0x0026))
+			ex = lastExplain(t)
+			if ex.Action != fabric.ActionTrap || ex.TrapReason == "" ||
+				len(ex.EgressPorts) != 1 || ex.EgressPorts[0].Port != cpuPort {
+				t.Fatalf("trap explain = %+v", ex)
+			}
+
+			// 4. LAG destination selects a single member port.
+			if target.SetLAGGroup != nil {
+				lagMask := uint16(1<<target.PortA) | uint16(1<<target.PortB)
+				target.SetLAGGroup(f, 0, lagMask, fabric.LAGHashSMAC)
+				f.Ingress(target.PortC, makeFrame(macA, macC, 0x0800))
+				ex = lastExplain(t)
+				if ex.Action != fabric.ActionForward || len(ex.EgressPorts) != 1 || (lagMask&(1<<ex.EgressPorts[0].Port)) == 0 {
+					t.Fatalf("LAG forward explain = %+v (lagMask=%#x)", ex, lagMask)
+				}
+				target.SetLAGGroup(f, 0, 0, fabric.LAGHashSMAC)
+			}
+
+			// 5. Policy drop emits ActionDrop with empty EgressPorts and non-empty DropReason.
+			target.SetPortVLAN(f, target.PortA, 100, fabric.AcceptTaggedOnly, true)
+			f.Ingress(target.PortA, makeFrame(macB, macA, 0x0800))
+			ex = lastExplain(t)
+			if ex.Action != fabric.ActionDrop || ex.DropReason == "" || len(ex.EgressPorts) != 0 {
+				t.Fatalf("drop explain = %+v", ex)
+			}
+
+			// 6. Clearing tracer stops emitting explain lines.
+			target.SetPortVLAN(f, target.PortA, 100, fabric.AcceptAll, true)
+			buf.Reset()
+			traceable.SetTracer(nil)
+			f.Ingress(target.PortA, makeFrame(macB, macA, 0x0800))
+			if buf.Len() != 0 {
+				t.Fatalf("expected zero explain output after SetTracer(nil), got %q", buf.String())
 			}
 		})
 	})

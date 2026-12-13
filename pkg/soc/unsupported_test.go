@@ -145,3 +145,94 @@ func TestFlashControllerRoutesUnhandledToUnsupportedTracker(t *testing.T) {
 		t.Fatalf("Snapshot = %+v", snap)
 	}
 }
+
+func TestReportUnsupportedHelpers(t *testing.T) {
+	// Nil reporter must be safe and allocate nothing.
+	ReportUnsupported(nil, "sub", "k", "detail", nil)
+	rules := []UnsupportedRegRule{
+		{
+			Subsystem:   "test-mirror",
+			KeyExact:    "mirror-ctrl",
+			Start:       0x09DA,
+			End:         0x09DA,
+			IgnoreValue: 0,
+		},
+		{
+			Subsystem:   "test-acl",
+			KeyPrefix:   "acl-rule-",
+			KeyByIndex:  true,
+			Start:       0x4848,
+			End:         0x4848 + 4*63,
+			Stride:      4,
+			IgnoreValue: 0,
+			SkipReg:     0x4848 + 4*58,
+		},
+		{
+			Subsystem:   "test-rate",
+			KeyPrefix:   "rate-",
+			Start:       0x000F,
+			End:         0x00EF,
+			Stride:      0x20,
+			IgnoreValue: 0xFFFF,
+		},
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if ReportUnsupportedRegWrite(nil, rules, 0x09DA, 1, 4, nil) {
+			t.Fatal("nil reporter reported true")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("nil ReportUnsupportedRegWrite allocated %v", allocs)
+	}
+
+	tracker := NewUnsupportedTracker(nil)
+	ReportUnsupported(tracker, "direct", "k1", "d1", nil)
+
+	// Negative cases: ignored value, skipped reg, unaligned stride, out of range.
+	if ReportUnsupportedRegWrite(tracker, rules, 0x09DA, 0, 4, nil) {
+		t.Fatal("IgnoreValue 0 reported")
+	}
+	if ReportUnsupportedRegWrite(tracker, rules, 0x4848+4*58, 0x24, 8, nil) {
+		t.Fatal("SkipReg rule 58 reported")
+	}
+	if ReportUnsupportedRegWrite(tracker, rules, 0x4848+2, 0x24, 8, nil) {
+		t.Fatal("unaligned stride reported")
+	}
+	if ReportUnsupportedRegWrite(tracker, rules, 0x002F, 0xFFFF, 4, nil) {
+		t.Fatal("IgnoreValue 0xFFFF reported")
+	}
+	if ReportUnsupportedRegWrite(tracker, rules, 0x9999, 1, 4, nil) {
+		t.Fatal("out-of-range reg reported")
+	}
+
+	// Positive cases: exact key, indexed key, hex-address key.
+	if !ReportUnsupportedRegWrite(tracker, rules, 0x09DA, 0x0004, 4, nil) {
+		t.Fatal("expected exact rule hit")
+	}
+	if !ReportUnsupportedRegWrite(tracker, rules, 0x4848+4*3, 0x20, 8, nil) {
+		t.Fatal("expected indexed rule hit")
+	}
+	if !ReportUnsupportedRegWrite(tracker, rules, 0x000F, 0x0100, 4, nil) {
+		t.Fatal("expected hex-addr rule hit")
+	}
+
+	snap := tracker.Snapshot()
+	got := make(map[string]string, len(snap))
+	for _, ev := range snap {
+		got[ev.Subsystem+":"+ev.Key] = ev.Detail
+	}
+	want := map[string]string{
+		"direct:k1":               "d1",
+		"test-mirror:mirror-ctrl": "reg=0x09DA val=0x0004",
+		"test-acl:acl-rule-3":     "val=0x00000020",
+		"test-rate:rate-0x000F":   "val=0x0100",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Fatalf("%s detail = %q, want %q", k, got[k], w)
+		}
+	}
+}

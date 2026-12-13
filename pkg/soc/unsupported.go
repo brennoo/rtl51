@@ -190,3 +190,61 @@ func (t *UnsupportedTracker) FormatSummary() string {
 	}
 	return b.String()
 }
+
+// ReportUnsupported forwards an unsupported-feature event to r when r is non-nil.
+func ReportUnsupported(r UnsupportedReporter, subsystem, key, detail string, cpu *mcs51.CPU) {
+	if r == nil {
+		return
+	}
+	r.ReportUnsupported(subsystem, key, detail, cpu)
+}
+
+// UnsupportedRegRule declaratively matches an unmodeled register range and maps writes to UnsupportedReporter.
+type UnsupportedRegRule struct {
+	Subsystem   string
+	KeyPrefix   string
+	KeyExact    string
+	KeyByIndex  bool
+	Start       uint16
+	End         uint16
+	Stride      uint16
+	IgnoreValue uint32
+	SkipReg     uint16
+}
+
+// ReportUnsupportedRegWrite reports writes matching any rule in rules to r with zero allocation when r is nil.
+func ReportUnsupportedRegWrite(r UnsupportedReporter, rules []UnsupportedRegRule, reg uint16, val uint32, valHexWidth int, cpu *mcs51.CPU) bool {
+	if r == nil {
+		return false
+	}
+	for _, rule := range rules {
+		if reg < rule.Start || reg > rule.End {
+			continue
+		}
+		if rule.SkipReg != 0 && reg == rule.SkipReg {
+			continue
+		}
+		stride := max(rule.Stride, uint16(1))
+		if (reg-rule.Start)%stride != 0 {
+			continue
+		}
+		if val == rule.IgnoreValue {
+			return false
+		}
+		var key, detail string
+		if rule.KeyExact != "" {
+			key = rule.KeyExact
+			detail = fmt.Sprintf("reg=0x%04X val=0x%0*X", reg, valHexWidth, val)
+		} else {
+			if rule.KeyByIndex {
+				key = fmt.Sprintf("%s%d", rule.KeyPrefix, (reg-rule.Start)/stride)
+			} else {
+				key = fmt.Sprintf("%s0x%04X", rule.KeyPrefix, reg)
+			}
+			detail = fmt.Sprintf("val=0x%0*X", valHexWidth, val)
+		}
+		r.ReportUnsupported(rule.Subsystem, key, detail, cpu)
+		return true
+	}
+	return false
+}

@@ -3,6 +3,8 @@ package soc
 import (
 	"bytes"
 	"encoding/binary"
+	jsonv2 "encoding/json/v2"
+	"strings"
 	"testing"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
@@ -252,5 +254,89 @@ func TestNICCoreRingWrapDMA(t *testing.T) {
 	frames := n.DrainTX()
 	if len(frames) != 1 || !bytes.Equal(frames[0].Eth, eth) {
 		t.Fatalf("DrainTX after wrap got %+v, want %x", frames, eth)
+	}
+}
+
+func TestNICCoreTraceNICAndIRQ(t *testing.T) {
+	var buf bytes.Buffer
+	tr := NewTracer(&buf, TraceNIC|TraceIRQ, TraceJSONL)
+
+	n := NewNICCore(NICConfig{
+		RXRingBytes:      0x400,
+		TXRingBytes:      0x400,
+		DescLenOffset:    4,
+		DescLenBigEndian: false,
+		MinRXTaggedLen:   64,
+		RXIntBit:         0x02,
+	})
+	n.SetTracer(tr)
+
+	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+	n.AttachSFRs(cpu)
+	cpu.SetRawSFR(mcs51.SFR_IE, 1<<2) // enable EX1
+
+	// Undersized drop emits rx-drop.
+	if n.InjectRXFrame(make([]byte, 8), 1) {
+		t.Fatal("expected undersized frame drop")
+	}
+
+	bcast := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	src := [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
+	eth := makeTestFrame(bcast, src, 0x0806, 28)
+	if !n.InjectRXFrame(eth, 2) {
+		t.Fatal("InjectRXFrame failed")
+	}
+
+	// Rising-edge IRQ emits once across repeated PumpIRQ calls while TCON.3 stays set.
+	n.PumpIRQ(cpu, true)
+	n.PumpIRQ(cpu, true)
+	cpu.SetRawSFR(mcs51.SFR_TCON, cpu.RawSFR(mcs51.SFR_TCON)&^byte(1<<3))
+	n.PumpIRQ(cpu, true)
+
+	// DMA RX read via SFRs captures CPU context and dma-rx.
+	cpu.SetRawSFR(SFR_NIC_DATA_L, 0x00)
+	cpu.SetRawSFR(SFR_NIC_DATA_H, 0x10)
+	cpu.SetRawSFR(SFR_NIC_RING_L, 0x00)
+	cpu.SetRawSFR(SFR_NIC_RING_H, 0x00)
+	cpu.WriteDirect(SFR_NIC_CTRL, 8) // 64 bytes
+	n.ConsumeRX()
+
+	// DMA TX write via SFRs followed by DrainTX emits dma-tx and tx-drain.
+	pkt := make([]byte, 8+len(eth))
+	binary.LittleEndian.PutUint16(pkt[4:6], uint16(len(eth)))
+	copy(pkt[8:], eth)
+	copy(cpu.XDATA[0x2000:], pkt)
+	cpu.SetRawSFR(SFR_NIC_DATA_L, 0x00)
+	cpu.SetRawSFR(SFR_NIC_DATA_H, 0x20)
+	cpu.SetRawSFR(SFR_NIC_RING_L, 0x00)
+	cpu.SetRawSFR(SFR_NIC_RING_H, 0x80)
+	cpu.WriteDirect(SFR_NIC_CTRL, byte((len(pkt)+7)/8))
+	if out := n.DrainTX(); len(out) != 1 {
+		t.Fatalf("DrainTX len = %d, want 1", len(out))
+	}
+
+	type traceLine struct {
+		Category string `json:"category"`
+		Op       string `json:"op"`
+	}
+	var irqCount int
+	ops := make(map[string]int)
+	for line := range strings.SplitSeq(strings.TrimSpace(buf.String()), "\n") {
+		var rec traceLine
+		if err := jsonv2.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal trace line %q: %v", line, err)
+		}
+		if rec.Category == "irq" && rec.Op == "assert" {
+			irqCount++
+		}
+		ops[rec.Category+":"+rec.Op]++
+	}
+	if irqCount != 2 {
+		t.Fatalf("irq assert count = %d, want 2 (rising-edge filtered)\nlog:\n%s", irqCount, buf.String())
+	}
+	for _, want := range []string{"nic:rx-drop", "nic:rx-inject", "nic:dma-rx", "nic:rx-consume", "nic:dma-tx", "nic:tx-drain"} {
+		if ops[want] == 0 {
+			t.Fatalf("missing expected trace event %q; ops=%v", want, ops)
+		}
 	}
 }

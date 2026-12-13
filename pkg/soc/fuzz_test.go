@@ -110,3 +110,90 @@ func FuzzFlashController(f *testing.F) {
 		}
 	})
 }
+
+func FuzzNICCoreDMARings(f *testing.F) {
+	f.Add(false, uint8(68), []byte{
+		0, 2, 42, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02, 0, 0, 0, 0, 1, 0x08, 0x06,
+		1, 0, 0, 0, 32,
+		2, 0, 0, 0, 0,
+		3, 0, 24, 0, 0,
+		4, 0, 0, 0, 0,
+	})
+	f.Add(true, uint8(72), []byte{
+		0, 1, 14, 0x01, 0x80, 0xC2, 0, 0, 0, 0x02, 0, 0, 0, 0, 2, 0x00, 0x26,
+		3, 0x07, 28, 0, 0x40,
+		4, 0, 0, 0, 0,
+		5, 0, 0, 0, 0,
+	})
+
+	f.Fuzz(func(t *testing.T, be bool, minLen uint8, ops []byte) {
+		if len(ops) > 1024 {
+			return
+		}
+		lenOff := 4
+		if be {
+			lenOff = 6
+		}
+		n := NewNICCore(NICConfig{
+			RXRingBytes:      0x400,
+			TXRingBytes:      0x400,
+			DescLenOffset:    lenOff,
+			DescLenBigEndian: be,
+			MinRXTaggedLen:   max(14, int(minLen%128)),
+			RXIntBit:         0x80,
+		})
+		var xdata [65536]byte
+
+		for i := 0; i+5 <= len(ops); {
+			op := ops[i] % 6
+			switch op {
+			case 0: // InjectRXFrame
+				srcPort := ops[i+1] & 0x0F
+				flen := int(ops[i+2]) % 160
+				if i+3+flen > len(ops) {
+					flen = len(ops) - (i + 3)
+				}
+				n.InjectRXFrame(ops[i+3:i+3+flen], srcPort)
+				i += 3 + flen
+			case 1: // ReadRXDMA
+				ringOff := int(binary.LittleEndian.Uint16(ops[i+1:i+3])) & 0x0FFF
+				addr := binary.LittleEndian.Uint16(ops[i+3 : i+5])
+				count := int(ops[i+1]) * 4
+				n.ReadRXDMA(ringOff, xdata[:], addr, count)
+				i += 5
+			case 2: // ConsumeRX
+				n.ConsumeRX()
+				n.ClearIntStatus(0x80)
+				i += 5
+			case 3: // WriteTXDMA
+				offload := ops[i+1]
+				frameLen := max(14, int(ops[i+2])%256)
+				addr := binary.LittleEndian.Uint16(ops[i+3 : i+5])
+				hdrOff := int(addr)
+				if hdrOff+lenOff+2 <= len(xdata) {
+					xdata[hdrOff+1] = offload
+					if be {
+						binary.BigEndian.PutUint16(xdata[hdrOff+lenOff:], uint16(frameLen))
+					} else {
+						binary.LittleEndian.PutUint16(xdata[hdrOff+lenOff:], uint16(frameLen))
+					}
+				}
+				ringOff := int(n.TXSlot()) * 8
+				n.WriteTXDMA(ringOff, xdata[:], addr, 8+frameLen)
+				i += 5
+			case 4: // DrainTX
+				_ = n.DrainTX()
+				i += 5
+			default: // Reset
+				n.Reset()
+				i += 5
+			}
+			if q := n.RXQueueLen(); q > MaxNICRXQueueDepth {
+				t.Fatalf("RXQueueLen = %d > %d", q, MaxNICRXQueueDepth)
+			}
+			if slot := n.TXSlot(); slot >= n.TXSlots() {
+				t.Fatalf("TXSlot = %d >= %d", slot, n.TXSlots())
+			}
+		}
+	})
+}
