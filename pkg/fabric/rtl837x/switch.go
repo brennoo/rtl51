@@ -46,14 +46,6 @@ const (
 )
 
 const (
-	stpLearning   = 2 // RegMSTPState: 0 disabled, 1 blocking, 2 learning, 3 forwarding
-	stpForwarding = 3
-
-	rmaForward      = 0 // RMA_OP_CTRL actions
-	rmaTrap         = 1
-	rmaDrop         = 2
-	rmaForwardNoCPU = 3
-
 	igmpTrap = 2 // IGMP_PORT_CTRL: 0 ASIC (snooping engine, not modelled), 1 flood, 2 trap, 3 drop
 	igmpDrop = 3
 
@@ -68,9 +60,6 @@ const (
 )
 
 var (
-	bpduDA  = []byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x00}
-	cdpDA   = []byte{0x01, 0x00, 0x0C, 0xCC, 0xCC, 0xCC}
-	csstpDA = []byte{0x01, 0x00, 0x0C, 0xCC, 0xCC, 0xCD}
 	bcastDA = []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 	ipv4MC  = []byte{0x01, 0x00, 0x5E} // IPv4-mapped multicast DA prefix
 )
@@ -116,17 +105,17 @@ func (s *Switch) vlan(vid uint16) (members, untag uint16) {
 }
 
 // stpState reads MSTI 0; the CPU always forwards (firmware leaves its bits 00) [PROBE].
-func (s *Switch) stpState(p uint8) uint32 {
+func (s *Switch) stpState(p uint8) fabric.STPState {
 	if p == CPUPort {
-		return stpForwarding
+		return fabric.STPForwarding
 	}
-	return s.reg(RegMSTPState) >> (2 * p) & 3
+	return fabric.STPState(s.reg(RegMSTPState) >> (2 * p) & 3)
 }
 
 func (s *Switch) forwardingMask() uint16 {
 	m := cpuMask
 	for q := range uint8(CPUPort) {
-		if s.stpState(q) == stpForwarding {
+		if s.stpState(q) == fabric.STPForwarding {
 			m |= 1 << q
 		}
 	}
@@ -173,29 +162,29 @@ func (s *Switch) Ingress(port uint8, raw []byte) []Egress {
 		return nil
 	}
 	st := s.stpState(port)
-	if st != stpForwarding {
+	if st != fabric.STPForwarding {
 		// Only BPDUs get past a port that isn't forwarding; LACP and the rest drop [RP measured][RS].
-		if bytes.Equal(f.Dst(), bpduDA) {
+		if fabric.IsBPDU(f.Dst()) {
 			out := s.trap(&f, port)
 			s.emitExplain(port, raw, &f, 0, cpuMask, fabric.ActionTrap, "", "stp-bpdu", out)
 			return out
 		}
-		if st != stpLearning {
+		if st != fabric.STPLearning {
 			s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "stp-blocked", "", nil)
 			return nil
 		}
 	}
 	limit := allPorts
-	if st == stpForwarding {
+	if st == fabric.STPForwarding {
 		switch s.rmaAction(&f) {
-		case rmaTrap:
+		case fabric.RMATrap:
 			out := s.trap(&f, port)
 			s.emitExplain(port, raw, &f, 0, cpuMask, fabric.ActionTrap, "", "rma", out)
 			return out
-		case rmaDrop:
+		case fabric.RMADrop:
 			s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "rma", "", nil)
 			return nil
-		case rmaForwardNoCPU:
+		case fabric.RMAForwardNoCPU:
 			limit &^= cpuMask
 		}
 	}
@@ -208,7 +197,7 @@ func (s *Switch) Ingress(port uint8, raw []byte) []Egress {
 		s.emitExplain(port, raw, &f, vid, 0, fabric.ActionDrop, "learn-limit", "", nil)
 		return nil
 	}
-	if st == stpLearning {
+	if st == fabric.STPLearning {
 		s.emitExplain(port, raw, &f, vid, 0, fabric.ActionDrop, "stp-learning", "", nil)
 		return nil
 	}
@@ -270,8 +259,8 @@ func (s *Switch) trap(f *fabric.Frame, p uint8) []Egress {
 	return []Egress{{Port: CPUPort, SrcPort: p, Frame: bytes.Clone(f.Raw)}}
 }
 
-// rmaReg maps 01:80:C2:00:00:xx to its RMA_OP_CTRL register [SDK dal_rtl8373_asicRma_set].
-func rmaReg(xx byte) (uint16, bool) {
+// RMARegForIndex maps 01:80:C2:00:00:xx to its RMA_OP_CTRL register [SDK dal_rtl8373_asicRma_set].
+func RMARegForIndex(xx byte) (uint16, bool) {
 	var n uint16
 	switch {
 	case xx <= 0x03:
@@ -303,31 +292,32 @@ func rmaReg(xx byte) (uint16, bool) {
 }
 
 // rmaAction returns the RMA_OP_CTRL action (bits 5:4) for a reserved-multicast destination.
-func (s *Switch) rmaAction(f *fabric.Frame) uint32 {
+func (s *Switch) rmaAction(f *fabric.Frame) fabric.RMAAction {
 	dst := f.Dst()
+	kind, idx := fabric.ClassifyRMA(dst)
 	var r uint16
-	switch {
-	case bytes.Equal(dst[:5], bpduDA[:5]):
+	switch kind {
+	case fabric.RMAReserved:
 		// Vendor firmware traps LACP with ACL rule 58 and never writes RMA2 [PROBE]; ACL isn't modelled otherwise.
-		if dst[5] == 0x02 && f.Etype == 0x8809 && s.reg(RegACLActCtrl+4*aclRuleLACP)&(1<<5) != 0 {
-			return rmaTrap
+		if idx == 0x02 && f.Etype == 0x8809 && s.reg(RegACLActCtrl+4*aclRuleLACP)&(1<<5) != 0 {
+			return fabric.RMATrap
 		}
-		n, ok := rmaReg(dst[5])
+		n, ok := RMARegForIndex(idx)
 		if !ok {
-			return rmaForward
+			return fabric.RMAForward
 		}
 		r = n
 		if f.Etype == 0x88CC && s.reg(RegRMACfg)&(1<<3) != 0 {
 			r = RegRMACtrlLLDP // LLDP_EN: LLDP picked by EtherType (assumed)
 		}
-	case bytes.Equal(dst, cdpDA):
+	case fabric.RMACDP:
 		r = RegRMACtrlCDP
-	case bytes.Equal(dst, csstpDA):
+	case fabric.RMACSSTP:
 		r = RegRMACtrlCSSTP
 	default:
-		return rmaForward
+		return fabric.RMAForward
 	}
-	return s.reg(r) >> 4 & 3
+	return fabric.RMAAction(s.reg(r) >> 4 & 3)
 }
 
 // frameVID classifies the VID: a tag's nonzero VID, else the port's PVID [SDK][RP][PROBE: boot ARP has VID 0].

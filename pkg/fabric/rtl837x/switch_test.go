@@ -6,6 +6,7 @@ import (
 	"math/bits"
 	"testing"
 
+	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
@@ -409,7 +410,7 @@ func TestSwitchSTP(t *testing.T) {
 	}
 
 	sw, a := newVendorSwitch(t, chip8373)
-	a.Regs[RegMSTPState] = a.Regs[RegMSTPState]&^(3<<6) | stpLearning<<6
+	a.Regs[RegMSTPState] = a.Regs[RegMSTPState]&^(3<<6) | uint32(fabric.STPLearning)<<6
 	if out := sw.Ingress(3, eth(bcast, macB, -1, 0x0806)); out != nil {
 		t.Fatalf("learning port forwarded: %v", out)
 	}

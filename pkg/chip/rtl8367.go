@@ -53,7 +53,7 @@ var specRTL8367 = Spec{
 		FeatureVLAN:          {Status: StatusSupported, Notes: "Indirect 4K CVLAN (0x0500 type 3), 32 Member Config/PVID, AFT, ingress filter, egress tag modes, CPU KEEP"},
 		FeaturePortIsolation: {Status: StatusSupported, Notes: "Per-port PORT_ISOLATION_PORT0_MASK (0x08A2..0x08AC)"},
 		FeatureFDB:           {Status: StatusSupported, Notes: "4096-entry L2 LUT via 0x0500 type 4 (methods 0-7), 1 Hz aging (0x0A30), static/block flags, flush (0x0A35..0x0A38), port learn limits (0x0A20..0x0A2C, 0x08C8)"},
-		FeatureRSTP:          {Status: StatusUnsupported, Notes: "Control frames trap to CPU; per-port MSTI/RMA states pending"},
+		FeatureRSTP:          {Status: StatusSupported, Notes: "MSTI 0 per-port states (0x0A00..0x0A01) with BPDU bypass; RMA 0x0800..0x0833 (incl. CDP/CSSTP/LLDP)"},
 		FeatureLACP:          {Status: StatusUnsupported, Notes: "Pending Phase 2 L2 port"},
 		FeatureIGMP:          {Status: StatusUnsupported, Notes: "Pending Phase 2 L2 port"},
 		FeatureRLDP:          {Status: StatusUnsupported, Notes: "Pending Phase 2 L2 port"},

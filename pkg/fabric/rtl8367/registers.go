@@ -55,8 +55,15 @@ const (
 	RegVLANIngress            = regmap.RTL8367RegVLANIngress
 	RegVLANAcceptFrameType0   = regmap.RTL8367RegVLANAcceptFrameType0
 	RegVLANAcceptFrameType1   = regmap.RTL8367RegVLANAcceptFrameType1
+	RegRMACtrl00              = regmap.RTL8367RegRMACtrl00
+	RegRMACtrlCDP             = regmap.RTL8367RegRMACtrlCDP
+	RegRMACtrlCSSTP           = regmap.RTL8367RegRMACtrlCSSTP
+	RegRMACtrlLLDP            = regmap.RTL8367RegRMACtrlLLDP
+	RegRMALLDPEn              = regmap.RTL8367RegRMALLDPEn
 	RegPortIsolationBase      = regmap.RTL8367RegPortIsolationBase
 	RegPortSecurityCtrl       = regmap.RTL8367RegPortSecurityCtrl
+	RegMSTI0Ctrl0             = regmap.RTL8367RegMSTI0Ctrl0
+	RegMSTI0Ctrl1             = regmap.RTL8367RegMSTI0Ctrl1
 	RegLUTPort0LearnLimit     = regmap.RTL8367RegLUTPort0LearnLimit
 	RegLUTPort8LearnLimit     = regmap.RTL8367RegLUTPort8LearnLimit
 	RegLUTCfg                 = regmap.RTL8367RegLUTCfg
@@ -380,6 +387,9 @@ func (a *ASIC) initDefaults() {
 		a.Regs[RegPortIsolationBase+uint16(p)] = PortIsolationDefault
 		a.Regs[PortLearnLimitReg(p)] = LUTMaxEntries
 	}
+	a.Regs[RegRMACtrl00] = regmap.RTL8367RMATrapDefault
+	a.Regs[RegMSTI0Ctrl0] = regmap.RTL8367MSTI0Ctrl0Default
+	a.Regs[RegMSTI0Ctrl1] = regmap.RTL8367MSTI0Ctrl1Default
 
 	a.Regs[RegPort0Status+uint16(a.cpuPort)] = PortStatusSpeed1000M | PortStatusDuplexBit | PortStatusLinkBit
 	a.bmsrLinkLatchedLow = 0xFF
