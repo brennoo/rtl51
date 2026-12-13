@@ -5,6 +5,7 @@ import (
 
 	fabricconf "github.com/brennoo/rtl51/internal/conformance/fabric"
 	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl8367"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
@@ -283,6 +284,35 @@ func setRTL8367PortLearnLimit(f fabric.Fabric, port uint8, limit uint16, dropOnO
 	a.WriteReg16(rtl8367.RegPortSecurityCtrl, uint16(act)<<rtl8367.PortSecurityLearnOverActShift)
 }
 
+func setRTL837xPortSTPState(f fabric.Fabric, port uint8, state fabric.STPState) {
+	a := f.(*rtl837x.Fabric).ASIC
+	shift := 2 * port
+	a.Regs[rtl837x.RegMSTPState] = (a.Regs[rtl837x.RegMSTPState] &^ (3 << shift)) | (uint32(state&3) << shift)
+}
+
+func setRTL837xRMAAction(f fabric.Fabric, index uint8, action fabric.RMAAction) {
+	reg, ok := rtl837x.RMARegForIndex(index)
+	if !ok {
+		return
+	}
+	a := f.(*rtl837x.Fabric).ASIC
+	a.Regs[reg] = (a.Regs[reg] &^ (3 << 4)) | (uint32(action&3) << 4)
+}
+
+func setRTL8367PortSTPState(f fabric.Fabric, port uint8, state fabric.STPState) {
+	f.(*rtl8367.Fabric).ASIC.SetSTPState(port, state)
+}
+
+func setRTL8367RMAAction(f fabric.Fabric, index uint8, action fabric.RMAAction) {
+	reg, ok := rtl8367.RMARegForIndex(index)
+	if !ok {
+		return
+	}
+	a := f.(*rtl8367.Fabric).ASIC
+	v := a.ReadReg16(reg)
+	a.WriteReg16(reg, (v&^regmap.RTL8367RMAOpMask)|(uint16(action&3)<<regmap.RTL8367RMAOpShift))
+}
+
 func TestFabricConformance(t *testing.T) {
 	targets := []fabricconf.Target{
 		{
@@ -311,6 +341,8 @@ func TestFabricConformance(t *testing.T) {
 			FlushMACs:         flushRTL837xMACs,
 			SetFastAging:      setRTL837xFastAging,
 			SetPortLearnLimit: setRTL837xPortLearnLimit,
+			SetPortSTPState:   setRTL837xPortSTPState,
+			SetRMAAction:      setRTL837xRMAAction,
 		},
 		{
 			Name:   "RTL8372",
@@ -338,6 +370,8 @@ func TestFabricConformance(t *testing.T) {
 			FlushMACs:         flushRTL837xMACs,
 			SetFastAging:      setRTL837xFastAging,
 			SetPortLearnLimit: setRTL837xPortLearnLimit,
+			SetPortSTPState:   setRTL837xPortSTPState,
+			SetRMAAction:      setRTL837xRMAAction,
 		},
 		{
 			Name:   "RTL8370B",
@@ -364,6 +398,8 @@ func TestFabricConformance(t *testing.T) {
 			FlushMACs:         flushRTL8367MACs,
 			SetFastAging:      setRTL8367FastAging,
 			SetPortLearnLimit: setRTL8367PortLearnLimit,
+			SetPortSTPState:   setRTL8367PortSTPState,
+			SetRMAAction:      setRTL8367RMAAction,
 		},
 		{
 			Name:   "RTL8367C",
@@ -390,6 +426,8 @@ func TestFabricConformance(t *testing.T) {
 			FlushMACs:         flushRTL8367MACs,
 			SetFastAging:      setRTL8367FastAging,
 			SetPortLearnLimit: setRTL8367PortLearnLimit,
+			SetPortSTPState:   setRTL8367PortSTPState,
+			SetRMAAction:      setRTL8367RMAAction,
 		},
 	}
 

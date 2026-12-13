@@ -107,7 +107,8 @@ func TestNICRXPrioritizesControlFramesUnderFlood(t *testing.T) {
 		t.Fatalf("data flood rxQueue len = %d, want %d", got, soc.MaxNICRXQueueDepth-soc.NICRXControlHeadroom)
 	}
 
-	bpdu := eth([6]byte(bpduDA), macSw, -1, 0x0026)
+	bpduDA := [6]byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x00}
+	bpdu := eth(bpduDA, macSw, -1, 0x0026)
 	if !n.InjectRXFrame(bpdu, 2) {
 		t.Fatal("control frame should use reserved headroom")
 	}
@@ -119,7 +120,7 @@ func TestNICRXPrioritizesControlFramesUnderFlood(t *testing.T) {
 	// Consuming the staged flood frame immediately stages the prioritized BPDU next.
 	n.HandleASICWrite(RegNICRXCmd, 1)
 	n.core.ReadRXDMA(8, staged[:], 0, 6)
-	if !bytes.Equal(staged[:6], bpduDA) {
+	if !bytes.Equal(staged[:6], bpduDA[:]) {
 		t.Fatalf("next staged dst = %x, want BPDU %x", staged[:6], bpduDA)
 	}
 }

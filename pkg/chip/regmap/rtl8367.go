@@ -14,8 +14,15 @@ const (
 	RTL8367RegVLANIngress            uint16 = 0x07A9
 	RTL8367RegVLANAcceptFrameType0   uint16 = 0x07AA
 	RTL8367RegVLANAcceptFrameType1   uint16 = 0x07AB
+	RTL8367RegRMACtrl00              uint16 = 0x0800
+	RTL8367RegRMACtrlCDP             uint16 = 0x0830
+	RTL8367RegRMACtrlCSSTP           uint16 = 0x0831
+	RTL8367RegRMACtrlLLDP            uint16 = 0x0832
+	RTL8367RegRMALLDPEn              uint16 = 0x0833
 	RTL8367RegPortIsolationBase      uint16 = 0x08A2
 	RTL8367RegPortSecurityCtrl       uint16 = 0x08C8
+	RTL8367RegMSTI0Ctrl0             uint16 = 0x0A00
+	RTL8367RegMSTI0Ctrl1             uint16 = 0x0A01
 	RTL8367RegLUTPort0LearnLimit     uint16 = 0x0A20
 	RTL8367RegLUTPort8LearnLimit     uint16 = 0x0A2A
 	RTL8367RegLUTCfg                 uint16 = 0x0A30
@@ -132,6 +139,16 @@ const (
 	RTL8367VLANCtrlEnableBit    uint16 = 1 << 0
 	RTL8367CVLANIVLBit          uint16 = 1 << 14
 	RTL8367PortIsolationDefault uint16 = 0x07FF
+
+	RTL8367RMAPortIsoLeakyBit uint16 = 1 << 0
+	RTL8367RMAVLANLeakyBit    uint16 = 1 << 1
+	RTL8367RMAKeepFormatBit   uint16 = 1 << 2
+	RTL8367RMAOpShift                = 7
+	RTL8367RMAOpMask          uint16 = 0x0180
+	RTL8367RMALLDPEnBit       uint16 = 1 << 0
+	RTL8367RMATrapDefault     uint16 = 1 << RTL8367RMAOpShift
+	RTL8367MSTI0Ctrl0Default  uint16 = 0xFFFF
+	RTL8367MSTI0Ctrl1Default  uint16 = 0x003F
 
 	RTL8367CPUCtrlTagRXByteCountBit uint16 = 1 << 7
 

@@ -38,6 +38,8 @@ type Target struct {
 	FlushMACs         func(f fabric.Fabric, portMask uint16, vid uint16, byVID, includeStatic bool)
 	SetFastAging      func(f fabric.Fabric)
 	SetPortLearnLimit func(f fabric.Fabric, port uint8, limit uint16, dropOnOver bool)
+	SetPortSTPState   func(f fabric.Fabric, port uint8, state fabric.STPState)
+	SetRMAAction      func(f fabric.Fabric, index uint8, action fabric.RMAAction)
 }
 
 // Run executes the cross-family L2 fabric conformance suite against target.
@@ -470,6 +472,107 @@ func Run(t *testing.T, target Target) {
 			}
 			if _, ok := target.LookupMAC(f, macB, 1); ok {
 				t.Fatal("macB was learned despite exceeding limit 1")
+			}
+		})
+
+		t.Run("STPPortStatesAndBPDUBypass", func(t *testing.T) {
+			if target.SetPortSTPState == nil {
+				t.Skip("SetPortSTPState hook not provided")
+			}
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			cpuMask := uint16(1) << target.Model.CPUPort
+			mbr := uint16(1<<target.PortA) | uint16(1<<target.PortB) | uint16(1<<target.PortC) | cpuMask
+			target.ConfigureVLAN(f, 1, mbr, mbr)
+			target.SetPortVLAN(f, target.PortA, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortC, 1, fabric.AcceptAll, true)
+
+			for _, st := range []fabric.STPState{fabric.STPDisabled, fabric.STPBlocking} {
+				target.SetPortSTPState(f, target.PortB, st)
+				if out := f.Ingress(target.PortB, makeFrame(bcast, macB, 0x0806)); len(out) != 0 {
+					t.Fatalf("%v port forwarded broadcast: %+v", st, out)
+				}
+				if _, ok := target.LookupMAC(f, macB, 1); ok {
+					t.Fatalf("%v port learned macB", st)
+				}
+				if got := egressPortMask(f.Ingress(target.PortB, makeFrame(bpdu, macB, 0x0026))); got != cpuMask {
+					t.Fatalf("%v BPDU egress = %#x, want CPU %#x", st, got, cpuMask)
+				}
+				wantFlood := cpuMask | uint16(1<<target.PortC)
+				if got := egressPortMask(f.Ingress(target.PortA, makeFrame(bcast, macA, 0x0806))); got != wantFlood {
+					t.Fatalf("%v broadcast from PortA egress = %#x, want %#x", st, got, wantFlood)
+				}
+			}
+
+			target.SetPortSTPState(f, target.PortB, fabric.STPLearning)
+			if out := f.Ingress(target.PortB, makeFrame(bcast, macB, 0x0806)); len(out) != 0 {
+				t.Fatalf("learning port forwarded broadcast: %+v", out)
+			}
+			if gotPort, ok := target.LookupMAC(f, macB, 1); !ok || gotPort != target.PortB {
+				t.Fatalf("learning port LookupMAC(macB) = (%d, %v), want (%d, true)", gotPort, ok, target.PortB)
+			}
+			if got := egressPortMask(f.Ingress(target.PortB, makeFrame(bpdu, macB, 0x0026))); got != cpuMask {
+				t.Fatalf("learning BPDU egress = %#x, want CPU %#x", got, cpuMask)
+			}
+			if out := f.Ingress(target.PortA, makeFrame(macB, macA, 0x0800)); len(out) != 0 {
+				t.Fatalf("unicast from PortA to learning PortB egressed/flooded: %+v", out)
+			}
+
+			if got := egressPortMask(f.CPUTX(makeFrame(bpdu, swMAC, 0x0026), soc.CPUTag{Allow: false, PortMask: 1 << target.PortB}, true)); got != 1<<target.PortB {
+				t.Fatalf("CPUTX ALLOW=0 to learning PortB = %#x, want PortB", got)
+			}
+			if out := f.CPUTX(makeFrame(bpdu, swMAC, 0x0026), soc.CPUTag{Allow: true, PortMask: 1 << target.PortB}, true); len(out) != 0 {
+				t.Fatalf("CPUTX ALLOW=1 to learning PortB should drop, got %+v", out)
+			}
+
+			target.SetPortSTPState(f, target.PortB, fabric.STPForwarding)
+			if got := egressPortMask(f.Ingress(target.PortA, makeFrame(macB, macA, 0x0800))); got != 1<<target.PortB {
+				t.Fatalf("forwarding PortB unicast egress = %#x, want %#x", got, 1<<target.PortB)
+			}
+		})
+
+		t.Run("RMAActions", func(t *testing.T) {
+			if target.SetRMAAction == nil {
+				t.Skip("SetRMAAction hook not provided")
+			}
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			cpuMask := uint16(1) << target.Model.CPUPort
+			mbr := uint16(1<<target.PortA) | uint16(1<<target.PortB) | uint16(1<<target.PortC) | cpuMask
+			target.ConfigureVLAN(f, 1, mbr, mbr)
+			target.SetPortVLAN(f, target.PortA, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortC, 1, fabric.AcceptAll, true)
+
+			rmaMAC := [6]byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x03}
+			frame := makeFrame(rmaMAC, macA, 0x8808)
+			frontFlood := uint16(1<<target.PortB) | uint16(1<<target.PortC)
+
+			target.SetRMAAction(f, 0x03, fabric.RMATrap)
+			if got := egressPortMask(f.Ingress(target.PortA, frame)); got != cpuMask {
+				t.Fatalf("RMATrap egress = %#x, want CPU %#x", got, cpuMask)
+			}
+
+			target.SetRMAAction(f, 0x03, fabric.RMADrop)
+			if out := f.Ingress(target.PortA, frame); len(out) != 0 {
+				t.Fatalf("RMADrop egress = %+v, want nil", out)
+			}
+
+			target.SetRMAAction(f, 0x03, fabric.RMAForward)
+			if got := egressPortMask(f.Ingress(target.PortA, frame)); got != cpuMask|frontFlood {
+				t.Fatalf("RMAForward egress = %#x, want %#x", got, cpuMask|frontFlood)
+			}
+
+			target.SetRMAAction(f, 0x03, fabric.RMAForwardNoCPU)
+			if got := egressPortMask(f.Ingress(target.PortA, frame)); got != frontFlood {
+				t.Fatalf("RMAForwardNoCPU egress = %#x, want %#x", got, frontFlood)
 			}
 		})
 	})

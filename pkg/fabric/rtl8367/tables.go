@@ -165,13 +165,39 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 	da := [6]byte(f.Dst())
 	sa := [6]byte(f.Src())
 
-	if soc.IsControlFrame(raw) {
-		out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
-		s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionTrap, "", "control-frame", 0, out)
-		return out
+	st := s.asic.STPState(srcPort)
+	if st != fabric.STPForwarding {
+		if fabric.IsBPDU(f.Dst()) {
+			out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
+			s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionTrap, "", "stp-bpdu", uint16(1)<<s.cpuPort, out)
+			return out
+		}
+		if st != fabric.STPLearning {
+			s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionDrop, "stp-blocked", "", 0, nil)
+			return nil
+		}
+	}
+
+	var rma rmaResult
+	if st == fabric.STPForwarding {
+		rma = s.asic.evalRMA(&f)
+		if rma.matched {
+			switch rma.action {
+			case fabric.RMATrap:
+				out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
+				s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionTrap, "", "rma", uint16(1)<<s.cpuPort, out)
+				return out
+			case fabric.RMADrop:
+				s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionDrop, "rma", "", 0, nil)
+				return nil
+			}
+		}
 	}
 
 	isoMask := s.asic.PortIsolationMask(srcPort)
+	if rma.matched && rma.portIsoLeaky {
+		isoMask = PortIsolationDefault
+	}
 	vlanEn := s.asic.VLANEnabled()
 	members := uint16(PortIsolationDefault)
 	var untag, vid uint16
@@ -185,7 +211,9 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 			return nil
 		}
 		members, untag, fid, ivl = s.asic.CVLANEntry(vid)
-		if (s.asic.Regs[RegVLANIngress]>>srcPort)&1 != 0 && (members>>srcPort)&1 == 0 {
+		if rma.matched && rma.vlanLeaky {
+			members = PortIsolationDefault
+		} else if (s.asic.Regs[RegVLANIngress]>>srcPort)&1 != 0 && (members>>srcPort)&1 == 0 {
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "vlan-igr-filter", "", 0, nil)
 			return nil
 		}
@@ -201,8 +229,15 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 		s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, learnReason, "", 0, nil)
 		return nil
 	}
+	if st == fabric.STPLearning {
+		s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "stp-learning", "", 0, nil)
+		return nil
+	}
 
 	cpuAllowed := (isoMask>>s.cpuPort)&1 != 0 && (!vlanEn || (members>>s.cpuPort)&1 != 0)
+	if rma.matched && rma.action == fabric.RMAForwardNoCPU {
+		cpuAllowed = false
+	}
 	if s.MAC != ([6]byte{}) && bytes.Equal(da[:], s.MAC[:]) {
 		if !cpuAllowed {
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "filtered", "", 0, nil)
@@ -213,7 +248,9 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 		return out
 	}
 
-	floodMask := s.activeFrontMask() & isoMask & members &^ (1 << srcPort)
+	fwdMask := s.asic.ForwardingMask()
+	floodMask := s.activeFrontMask() & fwdMask & isoMask & members &^ (1 << srcPort)
+	keep := rma.matched && rma.keepFormat
 	if fabric.IsBroadcastMAC(da) {
 		var out []soc.Egress
 		if cpuAllowed {
@@ -224,8 +261,14 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 		return out
 	}
 	if fabric.IsMulticastMAC(da) {
-		out := s.flood(srcPort, floodMask, &f, vid, untag, vlanEn, false)
-		s.emitFloodExplain(srcPort, false, &f, vid, "", floodMask, out)
+		var out []soc.Egress
+		trapReason := ""
+		if rma.matched && rma.action == fabric.RMAForward && cpuAllowed {
+			out = append(out, soc.Egress{Port: s.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.cpuPort, vlanEn, keep)})
+			trapReason = "rma"
+		}
+		out = append(out, s.flood(srcPort, floodMask, &f, vid, untag, vlanEn, keep)...)
+		s.emitFloodExplain(srcPort, false, &f, vid, trapReason, floodMask, out)
 		return out
 	}
 
@@ -238,10 +281,14 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "hairpin", "", 0, nil)
 			return nil
 		}
-		// Admin-disabled learned destinations drop rather than flooding (matching rtl837x);
+		// Admin-disabled or non-forwarding learned destinations drop rather than flooding (matching rtl837x);
 		// detached enabled destinations fall through to flood unless link-down force aging flushed them.
 		if (s.asic.AdminEnabledMask()>>dstPort)&1 == 0 {
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "dst-admin-disabled", "", 0, nil)
+			return nil
+		}
+		if (fwdMask>>dstPort)&1 == 0 {
+			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "dst-stp-blocked", "", 0, nil)
 			return nil
 		}
 		if (isoMask>>dstPort)&1 == 0 {
@@ -281,6 +328,10 @@ func (s *Switch) forwardOrFloodCPU(f *fabric.Frame, da [6]byte, vid uint16, fid 
 				s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "da-block", "", 0, nil)
 				return nil
 			}
+			if (s.asic.ForwardingMask()>>dstPort)&1 == 0 {
+				s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "dst-stp-blocked", "", 0, nil)
+				return nil
+			}
 			if (allowed>>dstPort)&1 != 0 {
 				out := []soc.Egress{{Port: dstPort, SrcPort: s.cpuPort, Frame: s.emitPortFrame(f, vid, untag, dstPort, vlanEn, keep)}}
 				s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionForward, "", "", 1<<dstPort, out)
@@ -316,7 +367,7 @@ func (s *Switch) CPUTX(raw []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 			s.emitExplain(s.cpuPort, true, raw, &f, 0, fabric.ActionDrop, "vlan-aft", "", 0, nil)
 			return nil
 		}
-		limit := active & members
+		limit := active & s.asic.ForwardingMask() & members
 		if hasTag {
 			limit &= tag.PortMask
 		}
@@ -325,9 +376,14 @@ func (s *Switch) CPUTX(raw []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 
 	allowed := active
 	allowLookup := true
-	if hasTag {
+	if hasTag && !tag.Allow {
 		allowed &= tag.PortMask
-		allowLookup = tag.Allow
+		allowLookup = false
+	} else {
+		allowed &= s.asic.ForwardingMask()
+		if hasTag {
+			allowed &= tag.PortMask
+		}
 	}
 	return s.forwardOrFloodCPU(&f, da, 0, 0, false, 0, false, keep, allowLookup, allowed)
 }
