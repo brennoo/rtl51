@@ -116,10 +116,10 @@ func TestSwitchL2ForwardingAndTrapping(t *testing.T) {
 			}
 
 			// Verify Ingress and CPUTX incremented RX MIB counters on frontA and CPU port.
-			if got := readMIBCounter32ViaRegBus(a, tc.frontA, mibOffIfInUcastPkts); got == 0 {
+			if got := a.ReadMIB32(tc.frontA, MIBOffIfInUcastPkts); got == 0 {
 				t.Fatalf("frontA ifInUcastPkts = %d, want > 0", got)
 			}
-			if got := readMIBCounter32ViaRegBus(a, tc.cpuPort, mibOffIfInUcastPkts); got == 0 {
+			if got := a.ReadMIB32(tc.cpuPort, MIBOffIfInUcastPkts); got == 0 {
 				t.Fatalf("cpuPort ifInUcastPkts = %d, want > 0", got)
 			}
 

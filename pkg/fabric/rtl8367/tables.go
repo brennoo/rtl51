@@ -165,6 +165,15 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 		s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionDrop, "rldp-probe", "", 0, nil)
 		return nil
 	}
+	out := s.ingressForward(srcPort, raw, &f)
+	if len(out) == 0 {
+		s.asic.CountInDiscard(srcPort)
+	}
+	return out
+}
+
+func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []soc.Egress {
+	f := *fp
 	da := [6]byte(f.Dst())
 	sa := [6]byte(f.Src())
 
@@ -483,6 +492,14 @@ func (s *Switch) CPUTX(raw []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 		return nil
 	}
 	s.asic.CountRX(s.cpuPort, raw)
+	out := s.cpuTXForward(raw, &f, tag, hasTag)
+	if len(out) == 0 {
+		s.asic.CountInDiscard(s.cpuPort)
+	}
+	return out
+}
+
+func (s *Switch) cpuTXForward(raw []byte, f *fabric.Frame, tag soc.CPUTag, hasTag bool) []soc.Egress {
 	da := [6]byte(f.Dst())
 	adminFront := s.frontMask & s.asic.AdminEnabledMask()
 	keep := hasTag && tag.Flags&soc.CPUTagKeep != 0
@@ -492,17 +509,17 @@ func (s *Switch) CPUTX(raw []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 		members, untag, fid, ivl := s.asic.CVLANEntry(vid)
 
 		if hasTag && !tag.Allow {
-			return s.forwardOrFloodCPU(&f, da, vid, fid, ivl, untag, true, keep, false, tag.PortMask&adminFront)
+			return s.forwardOrFloodCPU(f, da, vid, fid, ivl, untag, true, keep, false, tag.PortMask&adminFront)
 		}
 		if !s.asic.PortAcceptFrameType(s.cpuPort).AcceptsFrame(taggedVID) {
-			s.emitExplain(s.cpuPort, true, raw, &f, 0, fabric.ActionDrop, "vlan-aft", "", 0, nil)
+			s.emitExplain(s.cpuPort, true, raw, f, 0, fabric.ActionDrop, "vlan-aft", "", 0, nil)
 			return nil
 		}
 		limit := adminFront & s.asic.ForwardingMask() & members
 		if hasTag {
 			limit &= tag.PortMask
 		}
-		return s.forwardOrFloodCPU(&f, da, vid, fid, ivl, untag, true, keep, true, limit)
+		return s.forwardOrFloodCPU(f, da, vid, fid, ivl, untag, true, keep, true, limit)
 	}
 
 	allowed := adminFront
@@ -516,5 +533,5 @@ func (s *Switch) CPUTX(raw []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 			allowed &= tag.PortMask
 		}
 	}
-	return s.forwardOrFloodCPU(&f, da, 0, 0, false, 0, false, keep, allowLookup, allowed)
+	return s.forwardOrFloodCPU(f, da, 0, 0, false, 0, false, keep, allowLookup, allowed)
 }

@@ -234,7 +234,7 @@ func TestSwitchAdminDisabledGating(t *testing.T) {
 
 	// Learn macC on port 1 while port 1 is enabled.
 	f.Ingress(1, makeEthFrame(bcastMAC, macC, 0x0806))
-	prePkts := readMIBCounter32ViaRegBus(f.ASIC, 1, mibOffIfInBroadcastPkts)
+	prePkts := f.ASIC.ReadMIB32(1, MIBOffIfInBroadcastPkts)
 
 	// Power down port 1 via direct BMCR.
 	_, bmcr1 := directPHYReg(1, OCPMIIBMCR)
@@ -250,7 +250,7 @@ func TestSwitchAdminDisabledGating(t *testing.T) {
 	if out := f.Ingress(1, makeEthFrame(bpduMAC, macA, 0x0026)); len(out) != 0 {
 		t.Fatalf("disabled port 1 trapped BPDU: %+v", out)
 	}
-	if got := readMIBCounter32ViaRegBus(f.ASIC, 1, mibOffIfInBroadcastPkts); got != prePkts {
+	if got := f.ASIC.ReadMIB32(1, MIBOffIfInBroadcastPkts); got != prePkts {
 		t.Fatalf("disabled port 1 incremented RX MIB: %d -> %d", prePkts, got)
 	}
 	if _, learned := f.ASIC.LookupL2Unicast(macA, 0, 0, false); learned {

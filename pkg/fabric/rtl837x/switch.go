@@ -150,6 +150,15 @@ func (s *Switch) Ingress(port uint8, raw []byte) []Egress {
 		s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "rldp-probe", "", nil)
 		return nil
 	}
+	out := s.ingressForward(port, raw, &f)
+	if len(out) == 0 {
+		s.asic.CountInDiscard(port)
+	}
+	return out
+}
+
+func (s *Switch) ingressForward(port uint8, raw []byte, fp *fabric.Frame) []Egress {
+	f := *fp
 	st := s.stpState(port)
 	if st != fabric.STPForwarding {
 		// Only BPDUs get past a port that isn't forwarding; LACP and the rest drop [RP measured][RS].
@@ -203,6 +212,15 @@ func (s *Switch) CPUTX(raw []byte, tag CPUTag, hasTag bool) []Egress {
 		return nil
 	}
 	s.asic.CountRX(CPUPort, raw)
+	out := s.cpuTXForward(raw, &f, tag, hasTag)
+	if len(out) == 0 {
+		s.asic.CountInDiscard(CPUPort)
+	}
+	return out
+}
+
+func (s *Switch) cpuTXForward(raw []byte, fp *fabric.Frame, tag CPUTag, hasTag bool) []Egress {
+	f := *fp
 	keep := hasTag && tag.Flags&cpuTagKeep != 0
 	if hasTag && !tag.Allow {
 		vid, _ := s.frameVID(CPUPort, &f)

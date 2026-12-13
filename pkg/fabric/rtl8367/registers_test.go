@@ -330,25 +330,6 @@ func TestGPIOInputDefaultsPulledHigh(t *testing.T) {
 	}
 }
 
-func readMIBCounter32ViaRegBus(a *ASIC, port uint8, wordOff int) uint32 {
-	mibOff := int(port)*mibPortStride + wordOff
-	a.WriteReg16(RegMIBAddress, uint16(mibOff>>2))
-	base := mibOff & 3
-	lo := uint32(a.ReadReg16(RegMIBCounter0 + uint16(base)))
-	hi := uint32(a.ReadReg16(RegMIBCounter0 + uint16(base+1)))
-	return (hi << 16) | lo
-}
-
-func readMIBCounter64ViaRegBus(a *ASIC, port uint8, wordOff int) uint64 {
-	mibOff := int(port)*mibPortStride + wordOff
-	a.WriteReg16(RegMIBAddress, uint16(mibOff>>2))
-	var v uint64
-	for i := range 4 {
-		v |= uint64(a.ReadReg16(RegMIBCounter0+uint16(i))) << (16 * i)
-	}
-	return v
-}
-
 func TestMIBCountersReadAndReset(t *testing.T) {
 	a := NewASIC(ChipIDRTL8370B)
 	if got := a.ReadReg16(RegMIBCtrl0); got != 0 {
@@ -370,48 +351,48 @@ func TestMIBCountersReadAndReset(t *testing.T) {
 	a.CountRXDrop(1)
 	a.CountTXDrop(1)
 
-	a.addMIB64(1, mibOffIfInOctets, (1<<32)-uint64(64+104)+7)
-	if got := readMIBCounter64ViaRegBus(a, 1, mibOffIfInOctets); got != (1<<32)+7 {
+	a.addMIB64(1, MIBOffIfInOctets, (1<<32)-uint64(64+104)+7)
+	if got := a.ReadMIB64(1, MIBOffIfInOctets); got != (1<<32)+7 {
 		t.Fatalf("port 1 ifInOctets = 0x%X, want 0x%X", got, uint64(1<<32)+7)
 	}
-	if got := readMIBCounter64ViaRegBus(a, 1, mibOffEtherStatsOctets); got != 64+104 {
+	if got := a.ReadMIB64(1, MIBOffEtherStatsOctets); got != 64+104 {
 		t.Fatalf("port 1 etherStatsOctets = %d, want 168", got)
 	}
-	if got := readMIBCounter32ViaRegBus(a, 1, mibOffIfInUcastPkts); got != 1 {
+	if got := a.ReadMIB32(1, MIBOffIfInUcastPkts); got != 1 {
 		t.Fatalf("port 1 ifInUcastPkts = %d, want 1", got)
 	}
-	if got := readMIBCounter32ViaRegBus(a, 1, mibOffIfInMulticastPkts); got != 1 {
+	if got := a.ReadMIB32(1, MIBOffIfInMulticastPkts); got != 1 {
 		t.Fatalf("port 1 ifInMulticastPkts = %d, want 1", got)
 	}
-	if got := readMIBCounter32ViaRegBus(a, 1, mibOffEtherStatsPkts64); got != 1 {
+	if got := a.ReadMIB32(1, MIBOffEtherStatsPkts64); got != 1 {
 		t.Fatalf("port 1 pkts64 = %d, want 1", got)
 	}
-	if got := readMIBCounter32ViaRegBus(a, 1, mibOffEtherStatsPkts65to127); got != 1 {
+	if got := a.ReadMIB32(1, MIBOffEtherStatsPkts65to127); got != 1 {
 		t.Fatalf("port 1 pkts65to127 = %d, want 1", got)
 	}
-	if got := readMIBCounter32ViaRegBus(a, 1, mibOffEtherStatsDropEvents); got != 1 {
+	if got := a.ReadMIB32(1, MIBOffEtherStatsDropEvents); got != 1 {
 		t.Fatalf("port 1 dropEvents = %d, want 1", got)
 	}
-	if got := readMIBCounter32ViaRegBus(a, 1, mibOffDot1dTpPortInDiscards); got != 1 {
+	if got := a.ReadMIB32(1, MIBOffDot1dTpPortInDiscards); got != 1 {
 		t.Fatalf("port 1 dot1dTpPortInDiscards = %d, want 1", got)
 	}
-	if got := readMIBCounter64ViaRegBus(a, 1, mibOffIfOutOctets); got != 104 {
+	if got := a.ReadMIB64(1, MIBOffIfOutOctets); got != 104 {
 		t.Fatalf("port 1 ifOutOctets = %d, want 104", got)
 	}
-	if got := readMIBCounter32ViaRegBus(a, 1, mibOffIfOutMulticastPkts); got != 1 {
+	if got := a.ReadMIB32(1, MIBOffIfOutMulticastPkts); got != 1 {
 		t.Fatalf("port 1 ifOutMulticastPkts = %d, want 1", got)
 	}
-	if got := readMIBCounter32ViaRegBus(a, 1, mibOffIfOutDiscards); got != 1 {
+	if got := a.ReadMIB32(1, MIBOffIfOutDiscards); got != 1 {
 		t.Fatalf("port 1 ifOutDiscards = %d, want 1", got)
 	}
 
-	if got := readMIBCounter32ViaRegBus(a, 9, mibOffIfInBroadcastPkts); got != 1 {
+	if got := a.ReadMIB32(9, MIBOffIfInBroadcastPkts); got != 1 {
 		t.Fatalf("port 9 ifInBroadcastPkts = %d, want 1", got)
 	}
-	if got := readMIBCounter32ViaRegBus(a, 9, mibOffEtherStatsPkts1024toMax); got != 1 {
+	if got := a.ReadMIB32(9, MIBOffEtherStatsPkts1024toMax); got != 1 {
 		t.Fatalf("port 9 pkts1024toMax = %d, want 1", got)
 	}
-	if got := readMIBCounter32ViaRegBus(a, 9, mibOffIfOutUcastPkts); got != 1 {
+	if got := a.ReadMIB32(9, MIBOffIfOutUcastPkts); got != 1 {
 		t.Fatalf("port 9 ifOutUcastPkts = %d, want 1", got)
 	}
 
@@ -420,16 +401,16 @@ func TestMIBCountersReadAndReset(t *testing.T) {
 	if got := a.ReadReg16(RegMIBCtrl0); got != 0 {
 		t.Fatalf("RegMIBCtrl0 after port reset = 0x%04X, want 0", got)
 	}
-	if got := readMIBCounter32ViaRegBus(a, 1, mibOffIfInUcastPkts); got != 0 {
+	if got := a.ReadMIB32(1, MIBOffIfInUcastPkts); got != 0 {
 		t.Fatalf("port 1 ifInUcastPkts after reset = %d, want 0", got)
 	}
-	if got := readMIBCounter32ViaRegBus(a, 9, mibOffIfInBroadcastPkts); got != 1 {
+	if got := a.ReadMIB32(9, MIBOffIfInBroadcastPkts); got != 1 {
 		t.Fatalf("port 9 ifInBroadcastPkts cleared by port 1 reset: %d", got)
 	}
 
 	// Per-port reset for port 9 (bit 13+(9-8) = 14).
 	a.WriteReg16(RegMIBCtrl0, 1<<(13+1))
-	if got := readMIBCounter32ViaRegBus(a, 9, mibOffIfInBroadcastPkts); got != 0 {
+	if got := a.ReadMIB32(9, MIBOffIfInBroadcastPkts); got != 0 {
 		t.Fatalf("port 9 ifInBroadcastPkts after port 9 reset = %d, want 0", got)
 	}
 
@@ -437,10 +418,10 @@ func TestMIBCountersReadAndReset(t *testing.T) {
 	a.CountRX(2, ucast)
 	a.CountRX(10, bcast)
 	a.WriteReg16(RegMIBCtrl0, MIBCtrl0GlobalResetBit)
-	if got := readMIBCounter32ViaRegBus(a, 2, mibOffIfInUcastPkts); got != 0 {
+	if got := a.ReadMIB32(2, MIBOffIfInUcastPkts); got != 0 {
 		t.Fatalf("port 2 after global reset = %d, want 0", got)
 	}
-	if got := readMIBCounter32ViaRegBus(a, 10, mibOffIfInBroadcastPkts); got != 0 {
+	if got := a.ReadMIB32(10, MIBOffIfInBroadcastPkts); got != 0 {
 		t.Fatalf("port 10 after global reset = %d, want 0", got)
 	}
 }

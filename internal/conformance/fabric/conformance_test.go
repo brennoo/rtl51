@@ -423,6 +423,46 @@ func readRTL8367RLDPLoopedMask(f fabric.Fabric) uint16 {
 	return f.(*rtl8367.Fabric).ASIC.ReadReg16(rtl8367.RegRLDPLoopPortMask)
 }
 
+func readRTL837xStat(a *rtl837x.ASIC, port uint8, id uint32) uint64 {
+	a.WriteReg(rtl837x.RegStatGet, (id<<5)|(uint32(port)<<1)|1)
+	return uint64(a.Regs[rtl837x.RegStatVHigh])<<32 | uint64(a.Regs[rtl837x.RegStatVLow])
+}
+
+func readRTL837xPortMIB(f fabric.Fabric, port uint8) fabricconf.PortMIBSnapshot {
+	a := f.(*rtl837x.Fabric).ASIC
+	disc := readRTL837xStat(a, port, rtl837x.MIBOutDiscards)
+	return fabricconf.PortMIBSnapshot{
+		InOctets:    readRTL837xStat(a, port, rtl837x.MIBIfInOctets),
+		InUcast:     readRTL837xStat(a, port, rtl837x.MIBIfInUcastPkts),
+		InMcast:     readRTL837xStat(a, port, rtl837x.MIBIfInMulticastPkts),
+		InBcast:     readRTL837xStat(a, port, rtl837x.MIBIfInBroadcastPkts),
+		OutOctets:   readRTL837xStat(a, port, rtl837x.MIBIfOutOctets),
+		OutUcast:    readRTL837xStat(a, port, rtl837x.MIBIfOutUcastPkts),
+		OutMcast:    readRTL837xStat(a, port, rtl837x.MIBIfOutMulticastPkts),
+		OutBcast:    readRTL837xStat(a, port, rtl837x.MIBIfOutBroadcastPkts),
+		InDiscards:  uint32(disc),
+		DropEvents:  uint32(readRTL837xStat(a, port, rtl837x.MIBDropEvents)),
+		OutDiscards: uint32(disc >> 32),
+	}
+}
+
+func readRTL8367PortMIB(f fabric.Fabric, port uint8) fabricconf.PortMIBSnapshot {
+	a := f.(*rtl8367.Fabric).ASIC
+	return fabricconf.PortMIBSnapshot{
+		InOctets:    a.ReadMIB64(port, rtl8367.MIBOffIfInOctets),
+		InUcast:     uint64(a.ReadMIB32(port, rtl8367.MIBOffIfInUcastPkts)),
+		InMcast:     uint64(a.ReadMIB32(port, rtl8367.MIBOffIfInMulticastPkts)),
+		InBcast:     uint64(a.ReadMIB32(port, rtl8367.MIBOffIfInBroadcastPkts)),
+		OutOctets:   a.ReadMIB64(port, rtl8367.MIBOffIfOutOctets),
+		OutUcast:    uint64(a.ReadMIB32(port, rtl8367.MIBOffIfOutUcastPkts)),
+		OutMcast:    uint64(a.ReadMIB32(port, rtl8367.MIBOffIfOutMulticastPkts)),
+		OutBcast:    uint64(a.ReadMIB32(port, rtl8367.MIBOffIfOutBroadcastPkts)),
+		InDiscards:  a.ReadMIB32(port, rtl8367.MIBOffDot1dTpPortInDiscards),
+		DropEvents:  a.ReadMIB32(port, rtl8367.MIBOffEtherStatsDropEvents),
+		OutDiscards: a.ReadMIB32(port, rtl8367.MIBOffIfOutDiscards),
+	}
+}
+
 func TestFabricConformance(t *testing.T) {
 	targets := []fabricconf.Target{
 		{
@@ -460,6 +500,7 @@ func TestFabricConformance(t *testing.T) {
 			SetUnknownFloodMask: setRTL837xUnknownFloodMask,
 			ConfigureRLDP:       configureRTL837xRLDP,
 			ReadRLDPLoopedMask:  readRTL837xRLDPLoopedMask,
+			ReadPortMIB:         readRTL837xPortMIB,
 		},
 		{
 			Name:   "RTL8372",
@@ -496,6 +537,7 @@ func TestFabricConformance(t *testing.T) {
 			SetUnknownFloodMask: setRTL837xUnknownFloodMask,
 			ConfigureRLDP:       configureRTL837xRLDP,
 			ReadRLDPLoopedMask:  readRTL837xRLDPLoopedMask,
+			ReadPortMIB:         readRTL837xPortMIB,
 		},
 		{
 			Name:   "RTL8370B",
@@ -531,6 +573,7 @@ func TestFabricConformance(t *testing.T) {
 			SetUnknownFloodMask: setRTL8367UnknownFloodMask,
 			ConfigureRLDP:       configureRTL8367RLDP,
 			ReadRLDPLoopedMask:  readRTL8367RLDPLoopedMask,
+			ReadPortMIB:         readRTL8367PortMIB,
 		},
 		{
 			Name:   "RTL8367C",
@@ -566,6 +609,7 @@ func TestFabricConformance(t *testing.T) {
 			SetUnknownFloodMask: setRTL8367UnknownFloodMask,
 			ConfigureRLDP:       configureRTL8367RLDP,
 			ReadRLDPLoopedMask:  readRTL8367RLDPLoopedMask,
+			ReadPortMIB:         readRTL8367PortMIB,
 		},
 	}
 
