@@ -313,6 +313,18 @@ func setRTL8367RMAAction(f fabric.Fabric, index uint8, action fabric.RMAAction) 
 	a.WriteReg16(reg, (v&^regmap.RTL8367RMAOpMask)|(uint16(action&3)<<regmap.RTL8367RMAOpShift))
 }
 
+func setRTL837xLAGGroup(f fabric.Fabric, group uint8, memberMask uint16, hashSel uint8) {
+	a := f.(*rtl837x.Fabric).ASIC
+	a.Regs[rtl837x.RegTrkMbrCtrl+4*uint16(group)] = uint32(memberMask)
+	a.Regs[rtl837x.RegTrkHashCtrl+4*uint16(group)] = uint32(hashSel & 0x7F)
+}
+
+func setRTL8367LAGGroup(f fabric.Fabric, group uint8, memberMask uint16, hashSel uint8) {
+	a := f.(*rtl8367.Fabric).ASIC
+	a.SetTrunkMembers(group, memberMask)
+	a.WriteReg16(rtl8367.RegPortTrunkCtrl, uint16(hashSel&0x7F))
+}
+
 func TestFabricConformance(t *testing.T) {
 	targets := []fabricconf.Target{
 		{
@@ -343,6 +355,7 @@ func TestFabricConformance(t *testing.T) {
 			SetPortLearnLimit: setRTL837xPortLearnLimit,
 			SetPortSTPState:   setRTL837xPortSTPState,
 			SetRMAAction:      setRTL837xRMAAction,
+			SetLAGGroup:       setRTL837xLAGGroup,
 		},
 		{
 			Name:   "RTL8372",
@@ -372,6 +385,7 @@ func TestFabricConformance(t *testing.T) {
 			SetPortLearnLimit: setRTL837xPortLearnLimit,
 			SetPortSTPState:   setRTL837xPortSTPState,
 			SetRMAAction:      setRTL837xRMAAction,
+			SetLAGGroup:       setRTL837xLAGGroup,
 		},
 		{
 			Name:   "RTL8370B",
@@ -400,6 +414,7 @@ func TestFabricConformance(t *testing.T) {
 			SetPortLearnLimit: setRTL8367PortLearnLimit,
 			SetPortSTPState:   setRTL8367PortSTPState,
 			SetRMAAction:      setRTL8367RMAAction,
+			SetLAGGroup:       setRTL8367LAGGroup,
 		},
 		{
 			Name:   "RTL8367C",
@@ -428,6 +443,7 @@ func TestFabricConformance(t *testing.T) {
 			SetPortLearnLimit: setRTL8367PortLearnLimit,
 			SetPortSTPState:   setRTL8367PortSTPState,
 			SetRMAAction:      setRTL8367RMAAction,
+			SetLAGGroup:       setRTL8367LAGGroup,
 		},
 	}
 

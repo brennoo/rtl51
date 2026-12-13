@@ -2,6 +2,7 @@ package rtl8367
 
 import (
 	"bytes"
+	"math/bits"
 
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/soc"
@@ -65,7 +66,7 @@ func (s *Switch) learn(srcPort uint8, sa [6]byte, vid uint16, fid uint8, ivl boo
 		if l2EntryStatic(old) {
 			return true, false, ""
 		}
-		if l2EntryPort(old) == srcPort {
+		if oldPort := l2EntryPort(old); oldPort == srcPort || (a.TrunkOf(oldPort)>>srcPort)&1 != 0 {
 			old[4] = (old[4] &^ L2Word4AgeMask) | (uint16(L2DefaultAge) << L2Word4AgeShift)
 			a.putL2(idx, old)
 			return true, false, ""
@@ -248,8 +249,11 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 		return out
 	}
 
+	groups := s.asic.LAGGroups()
 	fwdMask := s.asic.ForwardingMask()
-	floodMask := s.activeFrontMask() & fwdMask & isoMask & members &^ (1 << srcPort)
+	policyMask := s.frontMask & s.asic.AdminEnabledMask() & fwdMask & isoMask & members &^ (1 << srcPort)
+	floodBase := policyMask & s.asic.AttachedFrontMask()
+	floodMask := fabric.ApplyLAG(srcPort, &f, groups[:], floodBase, floodBase, floodBase)
 	keep := rma.matched && rma.keepFormat
 	if fabric.IsBroadcastMAC(da) {
 		var out []soc.Egress
@@ -277,32 +281,38 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "da-block", "", 0, nil)
 			return nil
 		}
-		if dstPort == srcPort {
-			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "hairpin", "", 0, nil)
-			return nil
-		}
-		// Admin-disabled or non-forwarding learned destinations drop rather than flooding (matching rtl837x);
-		// detached enabled destinations fall through to flood unless link-down force aging flushed them.
-		if (s.asic.AdminEnabledMask()>>dstPort)&1 == 0 {
-			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "dst-admin-disabled", "", 0, nil)
-			return nil
-		}
-		if (fwdMask>>dstPort)&1 == 0 {
-			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "dst-stp-blocked", "", 0, nil)
-			return nil
-		}
-		if (isoMask>>dstPort)&1 == 0 {
-			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "port-isolation", "", 0, nil)
-			return nil
-		}
-		if (members>>dstPort)&1 == 0 {
-			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "filtered", "", 0, nil)
-			return nil
-		}
-		if (floodMask>>dstPort)&1 != 0 {
-			out := []soc.Egress{{Port: dstPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, dstPort, vlanEn, false)}}
-			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionForward, "", "", 1<<dstPort, out)
-			return out
+		if dstTrunk := s.asic.TrunkOf(dstPort); dstTrunk != 0 {
+			if out, handled := s.forwardUnicastTrunk(srcPort, false, &f, vid, untag, vlanEn, false, groups[:], dstPort, dstTrunk, policyMask, floodBase); handled {
+				return out
+			}
+		} else {
+			if dstPort == srcPort {
+				s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "hairpin", "", 0, nil)
+				return nil
+			}
+			// Admin-disabled or non-forwarding learned destinations drop rather than flooding (matching rtl837x);
+			// detached enabled destinations fall through to flood unless link-down force aging flushed them.
+			if (s.asic.AdminEnabledMask()>>dstPort)&1 == 0 {
+				s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "dst-admin-disabled", "", 0, nil)
+				return nil
+			}
+			if (fwdMask>>dstPort)&1 == 0 {
+				s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "dst-stp-blocked", "", 0, nil)
+				return nil
+			}
+			if (isoMask>>dstPort)&1 == 0 {
+				s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "port-isolation", "", 0, nil)
+				return nil
+			}
+			if (members>>dstPort)&1 == 0 {
+				s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "filtered", "", 0, nil)
+				return nil
+			}
+			if (floodBase>>dstPort)&1 != 0 {
+				out := []soc.Egress{{Port: dstPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, dstPort, vlanEn, false)}}
+				s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionForward, "", "", 1<<dstPort, out)
+				return out
+			}
 		}
 	}
 	out := s.flood(srcPort, floodMask, &f, vid, untag, vlanEn, false)
@@ -321,26 +331,62 @@ func (s *Switch) lookupUnicast(da [6]byte, vid uint16, fid uint8, ivl bool) (dst
 	return l2EntryPort(rec), false, true
 }
 
-func (s *Switch) forwardOrFloodCPU(f *fabric.Frame, da [6]byte, vid uint16, fid uint8, ivl bool, untag uint16, vlanEn, keep, allowLookup bool, allowed uint16) []soc.Egress {
+func (s *Switch) forwardUnicastTrunk(
+	srcPort uint8, fromCPU bool, f *fabric.Frame, vid, untag uint16, vlanEn, keep bool,
+	groups []fabric.LAGGroup, dstPort uint8, dstTrunk, policyMask, liveMask uint16,
+) ([]soc.Egress, bool) {
+	if !fromCPU && (dstTrunk>>srcPort)&1 != 0 {
+		s.emitExplain(srcPort, fromCPU, f.Raw, f, vid, fabric.ActionDrop, "hairpin", "", 0, nil)
+		return nil, true
+	}
+	if dstTrunk&policyMask == 0 {
+		s.emitExplain(srcPort, fromCPU, f.Raw, f, vid, fabric.ActionDrop, "lag-no-member", "", 0, nil)
+		return nil, true
+	}
+	picked := fabric.ApplyLAG(srcPort, f, groups, uint16(1)<<dstPort, liveMask, liveMask)
+	if picked == 0 {
+		// Policy-eligible trunk members exist but all are detached: fall through to flood,
+		// matching the non-trunk detached-destination fallback.
+		return nil, false
+	}
+	egPort := uint8(bits.TrailingZeros16(picked))
+	out := []soc.Egress{{Port: egPort, SrcPort: srcPort, Frame: s.emitPortFrame(f, vid, untag, egPort, vlanEn, keep)}}
+	s.emitExplain(srcPort, fromCPU, f.Raw, f, vid, fabric.ActionForward, "", "", picked, out)
+	return out, true
+}
+
+func (s *Switch) forwardOrFloodCPU(f *fabric.Frame, da [6]byte, vid uint16, fid uint8, ivl bool, untag uint16, vlanEn, keep, allowLookup bool, policyAllowed uint16) []soc.Egress {
+	groups := s.asic.LAGGroups()
+	liveAllowed := policyAllowed & s.asic.AttachedFrontMask()
 	if allowLookup && !fabric.IsMulticastMAC(da) {
 		if dstPort, blocked, found := s.lookupUnicast(da, vid, fid, ivl); found {
 			if blocked {
 				s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "da-block", "", 0, nil)
 				return nil
 			}
-			if (s.asic.ForwardingMask()>>dstPort)&1 == 0 {
-				s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "dst-stp-blocked", "", 0, nil)
-				return nil
-			}
-			if (allowed>>dstPort)&1 != 0 {
-				out := []soc.Egress{{Port: dstPort, SrcPort: s.cpuPort, Frame: s.emitPortFrame(f, vid, untag, dstPort, vlanEn, keep)}}
-				s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionForward, "", "", 1<<dstPort, out)
-				return out
+			if dstTrunk := s.asic.TrunkOf(dstPort); dstTrunk != 0 {
+				if out, handled := s.forwardUnicastTrunk(s.cpuPort, true, f, vid, untag, vlanEn, keep, groups[:], dstPort, dstTrunk, policyAllowed, liveAllowed); handled {
+					return out
+				}
+			} else {
+				if (s.asic.ForwardingMask()>>dstPort)&1 == 0 {
+					s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "dst-stp-blocked", "", 0, nil)
+					return nil
+				}
+				if (liveAllowed>>dstPort)&1 != 0 {
+					out := []soc.Egress{{Port: dstPort, SrcPort: s.cpuPort, Frame: s.emitPortFrame(f, vid, untag, dstPort, vlanEn, keep)}}
+					s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionForward, "", "", 1<<dstPort, out)
+					return out
+				}
 			}
 		}
 	}
-	out := s.flood(s.cpuPort, allowed, f, vid, untag, vlanEn, keep)
-	s.emitFloodExplain(s.cpuPort, true, f, vid, "", allowed, out)
+	floodMask := liveAllowed
+	if allowLookup {
+		floodMask = fabric.ApplyLAG(s.cpuPort, f, groups[:], liveAllowed, liveAllowed, liveAllowed)
+	}
+	out := s.flood(s.cpuPort, floodMask, f, vid, untag, vlanEn, keep)
+	s.emitFloodExplain(s.cpuPort, true, f, vid, "", floodMask, out)
 	return out
 }
 
@@ -353,7 +399,7 @@ func (s *Switch) CPUTX(raw []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 	}
 	s.asic.CountRX(s.cpuPort, raw)
 	da := [6]byte(f.Dst())
-	active := s.activeFrontMask()
+	adminFront := s.frontMask & s.asic.AdminEnabledMask()
 	keep := hasTag && tag.Flags&soc.CPUTagKeep != 0
 
 	if s.asic.VLANEnabled() {
@@ -361,20 +407,20 @@ func (s *Switch) CPUTX(raw []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 		members, untag, fid, ivl := s.asic.CVLANEntry(vid)
 
 		if hasTag && !tag.Allow {
-			return s.forwardOrFloodCPU(&f, da, vid, fid, ivl, untag, true, keep, false, tag.PortMask&active)
+			return s.forwardOrFloodCPU(&f, da, vid, fid, ivl, untag, true, keep, false, tag.PortMask&adminFront)
 		}
 		if !s.asic.PortAcceptFrameType(s.cpuPort).AcceptsFrame(taggedVID) {
 			s.emitExplain(s.cpuPort, true, raw, &f, 0, fabric.ActionDrop, "vlan-aft", "", 0, nil)
 			return nil
 		}
-		limit := active & s.asic.ForwardingMask() & members
+		limit := adminFront & s.asic.ForwardingMask() & members
 		if hasTag {
 			limit &= tag.PortMask
 		}
 		return s.forwardOrFloodCPU(&f, da, vid, fid, ivl, untag, true, keep, true, limit)
 	}
 
-	allowed := active
+	allowed := adminFront
 	allowLookup := true
 	if hasTag && !tag.Allow {
 		allowed &= tag.PortMask

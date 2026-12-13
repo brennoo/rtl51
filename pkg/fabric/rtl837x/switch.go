@@ -3,8 +3,6 @@ package rtl837x
 import (
 	"bytes"
 	"encoding/binary"
-	"hash/fnv"
-	"math/bits"
 
 	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
@@ -422,14 +420,21 @@ func (s *Switch) forward(p uint8, f *fabric.Frame, vid, limit uint16, keep bool)
 
 func (s *Switch) trunkMembers(g uint16) uint16 { return uint16(s.reg(RegTrkMbrCtrl+4*g)) & frontPorts }
 
-// trunkOf returns the member mask of the trunk group holding p, or 0.
-func (s *Switch) trunkOf(p uint8) uint16 {
+func (s *Switch) lagGroups() [trkGroups]fabric.LAGGroup {
+	var groups [trkGroups]fabric.LAGGroup
 	for g := range uint16(trkGroups) {
-		if m := s.trunkMembers(g); m>>p&1 != 0 {
-			return m
+		groups[g] = fabric.LAGGroup{
+			Members: s.trunkMembers(g),
+			HashSel: uint8(s.reg(RegTrkHashCtrl+4*g) & 0x7F),
 		}
 	}
-	return 0
+	return groups
+}
+
+// trunkOf returns the member mask of the trunk group holding p, or 0.
+func (s *Switch) trunkOf(p uint8) uint16 {
+	groups := s.lagGroups()
+	return fabric.TrunkOf(groups[:], p)
 }
 
 // lagSelect sends nothing back into the ingress trunk and replaces the copies for each other trunk with
@@ -437,52 +442,9 @@ func (s *Switch) trunkOf(p uint8) uint16 {
 // Non-trunk bits in set are left unchanged (the caller masks them with elig); trunk copies with no
 // eligible member in cands are dropped.
 func (s *Switch) lagSelect(p uint8, f *fabric.Frame, set, cands uint16) uint16 {
+	groups := s.lagGroups()
 	up := uint16(s.reg(RegLinksSts)) & allPorts
-	for g := range uint16(trkGroups) {
-		m := s.trunkMembers(g)
-		switch {
-		case m == 0:
-		case m>>p&1 != 0:
-			set &^= m
-		case set&m != 0:
-			c := m & cands
-			if c == 0 {
-				set &^= m
-				continue
-			}
-			if c&up != 0 {
-				c &= up
-			}
-			set = set&^m | nthBit(c, lagHash(p, f, s.reg(RegTrkHashCtrl+4*g))%uint32(bits.OnesCount16(c)))
-		}
-	}
-	return set
-}
-
-// nthBit returns the n-th lowest set bit of m.
-func nthBit(m uint16, n uint32) uint16 {
-	for ; n > 0; n-- {
-		m &= m - 1
-	}
-	return m & -m
-}
-
-// lagHash is FNV-1a over the TRK_HASH_CTRL-selected fields [assumed function; bit order per SDK field list].
-func lagHash(p uint8, f *fabric.Frame, sel uint32) uint32 {
-	h := fnv.New32a()
-	var sip, dip, sport, dport []byte
-	if l3 := f.Body[2:]; f.Etype == 0x0800 && len(l3) >= 20 {
-		sip, dip = l3[12:16], l3[16:20]
-		if ihl := int(l3[0]&0x0F) * 4; (l3[9] == 6 || l3[9] == 17) && ihl >= 20 && len(l3) >= ihl+4 {
-			sport, dport = l3[ihl:ihl+2], l3[ihl+2:ihl+4]
-		}
-	}
-	for i, field := range [][]byte{{p}, f.Src(), f.Dst(), sip, dip, sport, dport} {
-		if sel>>i&1 != 0 {
-			h.Write(field)
-		}
-	}
-	return h.Sum32()
+	return fabric.ApplyLAG(p, f, groups[:], set, cands, up)
 }
 
 // RLDPTick is one tick of the emulated 1 Hz clock. With RLDP_EN, every check period it publishes the
