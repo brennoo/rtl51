@@ -172,6 +172,117 @@ func setRTL8367PortIsolation(f fabric.Fabric, port uint8, allowedMask uint16) {
 	f.(*rtl8367.Fabric).ASIC.WriteReg16(rtl8367.RegPortIsolationBase+uint16(port), allowedMask)
 }
 
+func addRTL837xStaticMAC(f fabric.Fabric, mac [6]byte, vid uint16, port uint8) {
+	a := f.(*rtl837x.Fabric).ASIC
+	rec := rtl837x.EncodeL2Unicast(mac, vid, port, true, 0)
+	a.Regs[rtl837x.RegTblDataInA] = rec[0]
+	a.Regs[rtl837x.RegTblDataInB] = rec[1]
+	a.Regs[rtl837x.RegTblDataInC] = rec[2]
+	a.WriteReg(rtl837x.RegTblCtrl, (0x04<<8)|0x03)
+}
+
+func lookupRTL837xMAC(f fabric.Fabric, mac [6]byte, vid uint16) (uint8, bool) {
+	a := f.(*rtl837x.Fabric).ASIC
+	rec := rtl837x.EncodeL2Unicast(mac, vid, 0, false, 0)
+	a.Regs[rtl837x.RegTblData0] = 0 // LUT_READ_METHOD_MAC
+	a.Regs[rtl837x.RegTblDataInA] = rec[0]
+	a.Regs[rtl837x.RegTblDataInB] = rec[1]
+	a.WriteReg(rtl837x.RegTblCtrl, (0x04<<8)|0x01)
+	if a.Regs[rtl837x.RegTblData0]&(1<<12) == 0 {
+		return 0, false
+	}
+	port := uint8((a.Regs[rtl837x.RegL2DataOutB] >> 30) | ((a.Regs[rtl837x.RegL2DataOutC] & 0x3) << 2))
+	return port, true
+}
+
+func flushRTL837xMACs(f fabric.Fabric, portMask, vid uint16, byVID, includeStatic bool) {
+	a := f.(*rtl837x.Fabric).ASIC
+	var mode uint32
+	if byVID {
+		mode = 1
+	}
+	if includeStatic {
+		mode |= 4
+	}
+	a.Regs[rtl837x.RegL2FlushXID] = uint32(vid & 0x0FFF)
+	a.Regs[rtl837x.RegL2FlushMode] = mode
+	a.WriteReg(rtl837x.RegL2FlushCtrl, 0x10000|uint32(portMask&0x03FF))
+}
+
+func setRTL837xFastAging(f fabric.Fabric) {
+	f.(*rtl837x.Fabric).ASIC.Regs[rtl837x.RegL2AgeCtrl] = 1
+}
+
+func setRTL837xPortLearnLimit(f fabric.Fabric, port uint8, limit uint16, dropOnOver bool) {
+	a := f.(*rtl837x.Fabric).ASIC
+	a.Regs[rtl837x.RegL2PortLearnLimit+4*uint16(port)] = uint32(limit)
+	if dropOnOver {
+		a.Regs[rtl837x.RegL2PortLimitAct] = 0
+	} else {
+		a.Regs[rtl837x.RegL2PortLimitAct] = 1
+	}
+}
+
+func addRTL8367StaticMAC(f fabric.Fabric, mac [6]byte, vid uint16, port uint8) {
+	a := f.(*rtl8367.Fabric).ASIC
+	rec := rtl8367.EncodeL2Unicast(mac, vid, 0, true, port, true, 0)
+	for i := range uint16(6) {
+		a.WriteReg16(rtl8367.RegTableWriteData0+i, rec[i])
+	}
+	a.WriteReg16(rtl8367.RegTableAccessCtrl, rtl8367.TableCmdWrite|rtl8367.TableTypeL2)
+}
+
+func lookupRTL8367MAC(f fabric.Fabric, mac [6]byte, vid uint16) (uint8, bool) {
+	a := f.(*rtl8367.Fabric).ASIC
+	rec := rtl8367.EncodeL2Unicast(mac, vid, 0, true, 0, false, 0)
+	for i := range uint16(6) {
+		a.WriteReg16(rtl8367.RegTableWriteData0+i, rec[i])
+	}
+	a.WriteReg16(rtl8367.RegTableAccessCtrl, rtl8367.TableTypeL2)
+	if a.ReadReg16(rtl8367.RegTableAccessStatus)&rtl8367.TableStatusHitBit == 0 {
+		return 0, false
+	}
+	var out [6]uint16
+	for i := range uint16(6) {
+		out[i] = a.ReadReg16(rtl8367.RegTableReadData0 + i)
+	}
+	_, _, _, _, port, _, _ := rtl8367.DecodeL2Unicast(out)
+	return port, true
+}
+
+func flushRTL8367MACs(f fabric.Fabric, portMask, vid uint16, byVID, includeStatic bool) {
+	a := f.(*rtl8367.Fabric).ASIC
+	var ctrl1 uint16
+	if byVID {
+		ctrl1 = uint16(fabric.FlushByPortVID)
+	}
+	if includeStatic {
+		ctrl1 |= rtl8367.L2FlushTypeBit
+	}
+	a.WriteReg16(rtl8367.RegL2FlushCtrl0, vid&0x0FFF)
+	a.WriteReg16(rtl8367.RegL2FlushCtrl1, ctrl1)
+	if low := portMask & 0x00FF; low != 0 {
+		a.WriteReg16(rtl8367.RegL2FlushCtrl2, low)
+	}
+	if high := (portMask >> 8) & 0x0007; high != 0 {
+		a.WriteReg16(rtl8367.RegL2FlushCtrl3, high)
+	}
+}
+
+func setRTL8367FastAging(f fabric.Fabric) {
+	f.(*rtl8367.Fabric).ASIC.WriteReg16(rtl8367.RegLUTCfg, 3<<rtl8367.LUTCfgAgeUnitShift)
+}
+
+func setRTL8367PortLearnLimit(f fabric.Fabric, port uint8, limit uint16, dropOnOver bool) {
+	a := f.(*rtl8367.Fabric).ASIC
+	a.WriteReg16(rtl8367.PortLearnLimitReg(port), limit)
+	act := fabric.LearnOverForward
+	if dropOnOver {
+		act = fabric.LearnOverDrop
+	}
+	a.WriteReg16(rtl8367.RegPortSecurityCtrl, uint16(act)<<rtl8367.PortSecurityLearnOverActShift)
+}
+
 func TestFabricConformance(t *testing.T) {
 	targets := []fabricconf.Target{
 		{
@@ -189,12 +300,17 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			PrepareL2:        prepareRTL837xVendorL2,
-			SetPortAdmin:     setRTL837xPortAdmin,
-			ReadPortLink:     readRTL837xPortLink,
-			ConfigureVLAN:    configureRTL837xVLAN,
-			SetPortVLAN:      setRTL837xPortVLAN,
-			SetPortIsolation: setRTL837xPortIsolation,
+			PrepareL2:         prepareRTL837xVendorL2,
+			SetPortAdmin:      setRTL837xPortAdmin,
+			ReadPortLink:      readRTL837xPortLink,
+			ConfigureVLAN:     configureRTL837xVLAN,
+			SetPortVLAN:       setRTL837xPortVLAN,
+			SetPortIsolation:  setRTL837xPortIsolation,
+			AddStaticMAC:      addRTL837xStaticMAC,
+			LookupMAC:         lookupRTL837xMAC,
+			FlushMACs:         flushRTL837xMACs,
+			SetFastAging:      setRTL837xFastAging,
+			SetPortLearnLimit: setRTL837xPortLearnLimit,
 		},
 		{
 			Name:   "RTL8372",
@@ -211,12 +327,17 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			PrepareL2:        prepareRTL837xVendorL2,
-			SetPortAdmin:     setRTL837xPortAdmin,
-			ReadPortLink:     readRTL837xPortLink,
-			ConfigureVLAN:    configureRTL837xVLAN,
-			SetPortVLAN:      setRTL837xPortVLAN,
-			SetPortIsolation: setRTL837xPortIsolation,
+			PrepareL2:         prepareRTL837xVendorL2,
+			SetPortAdmin:      setRTL837xPortAdmin,
+			ReadPortLink:      readRTL837xPortLink,
+			ConfigureVLAN:     configureRTL837xVLAN,
+			SetPortVLAN:       setRTL837xPortVLAN,
+			SetPortIsolation:  setRTL837xPortIsolation,
+			AddStaticMAC:      addRTL837xStaticMAC,
+			LookupMAC:         lookupRTL837xMAC,
+			FlushMACs:         flushRTL837xMACs,
+			SetFastAging:      setRTL837xFastAging,
+			SetPortLearnLimit: setRTL837xPortLearnLimit,
 		},
 		{
 			Name:   "RTL8370B",
@@ -233,11 +354,16 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			SetPortAdmin:     setRTL8367PortAdmin,
-			ReadPortLink:     readRTL8367PortLink,
-			ConfigureVLAN:    configureRTL8367VLAN,
-			SetPortVLAN:      setRTL8367PortVLAN,
-			SetPortIsolation: setRTL8367PortIsolation,
+			SetPortAdmin:      setRTL8367PortAdmin,
+			ReadPortLink:      readRTL8367PortLink,
+			ConfigureVLAN:     configureRTL8367VLAN,
+			SetPortVLAN:       setRTL8367PortVLAN,
+			SetPortIsolation:  setRTL8367PortIsolation,
+			AddStaticMAC:      addRTL8367StaticMAC,
+			LookupMAC:         lookupRTL8367MAC,
+			FlushMACs:         flushRTL8367MACs,
+			SetFastAging:      setRTL8367FastAging,
+			SetPortLearnLimit: setRTL8367PortLearnLimit,
 		},
 		{
 			Name:   "RTL8367C",
@@ -254,11 +380,16 @@ func TestFabricConformance(t *testing.T) {
 				}
 				return f
 			},
-			SetPortAdmin:     setRTL8367PortAdmin,
-			ReadPortLink:     readRTL8367PortLink,
-			ConfigureVLAN:    configureRTL8367VLAN,
-			SetPortVLAN:      setRTL8367PortVLAN,
-			SetPortIsolation: setRTL8367PortIsolation,
+			SetPortAdmin:      setRTL8367PortAdmin,
+			ReadPortLink:      readRTL8367PortLink,
+			ConfigureVLAN:     configureRTL8367VLAN,
+			SetPortVLAN:       setRTL8367PortVLAN,
+			SetPortIsolation:  setRTL8367PortIsolation,
+			AddStaticMAC:      addRTL8367StaticMAC,
+			LookupMAC:         lookupRTL8367MAC,
+			FlushMACs:         flushRTL8367MACs,
+			SetFastAging:      setRTL8367FastAging,
+			SetPortLearnLimit: setRTL8367PortLearnLimit,
 		},
 	}
 

@@ -5,6 +5,7 @@ import (
 
 	"github.com/brennoo/rtl51/pkg/chip"
 	"github.com/brennoo/rtl51/pkg/chip/regmap"
+	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
@@ -55,6 +56,14 @@ const (
 	RegVLANAcceptFrameType0   = regmap.RTL8367RegVLANAcceptFrameType0
 	RegVLANAcceptFrameType1   = regmap.RTL8367RegVLANAcceptFrameType1
 	RegPortIsolationBase      = regmap.RTL8367RegPortIsolationBase
+	RegPortSecurityCtrl       = regmap.RTL8367RegPortSecurityCtrl
+	RegLUTPort0LearnLimit     = regmap.RTL8367RegLUTPort0LearnLimit
+	RegLUTPort8LearnLimit     = regmap.RTL8367RegLUTPort8LearnLimit
+	RegLUTCfg                 = regmap.RTL8367RegLUTCfg
+	RegL2FlushCtrl3           = regmap.RTL8367RegL2FlushCtrl3
+	RegL2FlushCtrl2           = regmap.RTL8367RegL2FlushCtrl2
+	RegL2FlushCtrl0           = regmap.RTL8367RegL2FlushCtrl0
+	RegL2FlushCtrl1           = regmap.RTL8367RegL2FlushCtrl1
 	RegMIBCounter0            = regmap.RTL8367RegMIBCounter0
 	RegMIBCounter1            = regmap.RTL8367RegMIBCounter1
 	RegMIBCounter2            = regmap.RTL8367RegMIBCounter2
@@ -117,6 +126,56 @@ const (
 	TableTypeCVLAN   = regmap.RTL8367TableTypeCVLAN
 	TableTypeL2      = regmap.RTL8367TableTypeL2
 	TableTypeIGMP    = regmap.RTL8367TableTypeIGMP
+
+	TableAccessMethodShift = regmap.RTL8367TableAccessMethodShift
+	TableAccessMethodMask  = regmap.RTL8367TableAccessMethodMask
+	TableAccessSPAShift    = regmap.RTL8367TableAccessSPAShift
+	TableAccessSPAMask     = regmap.RTL8367TableAccessSPAMask
+
+	LUTReadMethodMAC         = regmap.RTL8367LUTReadMethodMAC
+	LUTReadMethodAddress     = regmap.RTL8367LUTReadMethodAddress
+	LUTReadMethodNextAddress = regmap.RTL8367LUTReadMethodNextAddress
+	LUTReadMethodNextL2UC    = regmap.RTL8367LUTReadMethodNextL2UC
+	LUTReadMethodNextL2MC    = regmap.RTL8367LUTReadMethodNextL2MC
+	LUTReadMethodNextL3MC    = regmap.RTL8367LUTReadMethodNextL3MC
+	LUTReadMethodNextL2L3MC  = regmap.RTL8367LUTReadMethodNextL2L3MC
+	LUTReadMethodNextL2UCSPA = regmap.RTL8367LUTReadMethodNextL2UCSPA
+
+	TableStatusAddrLowMask = regmap.RTL8367TableStatusAddrLowMask
+	TableStatusAddr12Bit   = regmap.RTL8367TableStatusAddr12Bit
+	TableStatusHitBit      = regmap.RTL8367TableStatusHitBit
+	TableStatusBusyBit     = regmap.RTL8367TableStatusBusyBit
+	TableStatusAddr11Bit   = regmap.RTL8367TableStatusAddr11Bit
+
+	L2Word3L3LookupBit = regmap.RTL8367L2Word3L3LookupBit
+	L2Word3IVLBit      = regmap.RTL8367L2Word3IVLBit
+	L2Word3SPA3Bit     = regmap.RTL8367L2Word3SPA3Bit
+	L2Word4FIDShift    = regmap.RTL8367L2Word4FIDShift
+	L2Word4FIDMask     = regmap.RTL8367L2Word4FIDMask
+	L2Word4SPALowShift = regmap.RTL8367L2Word4SPALowShift
+	L2Word4SPALowMask  = regmap.RTL8367L2Word4SPALowMask
+	L2Word4AgeShift    = regmap.RTL8367L2Word4AgeShift
+	L2Word4AgeMask     = regmap.RTL8367L2Word4AgeMask
+	L2Word4StaticBit   = regmap.RTL8367L2Word4StaticBit
+	L2Word4SABlockBit  = regmap.RTL8367L2Word4SABlockBit
+	L2Word5DABlockBit  = regmap.RTL8367L2Word5DABlockBit
+
+	PortSecurityLearnOverActShift = regmap.RTL8367PortSecurityLearnOverActShift
+	PortSecurityLearnOverActMask  = regmap.RTL8367PortSecurityLearnOverActMask
+
+	LUTCfgAutoAgeDisableBit = regmap.RTL8367LUTCfgAutoAgeDisableBit
+	LUTCfgLinkDownAgeoutBit = regmap.RTL8367LUTCfgLinkDownAgeoutBit
+	LUTCfgAgeTimerShift     = regmap.RTL8367LUTCfgAgeTimerShift
+	LUTCfgAgeTimerMask      = regmap.RTL8367LUTCfgAgeTimerMask
+	LUTCfgAgeUnitShift      = regmap.RTL8367LUTCfgAgeUnitShift
+	LUTCfgAgeUnitMask       = regmap.RTL8367LUTCfgAgeUnitMask
+
+	L2FlushModeMask = regmap.RTL8367L2FlushModeMask
+	L2FlushTypeBit  = regmap.RTL8367L2FlushTypeBit
+
+	LUTMaxEntries = regmap.RTL8367LUTMaxEntries
+	LUTSRAMSize   = regmap.RTL8367LUTSRAMSize
+	L2DefaultAge  = regmap.RTL8367L2DefaultAge
 
 	VLANCtrlEnableBit    = regmap.RTL8367VLANCtrlEnableBit
 	CVLANIVLBit          = regmap.RTL8367CVLANIVLBit
@@ -235,11 +294,15 @@ type ASIC struct {
 	cpuPort       uint8
 	frontPortMask uint16
 
-	Regs   [0x10000]uint16
-	CVLAN  [4096][4]uint16
-	PHYOCP map[uint32]uint16 // key: (phy << 16) | ocpAddr
-	MIB    [mibMaxPorts][mibPortStride]uint16
+	Regs    [0x10000]uint16
+	CVLAN   [4096][4]uint16
+	L2Table [LUTSRAMSize][6]uint16
+	PHYOCP  map[uint32]uint16 // key: (phy << 16) | ocpAddr
+	MIB     [mibMaxPorts][mibPortStride]uint16
 
+	highestL2Idx       int
+	l2LearnCnt         uint16
+	l2PortLearnCnt     [mibMaxPorts]uint16
 	portPeerSpeed      [mibMaxPorts]soc.PortSpeed
 	attachedMask       uint16
 	portAdminDisabled  uint16
@@ -297,6 +360,7 @@ func (a *ASIC) CyclesPerSecond() uint64 {
 func (a *ASIC) Reset() {
 	clear(a.Regs[:])
 	clear(a.CVLAN[:])
+	a.ResetL2Table()
 	clear(a.PHYOCP)
 	clear(a.MIB[:])
 	a.portAdminDisabled = 0
@@ -312,8 +376,9 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegGPIOIn1] = 0xFFFF
 	a.Regs[RegGPIOIn2] = 0xFFFF
 	a.Regs[RegGPIOIn3] = 0xFFFF
-	for p := range uint16(mibMaxPorts) {
-		a.Regs[RegPortIsolationBase+p] = PortIsolationDefault
+	for p := range uint8(mibMaxPorts) {
+		a.Regs[RegPortIsolationBase+uint16(p)] = PortIsolationDefault
+		a.Regs[PortLearnLimitReg(p)] = LUTMaxEntries
 	}
 
 	a.Regs[RegPort0Status+uint16(a.cpuPort)] = PortStatusSpeed1000M | PortStatusDuplexBit | PortStatusLinkBit
@@ -350,7 +415,7 @@ func (a *ASIC) ReadReg16(reg uint16) uint16 {
 		if a.Regs[RegMagicID] == MagicIDUnlock {
 			return ChipVerDefault
 		}
-	case RegIndrectAccessStatus, RegMIBCtrl0, RegTableAccessStatus:
+	case RegIndrectAccessStatus, RegMIBCtrl0:
 		return 0
 	}
 	return a.Regs[reg]
@@ -372,8 +437,11 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 			}
 			return
 		}
-		if val&SwitchResetBit != 0 && a.OnSwitchReset != nil {
-			a.OnSwitchReset()
+		if val&SwitchResetBit != 0 {
+			a.ResetL2Table()
+			if a.OnSwitchReset != nil {
+				a.OnSwitchReset()
+			}
 		}
 	case reg == RegGPIOIn0 || reg == RegGPIOIn1 || reg == RegGPIOIn2 || reg == RegGPIOIn3:
 		// GPIO input registers are hardware-driven and read-only to firmware writes.
@@ -392,6 +460,16 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 	case reg == RegTableAccessCtrl:
 		a.Regs[RegTableAccessCtrl] = val
 		a.execTableAccess(val)
+	case reg == RegL2FlushCtrl2:
+		a.Regs[RegL2FlushCtrl2] = 0
+		if val&0x00FF != 0 {
+			a.flushL2FromRegs(val & 0x00FF)
+		}
+	case reg == RegL2FlushCtrl3:
+		a.Regs[RegL2FlushCtrl3] = 0
+		if val&0x0007 != 0 {
+			a.flushL2FromRegs((val & 0x0007) << 8)
+		}
 	case reg == RegIndrectAccessCtrl:
 		if val&IndrectAccessCmdBit != 0 {
 			a.Regs[RegIndrectAccessCtrl] = 0
@@ -479,9 +557,9 @@ func (a *ASIC) CountRX(port uint8, frame []byte) {
 
 	da := [6]byte(frame[:6])
 	switch {
-	case da == broadcastMAC:
+	case fabric.IsBroadcastMAC(da):
 		a.addMIB32(port, mibOffIfInBroadcastPkts, 1)
-	case isMulticastMAC(da):
+	case fabric.IsMulticastMAC(da):
 		a.addMIB32(port, mibOffIfInMulticastPkts, 1)
 	default:
 		a.addMIB32(port, mibOffIfInUcastPkts, 1)
@@ -514,9 +592,9 @@ func (a *ASIC) CountTX(port uint8, frame []byte) {
 
 	da := [6]byte(frame[:6])
 	switch {
-	case da == broadcastMAC:
+	case fabric.IsBroadcastMAC(da):
 		a.addMIB32(port, mibOffIfOutBroadcastPkts, 1)
-	case isMulticastMAC(da):
+	case fabric.IsMulticastMAC(da):
 		a.addMIB32(port, mibOffIfOutMulticastPkts, 1)
 	default:
 		a.addMIB32(port, mibOffIfOutUcastPkts, 1)

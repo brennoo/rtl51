@@ -15,6 +15,14 @@ const (
 	RTL8367RegVLANAcceptFrameType0   uint16 = 0x07AA
 	RTL8367RegVLANAcceptFrameType1   uint16 = 0x07AB
 	RTL8367RegPortIsolationBase      uint16 = 0x08A2
+	RTL8367RegPortSecurityCtrl       uint16 = 0x08C8
+	RTL8367RegLUTPort0LearnLimit     uint16 = 0x0A20
+	RTL8367RegLUTPort8LearnLimit     uint16 = 0x0A2A
+	RTL8367RegLUTCfg                 uint16 = 0x0A30
+	RTL8367RegL2FlushCtrl3           uint16 = 0x0A35
+	RTL8367RegL2FlushCtrl2           uint16 = 0x0A36
+	RTL8367RegL2FlushCtrl0           uint16 = 0x0A37
+	RTL8367RegL2FlushCtrl1           uint16 = 0x0A38
 	RTL8367RegMIBCounter0            uint16 = 0x1000
 	RTL8367RegMIBCounter1            uint16 = 0x1001
 	RTL8367RegMIBCounter2            uint16 = 0x1002
@@ -70,6 +78,56 @@ const (
 	RTL8367TableTypeCVLAN   uint16 = 3
 	RTL8367TableTypeL2      uint16 = 4
 	RTL8367TableTypeIGMP    uint16 = 5
+
+	RTL8367TableAccessMethodShift        = 4
+	RTL8367TableAccessMethodMask  uint16 = 0x0070
+	RTL8367TableAccessSPAShift           = 8
+	RTL8367TableAccessSPAMask     uint16 = 0x0F00
+
+	RTL8367LUTReadMethodMAC         uint8 = 0
+	RTL8367LUTReadMethodAddress     uint8 = 1
+	RTL8367LUTReadMethodNextAddress uint8 = 2
+	RTL8367LUTReadMethodNextL2UC    uint8 = 3
+	RTL8367LUTReadMethodNextL2MC    uint8 = 4
+	RTL8367LUTReadMethodNextL3MC    uint8 = 5
+	RTL8367LUTReadMethodNextL2L3MC  uint8 = 6
+	RTL8367LUTReadMethodNextL2UCSPA uint8 = 7
+
+	RTL8367TableStatusAddrLowMask uint16 = 0x07FF
+	RTL8367TableStatusAddr12Bit   uint16 = 1 << 11
+	RTL8367TableStatusHitBit      uint16 = 1 << 12
+	RTL8367TableStatusBusyBit     uint16 = 1 << 13
+	RTL8367TableStatusAddr11Bit   uint16 = 1 << 14
+
+	RTL8367L2Word3L3LookupBit uint16 = 1 << 12
+	RTL8367L2Word3IVLBit      uint16 = 1 << 13
+	RTL8367L2Word3SPA3Bit     uint16 = 1 << 15
+	RTL8367L2Word4FIDShift           = 3
+	RTL8367L2Word4FIDMask     uint16 = 0x0078
+	RTL8367L2Word4SPALowShift        = 8
+	RTL8367L2Word4SPALowMask  uint16 = 0x0700
+	RTL8367L2Word4AgeShift           = 11
+	RTL8367L2Word4AgeMask     uint16 = 0x3800
+	RTL8367L2Word4StaticBit   uint16 = 1 << 14
+	RTL8367L2Word4SABlockBit  uint16 = 1 << 15
+	RTL8367L2Word5DABlockBit  uint16 = 1 << 0
+
+	RTL8367PortSecurityLearnOverActShift        = 4
+	RTL8367PortSecurityLearnOverActMask  uint16 = 0x0030
+
+	RTL8367LUTCfgAutoAgeDisableBit uint16 = 1 << 0
+	RTL8367LUTCfgLinkDownAgeoutBit uint16 = 1 << 3
+	RTL8367LUTCfgAgeTimerShift            = 4
+	RTL8367LUTCfgAgeTimerMask      uint16 = 0x0070
+	RTL8367LUTCfgAgeUnitShift             = 7
+	RTL8367LUTCfgAgeUnitMask       uint16 = 0x0180
+
+	RTL8367L2FlushModeMask uint16 = 0x0003
+	RTL8367L2FlushTypeBit  uint16 = 1 << 2
+
+	RTL8367LUTMaxEntries uint16 = 0x1040
+	RTL8367LUTSRAMSize          = 4096
+	RTL8367L2DefaultAge  uint8  = 6
 
 	RTL8367VLANCtrlEnableBit    uint16 = 1 << 0
 	RTL8367CVLANIVLBit          uint16 = 1 << 14

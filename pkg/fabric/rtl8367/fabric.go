@@ -81,8 +81,9 @@ func (f *Fabric) CyclesPerSecond() uint64 {
 	return f.ASIC.CyclesPerSecond()
 }
 
-// SecondTick performs per-second fabric housekeeping; RTL8367 Milestone 1 has no periodic timers yet.
+// SecondTick performs per-second fabric housekeeping (dynamic L2 LUT aging).
 func (f *Fabric) SecondTick() []soc.Egress {
+	f.Switch.AgeTick()
 	return nil
 }
 

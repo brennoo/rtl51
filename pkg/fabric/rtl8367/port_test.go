@@ -253,7 +253,7 @@ func TestSwitchAdminDisabledGating(t *testing.T) {
 	if got := readMIBCounter32ViaRegBus(f.ASIC, 1, mibOffIfInBroadcastPkts); got != prePkts {
 		t.Fatalf("disabled port 1 incremented RX MIB: %d -> %d", prePkts, got)
 	}
-	if _, learned := f.Switch.macTable[fdbKey{mac: macA}]; learned {
+	if _, learned := f.ASIC.LookupL2Unicast(macA, 0, 0, false); learned {
 		t.Fatal("disabled port 1 learned macA")
 	}
 

@@ -87,9 +87,9 @@ type Egress = soc.Egress
 type Switch struct {
 	MAC       [6]byte // switch MAC: RLDP probe SA
 	asic      *ASIC
-	ageTicks  uint32 // AgeTick calls since the last aging pass
-	rldpTicks uint32 // RLDPTick calls since the last probe round
-	rldpSeen  uint16 // ports that received an own probe this period
+	ageClock  fabric.AgeClock // AgeTick calls since the last aging pass
+	rldpTicks uint32          // RLDPTick calls since the last probe round
+	rldpSeen  uint16          // ports that received an own probe this period
 }
 
 // NewSwitch creates a forwarding engine over asic's tables and registers.
@@ -99,7 +99,7 @@ func NewSwitch(asic *ASIC) *Switch {
 
 // Reset clears volatile forwarding-engine timer and RLDP loop-detection state.
 func (s *Switch) Reset() {
-	s.ageTicks = 0
+	s.ageClock.Reset()
 	s.rldpTicks = 0
 	s.rldpSeen = 0
 }
@@ -252,14 +252,9 @@ func (s *Switch) CPUTX(raw []byte, tag CPUTag, hasTag bool) []Egress {
 // AgeTick is one tick of the emulated 1 Hz clock. Every AGE_UNIT ticks, dynamic entries on
 // ports without DIS_AGE lose an age step and die at 0 (assumed Realtek convention; AGE_UNIT 0 disables aging).
 func (s *Switch) AgeTick() {
-	unit := s.reg(RegL2AgeCtrl) & 0xFFFF
-	if unit == 0 {
+	if !s.ageClock.Step(s.reg(RegL2AgeCtrl) & 0xFFFF) {
 		return
 	}
-	if s.ageTicks++; s.ageTicks < unit {
-		return
-	}
-	s.ageTicks = 0
 	a := s.asic
 	for i := range a.highestL2Idx + 1 {
 		rec := a.L2Table[i]
@@ -361,7 +356,7 @@ func (s *Switch) classify(p uint8, f *fabric.Frame, filter bool) (uint16, bool) 
 // the port's learn limit or a full SRAM makes RegL2PortLimitAct drop the frame [RP].
 func (s *Switch) learn(p uint8, f *fabric.Frame, vid uint16) bool {
 	sa := [6]byte(f.Src())
-	if sa[0]&1 != 0 || sa == [6]byte{} || sa == s.MAC {
+	if !fabric.IsLearnableSourceMAC(sa, s.MAC) {
 		return true
 	}
 	a := s.asic
