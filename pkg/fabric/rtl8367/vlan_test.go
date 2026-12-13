@@ -151,7 +151,7 @@ func TestVLANForwardingFilteringAndEgressModes(t *testing.T) {
 	if out := f.Ingress(1, makeEthFrame(macA, macC, 0x0800)); len(out) != 0 {
 		t.Fatalf("AcceptTaggedOnly forwarded untagged frame: %+v", out)
 	}
-	if _, learned := f.Switch.macTable[fdbKey{mac: macC, scope: 100}]; learned {
+	if _, learned := a.LookupL2Unicast(macC, 100, 1, true); learned {
 		t.Fatal("AFT drop unexpectedly learned macC")
 	}
 	// - UntaggedOnly rejects tagged VID 200 frame without learning macC in VID 200.
@@ -159,7 +159,7 @@ func TestVLANForwardingFilteringAndEgressModes(t *testing.T) {
 	if out := f.Ingress(1, makeTaggedEthFrame(macB, macC, 200, 0x0800)); len(out) != 0 {
 		t.Fatalf("AcceptUntaggedOnly forwarded tagged frame: %+v", out)
 	}
-	if _, learned := f.Switch.macTable[fdbKey{mac: macC, scope: 200}]; learned {
+	if _, learned := a.LookupL2Unicast(macC, 200, 2, true); learned {
 		t.Fatal("AFT drop unexpectedly learned macC in VID 200")
 	}
 	// - AcceptAll accepts tagged VID 300 on port 4, but VLAN_INGRESS drops it because port 4 is not a member of VID 300.
@@ -167,7 +167,7 @@ func TestVLANForwardingFilteringAndEgressModes(t *testing.T) {
 	if out := f.Ingress(4, makeTaggedEthFrame(macA, macC, 300, 0x0800)); len(out) != 0 {
 		t.Fatalf("ingress filter allowed non-member VID 300: %+v", out)
 	}
-	if _, learned := f.Switch.macTable[fdbKey{mac: macC, scope: 300}]; learned {
+	if _, learned := a.LookupL2Unicast(macC, 300, 3, true); learned {
 		t.Fatal("ingress filter drop unexpectedly learned macC")
 	}
 

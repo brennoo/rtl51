@@ -83,8 +83,8 @@ func TestSwitchL2ForwardingAndTrapping(t *testing.T) {
 				t.Fatalf("SwitchMAC trap = %+v, want [cpu=%d]", out, tc.cpuPort)
 			}
 			sw.Ingress(tc.frontA, makeEthFrame(macC, swMAC, 0x0800))
-			if _, learned := sw.macTable[fdbKey{mac: swMAC}]; learned {
-				t.Fatal("switch's own MAC unexpectedly learned into macTable")
+			if _, learned := a.LookupL2Unicast(swMAC, 0, 0, false); learned {
+				t.Fatal("switch's own MAC unexpectedly learned into L2 LUT")
 			}
 
 			// 7. Non-link-local multicast floods front ports without trapping to CPU.
@@ -141,13 +141,13 @@ func TestSwitchL2ForwardingAndTrapping(t *testing.T) {
 			f.SetPortAttached(tc.frontB, true)
 			f.Ingress(tc.frontB, makeEthFrame(macA, macB, 0x0800))
 			f.InjectCPURX(makeEthFrame(bcastMAC, macB, 0x0806), tc.frontB)
-			if len(f.Switch.macTable) == 0 || f.NIC.Core().RXQueueLen() == 0 {
-				t.Fatal("expected non-empty macTable and rxQueue before SwitchResetBit")
+			if f.ASIC.L2LearnCount() == 0 || f.NIC.Core().RXQueueLen() == 0 {
+				t.Fatal("expected non-empty L2 LUT and rxQueue before SwitchResetBit")
 			}
 			f.ASIC.WriteReg16(RegChipReset, SwitchResetBit)
-			if len(f.Switch.macTable) != 0 || f.NIC.Core().RXQueueLen() != 0 || softResets != 0 {
+			if f.ASIC.L2LearnCount() != 0 || f.NIC.Core().RXQueueLen() != 0 || softResets != 0 {
 				t.Fatalf("SwitchResetBit state: macs=%d rxQueue=%d softResets=%d",
-					len(f.Switch.macTable), f.NIC.Core().RXQueueLen(), softResets)
+					f.ASIC.L2LearnCount(), f.NIC.Core().RXQueueLen(), softResets)
 			}
 		})
 	}

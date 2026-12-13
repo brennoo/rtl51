@@ -7,23 +7,13 @@ import (
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
-var (
-	broadcastMAC = [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
-	zeroMAC      = [6]byte{}
-)
-
-type fdbKey struct {
-	mac   [6]byte
-	scope uint16
-}
-
-// Switch implements L2 MAC learning, CPU trapping, and forwarding for RTL8367C / RTL8370B.
+// Switch implements L2 MAC learning, aging, CPU trapping, and forwarding for RTL8367C / RTL8370B.
 type Switch struct {
 	asic      *ASIC
 	MAC       [6]byte
 	cpuPort   uint8
 	frontMask uint16
-	macTable  map[fdbKey]uint8
+	ageClock  fabric.AgeClock
 }
 
 // NewSwitch constructs a forwarding engine matching asic's chip port topology.
@@ -33,21 +23,68 @@ func NewSwitch(asic *ASIC) *Switch {
 		asic:      asic,
 		cpuPort:   CPUPortForChip(chipID),
 		frontMask: FrontPortMask(chipID),
-		macTable:  make(map[fdbKey]uint8),
 	}
 }
 
-// Reset clears the learned MAC table while preserving switch identity and port topology.
+// Reset clears forwarding-engine aging state while preserving switch identity and port topology.
 func (s *Switch) Reset() {
-	clear(s.macTable)
+	s.ageClock.Reset()
+}
+
+// AgeTick advances the 1 Hz L2 aging clock and expires dynamic LUT entries whose age reaches zero.
+func (s *Switch) AgeTick() {
+	if !s.ageClock.Step(s.asic.LUTAgingStepSeconds()) {
+		return
+	}
+	a := s.asic
+	for i := range a.highestL2Idx + 1 {
+		rec := a.L2Table[i]
+		if l2RecValid(rec) && l2KindOf(rec) == l2Unicast && !l2EntryStatic(rec) {
+			rec[4] -= 1 << L2Word4AgeShift
+			a.putL2(i, rec)
+		}
+	}
 }
 
 func (s *Switch) activeFrontMask() uint16 {
 	return s.asic.AttachedFrontMask() & s.asic.AdminEnabledMask()
 }
 
-func isMulticastMAC(mac [6]byte) bool {
-	return mac[0]&1 != 0
+func (s *Switch) learn(srcPort uint8, sa [6]byte, vid uint16, fid uint8, ivl bool) (allow, trap bool, reason string) {
+	if !fabric.IsLearnableSourceMAC(sa, s.MAC) {
+		return true, false, ""
+	}
+	a := s.asic
+	probe := EncodeL2Unicast(sa, vid, fid, ivl, srcPort, false, L2DefaultAge)
+	idx := a.findL2(probe)
+	if idx >= 0 {
+		old := a.L2Table[idx]
+		if l2EntrySABlock(old) {
+			return false, false, "sa-block"
+		}
+		if l2EntryStatic(old) {
+			return true, false, ""
+		}
+		if l2EntryPort(old) == srcPort {
+			old[4] = (old[4] &^ L2Word4AgeMask) | (uint16(L2DefaultAge) << L2Word4AgeShift)
+			a.putL2(idx, old)
+			return true, false, ""
+		}
+	} else {
+		idx = a.freeL2Slot()
+	}
+	if idx < 0 || a.PortLearnCount(srcPort) >= a.PortLearnLimit(srcPort) {
+		switch a.LearnOverAction() {
+		case fabric.LearnOverDrop:
+			return false, false, "learn-limit"
+		case fabric.LearnOverTrap:
+			return false, true, "learn-limit"
+		default:
+			return true, false, ""
+		}
+	}
+	a.putL2(idx, probe)
+	return true, false, ""
 }
 
 func (s *Switch) emitPortFrame(f *fabric.Frame, vid, untag uint16, dstPort uint8, vlanEn, keep bool) []byte {
@@ -137,7 +174,9 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 	isoMask := s.asic.PortIsolationMask(srcPort)
 	vlanEn := s.asic.VLANEnabled()
 	members := uint16(PortIsolationDefault)
-	var untag, vid, scope uint16
+	var untag, vid uint16
+	var fid uint8
+	var ivl bool
 	if vlanEn {
 		var taggedVID bool
 		vid, taggedVID = f.ClassifyVID(s.asic.PortPVID(srcPort))
@@ -145,26 +184,26 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 			s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionDrop, "vlan-aft", "", 0, nil)
 			return nil
 		}
-		var fid uint8
-		var ivl bool
 		members, untag, fid, ivl = s.asic.CVLANEntry(vid)
 		if (s.asic.Regs[RegVLANIngress]>>srcPort)&1 != 0 && (members>>srcPort)&1 == 0 {
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "vlan-igr-filter", "", 0, nil)
 			return nil
 		}
-		if ivl {
-			scope = vid
-		} else {
-			scope = uint16(fid)
-		}
 	}
 
-	if !isMulticastMAC(sa) && sa != zeroMAC && sa != s.MAC {
-		s.macTable[fdbKey{mac: sa, scope: scope}] = srcPort
+	allow, trap, learnReason := s.learn(srcPort, sa, vid, fid, ivl)
+	if trap {
+		out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
+		s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionTrap, "", learnReason, 0, out)
+		return out
+	}
+	if !allow {
+		s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, learnReason, "", 0, nil)
+		return nil
 	}
 
 	cpuAllowed := (isoMask>>s.cpuPort)&1 != 0 && (!vlanEn || (members>>s.cpuPort)&1 != 0)
-	if s.MAC != zeroMAC && bytes.Equal(da[:], s.MAC[:]) {
+	if s.MAC != ([6]byte{}) && bytes.Equal(da[:], s.MAC[:]) {
 		if !cpuAllowed {
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "filtered", "", 0, nil)
 			return nil
@@ -175,7 +214,7 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 	}
 
 	floodMask := s.activeFrontMask() & isoMask & members &^ (1 << srcPort)
-	if da == broadcastMAC {
+	if fabric.IsBroadcastMAC(da) {
 		var out []soc.Egress
 		if cpuAllowed {
 			out = append(out, soc.Egress{Port: s.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.cpuPort, vlanEn, false)})
@@ -184,19 +223,23 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 		s.emitFloodExplain(srcPort, false, &f, vid, "broadcast-trap", floodMask, out)
 		return out
 	}
-	if isMulticastMAC(da) {
+	if fabric.IsMulticastMAC(da) {
 		out := s.flood(srcPort, floodMask, &f, vid, untag, vlanEn, false)
 		s.emitFloodExplain(srcPort, false, &f, vid, "", floodMask, out)
 		return out
 	}
 
-	if dstPort, ok := s.macTable[fdbKey{mac: da, scope: scope}]; ok {
+	if dstPort, blocked, found := s.lookupUnicast(da, vid, fid, ivl); found {
+		if blocked {
+			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "da-block", "", 0, nil)
+			return nil
+		}
 		if dstPort == srcPort {
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "hairpin", "", 0, nil)
 			return nil
 		}
 		// Admin-disabled learned destinations drop rather than flooding (matching rtl837x);
-		// detached enabled destinations fall through to flood until LUT aging/flush is modeled.
+		// detached enabled destinations fall through to flood unless link-down force aging flushed them.
 		if (s.asic.AdminEnabledMask()>>dstPort)&1 == 0 {
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "dst-admin-disabled", "", 0, nil)
 			return nil
@@ -220,6 +263,36 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 	return out
 }
 
+func (s *Switch) lookupUnicast(da [6]byte, vid uint16, fid uint8, ivl bool) (dstPort uint8, blocked, found bool) {
+	rec, ok := s.asic.LookupL2Unicast(da, vid, fid, ivl)
+	if !ok {
+		return 0, false, false
+	}
+	if l2EntryDABlock(rec) {
+		return 0, true, true
+	}
+	return l2EntryPort(rec), false, true
+}
+
+func (s *Switch) forwardOrFloodCPU(f *fabric.Frame, da [6]byte, vid uint16, fid uint8, ivl bool, untag uint16, vlanEn, keep, allowLookup bool, allowed uint16) []soc.Egress {
+	if allowLookup && !fabric.IsMulticastMAC(da) {
+		if dstPort, blocked, found := s.lookupUnicast(da, vid, fid, ivl); found {
+			if blocked {
+				s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "da-block", "", 0, nil)
+				return nil
+			}
+			if (allowed>>dstPort)&1 != 0 {
+				out := []soc.Egress{{Port: dstPort, SrcPort: s.cpuPort, Frame: s.emitPortFrame(f, vid, untag, dstPort, vlanEn, keep)}}
+				s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionForward, "", "", 1<<dstPort, out)
+				return out
+			}
+		}
+	}
+	out := s.flood(s.cpuPort, allowed, f, vid, untag, vlanEn, keep)
+	s.emitFloodExplain(s.cpuPort, true, f, vid, "", allowed, out)
+	return out
+}
+
 // CPUTX forwards a DW8051-originated frame honoring an optional 0x8899 v4 CPU tag.
 func (s *Switch) CPUTX(raw []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 	f, ok := fabric.ParseFrame(raw)
@@ -230,27 +303,14 @@ func (s *Switch) CPUTX(raw []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 	s.asic.CountRX(s.cpuPort, raw)
 	da := [6]byte(f.Dst())
 	active := s.activeFrontMask()
-	vlanEn := s.asic.VLANEnabled()
 	keep := hasTag && tag.Flags&soc.CPUTagKeep != 0
 
-	var members, untag, vid, scope uint16
-	if vlanEn {
-		var taggedVID bool
-		vid, taggedVID = f.ClassifyVID(s.asic.PortPVID(s.cpuPort))
-		var fid uint8
-		var ivl bool
-		members, untag, fid, ivl = s.asic.CVLANEntry(vid)
-		if ivl {
-			scope = vid
-		} else {
-			scope = uint16(fid)
-		}
+	if s.asic.VLANEnabled() {
+		vid, taggedVID := f.ClassifyVID(s.asic.PortPVID(s.cpuPort))
+		members, untag, fid, ivl := s.asic.CVLANEntry(vid)
 
 		if hasTag && !tag.Allow {
-			target := tag.PortMask & active
-			out := s.flood(s.cpuPort, target, &f, vid, untag, true, keep)
-			s.emitFloodExplain(s.cpuPort, true, &f, vid, "", target, out)
-			return out
+			return s.forwardOrFloodCPU(&f, da, vid, fid, ivl, untag, true, keep, false, tag.PortMask&active)
 		}
 		if !s.asic.PortAcceptFrameType(s.cpuPort).AcceptsFrame(taggedVID) {
 			s.emitExplain(s.cpuPort, true, raw, &f, 0, fabric.ActionDrop, "vlan-aft", "", 0, nil)
@@ -260,40 +320,14 @@ func (s *Switch) CPUTX(raw []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 		if hasTag {
 			limit &= tag.PortMask
 		}
-		if !isMulticastMAC(da) {
-			if dstPort, ok := s.macTable[fdbKey{mac: da, scope: scope}]; ok && (limit>>dstPort)&1 != 0 {
-				out := []soc.Egress{{Port: dstPort, SrcPort: s.cpuPort, Frame: s.emitPortFrame(&f, vid, untag, dstPort, true, keep)}}
-				s.emitExplain(s.cpuPort, true, raw, &f, vid, fabric.ActionForward, "", "", 1<<dstPort, out)
-				return out
-			}
-		}
-		out := s.flood(s.cpuPort, limit, &f, vid, untag, true, keep)
-		s.emitFloodExplain(s.cpuPort, true, &f, vid, "", limit, out)
-		return out
+		return s.forwardOrFloodCPU(&f, da, vid, fid, ivl, untag, true, keep, true, limit)
 	}
 
+	allowed := active
+	allowLookup := true
 	if hasTag {
-		allowed := tag.PortMask & active
-		if tag.Allow && !isMulticastMAC(da) {
-			if dstPort, ok := s.macTable[fdbKey{mac: da, scope: 0}]; ok && (allowed>>dstPort)&1 != 0 {
-				out := []soc.Egress{{Port: dstPort, SrcPort: s.cpuPort, Frame: s.emitPortFrame(&f, 0, 0, dstPort, false, keep)}}
-				s.emitExplain(s.cpuPort, true, raw, &f, 0, fabric.ActionForward, "", "", 1<<dstPort, out)
-				return out
-			}
-		}
-		out := s.flood(s.cpuPort, allowed, &f, 0, 0, false, keep)
-		s.emitFloodExplain(s.cpuPort, true, &f, 0, "", allowed, out)
-		return out
+		allowed &= tag.PortMask
+		allowLookup = tag.Allow
 	}
-
-	if !isMulticastMAC(da) {
-		if dstPort, ok := s.macTable[fdbKey{mac: da, scope: 0}]; ok && (active>>dstPort)&1 != 0 {
-			out := []soc.Egress{{Port: dstPort, SrcPort: s.cpuPort, Frame: s.emitPortFrame(&f, 0, 0, dstPort, false, keep)}}
-			s.emitExplain(s.cpuPort, true, raw, &f, 0, fabric.ActionForward, "", "", 1<<dstPort, out)
-			return out
-		}
-	}
-	out := s.flood(s.cpuPort, active, &f, 0, 0, false, keep)
-	s.emitFloodExplain(s.cpuPort, true, &f, 0, "", active, out)
-	return out
+	return s.forwardOrFloodCPU(&f, da, 0, 0, false, 0, false, keep, allowLookup, allowed)
 }

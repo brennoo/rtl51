@@ -52,7 +52,7 @@ var specRTL8367 = Spec{
 		FeatureMIB:           {Status: StatusSupported, Notes: "Per-port 0x7C-word MIB SRAM via 0x1000..0x1005"},
 		FeatureVLAN:          {Status: StatusSupported, Notes: "Indirect 4K CVLAN (0x0500 type 3), 32 Member Config/PVID, AFT, ingress filter, egress tag modes, CPU KEEP"},
 		FeaturePortIsolation: {Status: StatusSupported, Notes: "Per-port PORT_ISOLATION_PORT0_MASK (0x08A2..0x08AC)"},
-		FeatureFDB:           {Status: StatusPartial, Notes: "Milestone 1 flat MAC learning map; hardware LUT/aging/flush pending"},
+		FeatureFDB:           {Status: StatusSupported, Notes: "4096-entry L2 LUT via 0x0500 type 4 (methods 0-7), 1 Hz aging (0x0A30), static/block flags, flush (0x0A35..0x0A38), port learn limits (0x0A20..0x0A2C, 0x08C8)"},
 		FeatureRSTP:          {Status: StatusUnsupported, Notes: "Control frames trap to CPU; per-port MSTI/RMA states pending"},
 		FeatureLACP:          {Status: StatusUnsupported, Notes: "Pending Phase 2 L2 port"},
 		FeatureIGMP:          {Status: StatusUnsupported, Notes: "Pending Phase 2 L2 port"},

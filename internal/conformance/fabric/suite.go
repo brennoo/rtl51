@@ -20,19 +20,24 @@ type PortLinkState struct {
 
 // Target parameterizes a switchcore fabric implementation under conformance testing.
 type Target struct {
-	Name             string
-	Family           chip.Family
-	Model            chip.ModelSpec
-	PortA            uint8
-	PortB            uint8
-	PortC            uint8
-	New              func(t *testing.T, switchMAC [6]byte) fabric.Fabric
-	PrepareL2        func(f fabric.Fabric)
-	SetPortAdmin     func(f fabric.Fabric, port uint8, enabled bool)
-	ReadPortLink     func(f fabric.Fabric, port uint8) PortLinkState
-	ConfigureVLAN    func(f fabric.Fabric, vid, mbr, untag uint16)
-	SetPortVLAN      func(f fabric.Fabric, port uint8, pvid uint16, aft fabric.AcceptFrameType, ingressFilter bool)
-	SetPortIsolation func(f fabric.Fabric, port uint8, allowedMask uint16)
+	Name              string
+	Family            chip.Family
+	Model             chip.ModelSpec
+	PortA             uint8
+	PortB             uint8
+	PortC             uint8
+	New               func(t *testing.T, switchMAC [6]byte) fabric.Fabric
+	PrepareL2         func(f fabric.Fabric)
+	SetPortAdmin      func(f fabric.Fabric, port uint8, enabled bool)
+	ReadPortLink      func(f fabric.Fabric, port uint8) PortLinkState
+	ConfigureVLAN     func(f fabric.Fabric, vid, mbr, untag uint16)
+	SetPortVLAN       func(f fabric.Fabric, port uint8, pvid uint16, aft fabric.AcceptFrameType, ingressFilter bool)
+	SetPortIsolation  func(f fabric.Fabric, port uint8, allowedMask uint16)
+	AddStaticMAC      func(f fabric.Fabric, mac [6]byte, vid uint16, port uint8)
+	LookupMAC         func(f fabric.Fabric, mac [6]byte, vid uint16) (port uint8, ok bool)
+	FlushMACs         func(f fabric.Fabric, portMask uint16, vid uint16, byVID, includeStatic bool)
+	SetFastAging      func(f fabric.Fabric)
+	SetPortLearnLimit func(f fabric.Fabric, port uint8, limit uint16, dropOnOver bool)
 }
 
 // Run executes the cross-family L2 fabric conformance suite against target.
@@ -383,6 +388,88 @@ func Run(t *testing.T, target Target) {
 			// Uplink C -> B succeeds.
 			if up := f.Ingress(target.PortC, makeFrame(macB, macC, 0x0800)); len(up) != 1 || up[0].Port != target.PortB {
 				t.Fatalf("uplink C -> B = %+v, want [Port:%d]", up, target.PortB)
+			}
+		})
+
+		t.Run("FDBStaticLookupAgingAndFlush", func(t *testing.T) {
+			if target.ConfigureVLAN == nil || target.SetPortVLAN == nil ||
+				target.AddStaticMAC == nil || target.LookupMAC == nil ||
+				target.FlushMACs == nil || target.SetFastAging == nil {
+				t.Fatal("target missing FDB conformance hooks")
+			}
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			mbr := uint16(1<<target.PortA) | uint16(1<<target.PortB) | uint16(1<<target.PortC)
+			target.ConfigureVLAN(f, 1, mbr, mbr)
+			target.SetPortVLAN(f, target.PortA, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortC, 1, fabric.AcceptAll, true)
+
+			target.AddStaticMAC(f, macC, 1, target.PortC)
+			f.Ingress(target.PortA, makeFrame(bcast, macA, 0x0806))
+
+			if p, ok := target.LookupMAC(f, macA, 1); !ok || p != target.PortA {
+				t.Fatalf("LookupMAC(macA, 1) = (%d, %v), want (%d, true)", p, ok, target.PortA)
+			}
+			if p, ok := target.LookupMAC(f, macC, 1); !ok || p != target.PortC {
+				t.Fatalf("LookupMAC(macC, 1) = (%d, %v), want (%d, true)", p, ok, target.PortC)
+			}
+
+			// Port flush (dynamic only) clears macA while preserving static macC on PortC.
+			target.FlushMACs(f, 1<<target.PortA, 1, true, false)
+			if _, ok := target.LookupMAC(f, macA, 1); ok {
+				t.Fatal("macA still present after FlushMACs")
+			}
+			if _, ok := target.LookupMAC(f, macC, 1); !ok {
+				t.Fatal("static macC removed by dynamic-only flush on PortA")
+			}
+
+			// Re-learn macA, enable 1s fast aging, and tick until dynamic macA expires while static macC remains.
+			f.Ingress(target.PortA, makeFrame(bcast, macA, 0x0806))
+			target.SetFastAging(f)
+			for range 8 {
+				f.SecondTick()
+			}
+			if _, ok := target.LookupMAC(f, macA, 1); ok {
+				t.Fatal("dynamic macA survived fast aging")
+			}
+			if _, ok := target.LookupMAC(f, macC, 1); !ok {
+				t.Fatal("static macC aged out")
+			}
+
+			// Flush with includeStatic=true removes static macC.
+			target.FlushMACs(f, 1<<target.PortC, 1, true, true)
+			if _, ok := target.LookupMAC(f, macC, 1); ok {
+				t.Fatal("static macC survived includeStatic=true flush")
+			}
+		})
+
+		t.Run("FDBPortLearnLimit", func(t *testing.T) {
+			if target.ConfigureVLAN == nil || target.SetPortVLAN == nil ||
+				target.SetPortLearnLimit == nil || target.LookupMAC == nil {
+				t.Fatal("target missing learn-limit conformance hooks")
+			}
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+
+			mbr := uint16(1<<target.PortA) | uint16(1<<target.PortB)
+			target.ConfigureVLAN(f, 1, mbr, mbr)
+			target.SetPortVLAN(f, target.PortA, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 1, fabric.AcceptAll, true)
+
+			target.SetPortLearnLimit(f, target.PortA, 1, true)
+			if out := f.Ingress(target.PortA, makeFrame(bcast, macA, 0x0806)); len(out) == 0 {
+				t.Fatal("first frame under limit 1 was dropped")
+			}
+			if out := f.Ingress(target.PortA, makeFrame(bcast, macB, 0x0806)); len(out) != 0 {
+				t.Fatalf("second MAC past limit 1 with dropOnOver=true was not dropped: %+v", out)
+			}
+			if _, ok := target.LookupMAC(f, macB, 1); ok {
+				t.Fatal("macB was learned despite exceeding limit 1")
 			}
 		})
 	})

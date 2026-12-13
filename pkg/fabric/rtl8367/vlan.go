@@ -77,7 +77,9 @@ func (a *ASIC) execTableAccess(ctrl uint16) {
 	tblType := ctrl & TableTypeMask
 	isWrite := ctrl&TableCmdWrite != 0
 
-	if tblType == TableTypeCVLAN {
+	switch tblType {
+	case TableTypeCVLAN:
+		a.Regs[RegTableAccessStatus] = 0
 		vid := a.Regs[RegTableAccessAddr] & 0x0FFF
 		if isWrite {
 			for i := range uint16(4) {
@@ -89,8 +91,12 @@ func (a *ASIC) execTableAccess(ctrl uint16) {
 			}
 		}
 		return
+	case TableTypeL2:
+		a.handleL2TableAccess(ctrl)
+		return
 	}
 
+	a.Regs[RegTableAccessStatus] = 0
 	if a.unsupported != nil {
 		op := "read"
 		if isWrite {

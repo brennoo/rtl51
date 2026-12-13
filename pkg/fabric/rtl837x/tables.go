@@ -1,5 +1,7 @@
 package rtl837x
 
+import "github.com/brennoo/rtl51/pkg/fabric"
+
 // EncodeL2Unicast packs an RTL8373 96-bit L2 unicast LUT entry ([3]uint32 for 0x5CCC..0x5CD4).
 func EncodeL2Unicast(mac [6]byte, vid uint16, port uint8, isStatic bool, age uint8) [3]uint32 {
 	w0 := (uint32(mac[2]) << 24) | (uint32(mac[3]) << 16) | (uint32(mac[4]) << 8) | uint32(mac[5])
@@ -77,55 +79,40 @@ func (a *ASIC) countL2(rec [3]uint32, delta int) {
 // putL2 is the only L2Table mutation: it stores rec at idx (an invalid rec frees the slot) and keeps
 // highestL2Idx, RegL2LearnCnt and the per-port counts 0x53AC+4p in sync.
 func (a *ASIC) putL2(idx int, rec [3]uint32) {
-	if !l2RecValid(rec) {
-		rec = [3]uint32{}
-	}
-	a.countL2(a.L2Table[idx], -1)
-	a.L2Table[idx] = rec
-	a.countL2(rec, 1)
-	if rec != ([3]uint32{}) {
-		a.highestL2Idx = max(a.highestL2Idx, idx)
-	}
-	for a.highestL2Idx > 0 && !a.isL2EntryValid(a.highestL2Idx) {
-		a.highestL2Idx--
-	}
+	fabric.LUTPut(a.L2Table[:], &a.highestL2Idx, idx, rec, l2RecValid, a.countL2)
 }
 
 // findL2 returns the valid entry whose key (word A, word B bits 28:0) matches, or -1.
 func (a *ASIC) findL2(keyA, keyB uint32) int {
-	for i := range a.highestL2Idx + 1 {
-		if a.L2Table[i][0] == keyA && (a.L2Table[i][1]^keyB)&0x1FFFFFFF == 0 && a.isL2EntryValid(i) {
-			return i
-		}
-	}
-	return -1
+	return fabric.LUTFind(a.L2Table[:], a.highestL2Idx, l2RecValid, func(rec [3]uint32) bool {
+		return rec[0] == keyA && (rec[1]^keyB)&0x1FFFFFFF == 0
+	})
 }
 
 // freeL2Slot returns the first free SRAM slot, or -1 when SRAM is full (CAM is never allocated).
 func (a *ASIC) freeL2Slot() int {
-	for i := range a.L2Table {
-		if !a.isL2EntryValid(i) {
-			return i
-		}
-	}
-	return -1
+	return fabric.LUTFreeSlot(a.L2Table[:], l2RecValid)
 }
 
 // flushL2 runs L2_TBL_FLUSH_CMD on the ports in pmask: dynamic unicast entries, static ones too with
 // FLUSH_TYPE (0x53DC bit 2), narrowed by FLUSH_MODE 1 (VID) or 2 (FID) from 0x53E0 [SDK][RS].
 func (a *ASIC) flushL2(pmask uint32) {
 	mode, xid := a.Regs[RegL2FlushMode], a.Regs[RegL2FlushXID]
+	filter := fabric.FlushFilter{
+		PortMask:      uint16(pmask),
+		Mode:          fabric.FlushMode(mode & 3),
+		IncludeStatic: mode&4 != 0,
+		VID:           uint16(xid & 0x0FFF),
+		FID:           uint8((xid >> 16) & 0x0F),
+	}
 	for i := range a.highestL2Idx + 1 {
 		rec := a.L2Table[i]
-		if !l2RecValid(rec) || l2KindOf(rec) != l2Unicast || ((rec[2]>>16)&1 != 0 && mode&4 == 0) {
+		if !l2RecValid(rec) || l2KindOf(rec) != l2Unicast {
 			continue
 		}
-		vid := (rec[1] >> 16) & 0x0FFF
-		switch {
-		case pmask>>l2EntryPort(rec)&1 == 0:
-		case mode&3 == 1 && vid != xid&0x0FFF:
-		case mode&3 == 2 && (a.VLANTable[vid]>>20)&0x0F != (xid>>16)&0x0F:
-		default:
+		vid := uint16((rec[1] >> 16) & 0x0FFF)
+		fid := uint8((a.VLANTable[vid] >> 20) & 0x0F)
+		if filter.Matches(l2EntryPort(rec), (rec[2]>>16)&1 != 0, vid, fid) {
 			a.putL2(i, [3]uint32{})
 		}
 	}
