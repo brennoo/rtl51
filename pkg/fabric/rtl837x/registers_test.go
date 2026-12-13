@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/brennoo/rtl51/pkg/fabric"
+	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
@@ -379,5 +380,92 @@ func TestClkCtrlDynamicCyclesPerSecond(t *testing.T) {
 	fab.Reset()
 	if a.Regs[RegClkCtrl] != ClkCtrlDefault || fab.CyclesPerSecond() != 31_250_000 {
 		t.Fatalf("after Reset: RegClkCtrl=0x%08X CyclesPerSecond=%d", a.Regs[RegClkCtrl], fab.CyclesPerSecond())
+	}
+}
+
+func TestEX0PortLinkInterruptGating(t *testing.T) {
+	var traceBuf bytes.Buffer
+	tr := soc.NewTracer(&traceBuf, soc.TraceIRQ, soc.TraceText)
+	fab, err := New(fabric.Config{ChipID: chip8373, Tracer: tr}, fabric.Callbacks{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a := fab.ASIC
+	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+	a.AttachSFRs(cpu)
+
+	// Attaching/detaching port 2 latches bit 2 in RegIntrLinkSts (0x5F30); W1C clears only bit 2.
+	a.SetPortAttached(2, true)
+	a.SetPortAttached(4, true)
+	if got := a.ReadReg(RegIntrLinkSts); got != (1<<2)|(1<<4) {
+		t.Fatalf("after attach RegIntrLinkSts = 0x%03X, want 0x014", got)
+	}
+	a.WriteReg(RegIntrLinkSts, 1<<2)
+	if got := a.ReadReg(RegIntrLinkSts); got != (1 << 4) {
+		t.Fatalf("after W1C bit 2 RegIntrLinkSts = 0x%03X, want 0x010", got)
+	}
+
+	// Level-sensitive mode (IT0 = 0): silicon-probe gating via RegIntrGlbCtrl (0x5F84) and RegIntrLinkMask (0x5F34).
+	cpu.SetRawSFR(mcs51.SFR_TCON, 0x20) // TF0=1, IT0=0
+	a.WriteReg(RegIntrGlbCtrl, 0x42)
+	a.WriteReg(RegIntrLinkMask, 0x03FF)
+	fab.PumpIRQ(cpu)
+	if got := cpu.RawSFR(mcs51.SFR_TCON); got != 0x22 {
+		t.Fatalf("level assert TCON = 0x%02X, want 0x22", got)
+	}
+	if !strings.Contains(traceBuf.String(), "assert rtl837x-link") {
+		t.Fatalf("missing EX0 assert trace: %q", traceBuf.String())
+	}
+
+	// Clearing 0x5F84 releases IE0 (0x22 -> 0x20); restoring it reasserts IE0 (0x20 -> 0x22).
+	traceBuf.Reset()
+	a.WriteReg(RegIntrGlbCtrl, 0)
+	fab.PumpIRQ(cpu)
+	if got := cpu.RawSFR(mcs51.SFR_TCON); got != 0x20 {
+		t.Fatalf("after clearing 0x5F84 TCON = 0x%02X, want 0x20", got)
+	}
+	if !strings.Contains(traceBuf.String(), "deassert rtl837x-link") {
+		t.Fatalf("missing EX0 deassert trace: %q", traceBuf.String())
+	}
+	a.WriteReg(RegIntrGlbCtrl, 0x42)
+	fab.PumpIRQ(cpu)
+	if got := cpu.RawSFR(mcs51.SFR_TCON); got != 0x22 {
+		t.Fatalf("after restoring 0x5F84 TCON = 0x%02X, want 0x22", got)
+	}
+
+	// Clearing 0x5F34 releases IE0; restoring reasserts.
+	a.WriteReg(RegIntrLinkMask, 0)
+	fab.PumpIRQ(cpu)
+	if got := cpu.RawSFR(mcs51.SFR_TCON); got != 0x20 {
+		t.Fatalf("after clearing 0x5F34 TCON = 0x%02X, want 0x20", got)
+	}
+	a.WriteReg(RegIntrLinkMask, 0x03FF)
+	fab.PumpIRQ(cpu)
+	if got := cpu.RawSFR(mcs51.SFR_TCON); got != 0x22 {
+		t.Fatalf("after restoring 0x5F34 TCON = 0x%02X, want 0x22", got)
+	}
+
+	// Edge-sensitive mode (IT0 = 1): clearing TCON.1 while 0x5F30 remains set does NOT re-trigger
+	// until 0x5F30 is W1C-cleared and a new link transition occurs.
+	a.WriteReg(RegIntrLinkSts, 0x03FF)
+	cpu.SetRawSFR(mcs51.SFR_TCON, 0x01) // IT0 = 1
+	fab.PumpIRQ(cpu)
+
+	a.SetPortAttached(4, false)
+	fab.PumpIRQ(cpu)
+	if got := cpu.RawSFR(mcs51.SFR_TCON); got != 0x03 {
+		t.Fatalf("edge assert TCON = 0x%02X, want 0x03", got)
+	}
+	cpu.SetRawSFR(mcs51.SFR_TCON, 0x01) // clear IE0 (simulates ISR vectoring)
+	fab.PumpIRQ(cpu)
+	if got := cpu.RawSFR(mcs51.SFR_TCON); got != 0x01 {
+		t.Fatalf("edge mode re-latched while 0x5F30 stayed set: TCON = 0x%02X", got)
+	}
+
+	// Reset clears pending status and edge detector even with ports attached.
+	a.SetPortAttached(1, true)
+	fab.Reset()
+	if got := a.ReadReg(RegIntrLinkSts); got != 0 || a.EX0Pending() {
+		t.Fatalf("Reset left pending EX0 state: RegIntrLinkSts=0x%03X EX0Pending=%v", got, a.EX0Pending())
 	}
 }

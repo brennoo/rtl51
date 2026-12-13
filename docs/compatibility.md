@@ -23,7 +23,7 @@ This matrix is generated from the authoritative descriptors in [`pkg/chip`](../p
 | Peripherals | UART0 serial console (SCON/SBUF) | **supported** — UART0 polling and IRQ-driven TX/RX | **supported** — UART0 polling console (SCON/SBUF) |
 | Peripherals | Indirect switchcore SFR register bus (0xA0..0xA7) | **supported** — 32-bit switchcore + SDS (0x93/0x94) + SMI (0xC2..0xC5) | **supported** — 16-bit split-staged switchcore SFR bus (0xA0..0xA7) |
 | Peripherals | Dynamic DW8051 clock divider register | **supported** — Reg 0x6040[5:4] clock divider (125 / 62.5 / 31.25 / 20.8 MHz) | **supported** — RegDW8051Rdy (0x1336) strap divider |
-| Peripherals | Switchcore port/link interrupt (EX0 / int0_n) | **unsupported** — Reg 0x5F84/0x5F34 EX0 (int0_n) link IRQ not yet modeled | **unsupported** — Switchcore port/link IRQ unmodeled |
+| Peripherals | Switchcore port/link interrupt (EX0 / int0_n) | **supported** — Reg 0x5F84/0x5F34/0x5F30 EX0 (int0_n) link-change IRQ (level & edge) | **unsupported** — Switchcore port/link IRQ unmodeled |
 | NIC | CPU NIC DMA rings (0xB3..0xB7), 0x8899 v4 tags, TX csum offload, EX1 | **supported** — 0x2800 RX / 0x1000 TX rings, 0x8899 v4 tags, checksum offload, EX1 | **supported** — 0x1800 RX / 0x1000 TX rings, BE length desc, 0x8899 v4 tags, csum offload, EX1 |
 | PHY | Internal/external PHY & SerDes register access | **supported** — Clause 45 copper PHY + SerDes indirect/direct pages | **supported** — Direct (0x2000..0x2FFF) & indirect (0x1D15, 0x1F00..0x1F04) GPHY OCP, BMCR/BMSR/ANAR/GBCR, pause, patch_ready |
 | Control | Chip / DW8051 / switchcore / NIC software reset | **supported** — RegReset chip reset (bit 0) and NIC reset (bit 2) | **supported** — RegChipReset (0x1322) chip, switchcore, and DW8051 resets |

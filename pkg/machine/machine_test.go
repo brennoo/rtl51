@@ -495,3 +495,116 @@ func TestRTL837xDynamicClockReg6040AgingAndReset(t *testing.T) {
 		t.Fatalf("after soft reset CyclesPerSecond = %d, want %d", got, rtl837x.CyclesPerSecond)
 	}
 }
+
+func TestRTL837xEX0LinkInterruptManagedVsUnmanaged(t *testing.T) {
+	buildImage := func(enableEX0 bool) []byte {
+		raw := bytes.Repeat([]byte{0xFF}, 0x80000)
+		raw[0], raw[1] = 0x00, 0x40
+		// 0x0000: LJMP 0x0020
+		copy(raw[2+0x0000:], []byte{0x02, 0x00, 0x20})
+		// 0x0003 (VecExt0): INC IRAM[0x1D]; RETI
+		copy(raw[2+0x0003:], []byte{0x05, 0x1D, 0x32})
+
+		ieVal := byte(0x80) // EA=1, EX0=0
+		if enableEX0 {
+			ieVal = 0x81 // EA=1, EX0=1
+		}
+		initProg := []byte{
+			// 0x5F84 = 0x42
+			0x75, soc.SFR_REG_ADDRH, 0x5F,
+			0x75, soc.SFR_REG_ADDRL, 0x84,
+			0x75, soc.SFR_DATA_8, 0x00,
+			0x75, soc.SFR_DATA_0, 0x42,
+			0x75, soc.SFR_EXEC_GO, soc.ExecWriteReg,
+			// 0x5F34 = 0x03FF
+			0x75, soc.SFR_REG_ADDRL, 0x34,
+			0x75, soc.SFR_DATA_8, 0x03,
+			0x75, soc.SFR_DATA_0, 0xFF,
+			0x75, soc.SFR_EXEC_GO, soc.ExecWriteReg,
+			0xD2, 0x88, // SETB IT0 (edge-sensitive)
+			0x75, mcs51.SFR_IE, ieVal,
+			0x80, 0xFE, // SJMP $
+		}
+		copy(raw[2+0x0020:], initProg)
+		return raw
+	}
+
+	t.Run("unmanaged_edge_fires_once_per_link_event", func(t *testing.T) {
+		var traceBuf bytes.Buffer
+		tr := soc.NewTracer(&traceBuf, soc.TraceIRQ, soc.TraceText)
+		m, err := New(buildImage(true), firmware.ImageInfo{
+			Kind:       firmware.ImageKindFullUnmanaged,
+			ChipFamily: chip.FamilyRTL837x,
+		}, Options{Tracer: tr})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		m.StepBatch(64)
+		if m.CPU.IRAM[0x1D] != 0 {
+			t.Fatalf("spurious EX0 before attach: IRAM[0x1D]=%d", m.CPU.IRAM[0x1D])
+		}
+
+		m.Attach(1)
+		m.StepBatch(32)
+		if got := m.CPU.IRAM[0x1D]; got != 1 {
+			t.Fatalf("after Attach(1) IRAM[0x1D] = %d, want 1", got)
+		}
+		if !strings.Contains(traceBuf.String(), "assert rtl837x-link") {
+			t.Fatalf("missing EX0 TraceIRQ event: %q", traceBuf.String())
+		}
+		// Must not re-trigger without another link transition.
+		m.StepBatch(128)
+		if got := m.CPU.IRAM[0x1D]; got != 1 {
+			t.Fatalf("EX0 stormed: IRAM[0x1D] = %d, want 1", got)
+		}
+	})
+
+	t.Run("managed_clr_ex0_latches_status_without_vectoring", func(t *testing.T) {
+		m, err := New(buildImage(false), firmware.ImageInfo{
+			Kind:       firmware.ImageKindFullManaged,
+			ChipFamily: chip.FamilyRTL837x,
+		}, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		m.StepBatch(64)
+		m.Attach(2)
+		m.StepBatch(64)
+		if got := m.CPU.IRAM[0x1D]; got != 0 {
+			t.Fatalf("managed CLR EX0 vectored to VecExt0: IRAM[0x1D]=%d", got)
+		}
+		a := m.Fabric.(*rtl837x.Fabric).ASIC
+		if a.ReadReg(rtl837x.RegIntrLinkSts)&(1<<2) == 0 {
+			t.Fatalf("RegIntrLinkSts did not latch bit 2: 0x%03X", a.ReadReg(rtl837x.RegIntrLinkSts))
+		}
+	})
+
+	t.Run("swtg118as_unmanaged_live_attach", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("boots firmware")
+		}
+		m, _ := newFirmwareMachine(t, "../../firmwares/SWTG118AS-v1.0-unmanaged.bin")
+		a := m.Fabric.(*rtl837x.Fabric).ASIC
+		for range 50 {
+			m.StepBatch(10_000)
+			if a.ReadReg(rtl837x.RegIntrGlbCtrl) == 0x42 &&
+				a.ReadReg(rtl837x.RegIntrLinkMask) == 0x03FF &&
+				(m.CPU.RawSFR(mcs51.SFR_IE)&0x01) != 0 {
+				break
+			}
+		}
+		if a.ReadReg(rtl837x.RegIntrGlbCtrl) != 0x42 || a.ReadReg(rtl837x.RegIntrLinkMask) != 0x03FF || (m.CPU.RawSFR(mcs51.SFR_IE)&0x01) == 0 {
+			t.Fatalf("unmanaged init did not arm EX0: 5F84=0x%X 5F34=0x%X IE=0x%02X",
+				a.ReadReg(rtl837x.RegIntrGlbCtrl), a.ReadReg(rtl837x.RegIntrLinkMask), m.CPU.RawSFR(mcs51.SFR_IE))
+		}
+		if got := m.CPU.IRAM[0x1D]; got != 0 {
+			t.Fatalf("pre-attach IRAM[0x1D] = %d, want 0", got)
+		}
+
+		m.Attach(1)
+		m.StepBatch(10_000)
+		if got := m.CPU.IRAM[0x1D]; got != 1 {
+			t.Fatalf("post-Attach(1) IRAM[0x1D] = %d, want 1", got)
+		}
+	})
+}

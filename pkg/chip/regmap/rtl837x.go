@@ -68,6 +68,10 @@ const (
 	RTL837xL2DataOutA         uint16 = 0x5CCC
 	RTL837xL2DataOutB         uint16 = 0x5CD0
 	RTL837xL2DataOutC         uint16 = 0x5CD4
+	RTL837xIntrLinkSts        uint16 = 0x5F30
+	RTL837xIntrLinkMask       uint16 = 0x5F34
+	RTL837xIntrGlbCtrl        uint16 = 0x5F84
+	RTL837xIntrMiscCtrl       uint16 = 0x5FD4
 	RTL837xClkCtrl            uint16 = 0x6040
 	RTL837xSMIPortMask        uint16 = 0x6334
 	RTL837xLinksSts           uint16 = 0x63E8
@@ -97,4 +101,6 @@ const (
 	RTL837xClkCtrlDefault  uint32 = 0x00001101
 	RTL837xClkCtrlSelShift        = 4
 	RTL837xClkCtrlSelMask  uint32 = 0x3
+	RTL837xIntrGlbLinkBit  uint32 = 1 << 1
+	RTL837xIntrLinkPortMsk uint32 = 0x03FF
 )
