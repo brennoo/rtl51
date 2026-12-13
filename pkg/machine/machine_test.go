@@ -580,7 +580,10 @@ func TestRTL837xEX0LinkInterruptManagedVsUnmanaged(t *testing.T) {
 	})
 
 	t.Run("swtg118as_unmanaged_live_attach", func(t *testing.T) {
-		m, _ := newFirmwareMachine(t, "SWTG118AS-v1.0-unmanaged.bin")
+		if testing.Short() {
+			t.Skip("boots firmware")
+		}
+		m, _ := newFirmwareMachine(t, "../../firmwares/SWTG118AS-v1.0-unmanaged.bin")
 		a := m.Fabric.(*rtl837x.Fabric).ASIC
 		for range 50 {
 			m.StepBatch(10_000)
