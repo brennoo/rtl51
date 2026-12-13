@@ -42,12 +42,3 @@ When researching or reviewing hardware behavior, resolve conflicts using this pr
 | [`dw8051-interrupts.md`](dw8051-interrupts.md) | Standard vs. extended interrupt unit, priority arbitration, flag clearing, `RETI`/`IE`/`IP` latency, and pin limitations | Reviewed against databook; hardware evidence partial |
 | [`dw8051-serial.md`](dw8051-serial.md) | Serial Port 0/1 modes 0–3, `SCON`/`SBUF` flags, Timer 1/2 baud equations, and `SoC` console modeling | Reviewed against databook; hardware evidence partial |
 | [`dw8051-memory-and-bus.md`](dw8051-memory-and-bus.md) | Program, `IRAM`, `SFR`, bit-addressable, and `XDATA` spaces, `MPAGE`, `CKCON` stretch cycles, and `PSBANK` code banking | Reviewed against databook; hardware evidence partial |
-
----
-
-## Known Emulator Gaps
-
-`pkg/mcs51` does not yet match these notes in the following areas. Each gap is tracked as a GitHub issue and removed from this list when fixed.
-
-- Timer 1 stops while Timer 0 is in Mode 3 ([timers](dw8051-timers.md#timers-0-and-1-tmod--0x89-tcon--0x88-tl0th0tl1th1)).
-- `PCON`, `EXIF`, `IP`, `EIE`, and `EIP` reset to `0x00` and their hardwired bits are writable ([architecture](dw8051-architecture.md#reset-behavior)).

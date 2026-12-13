@@ -2,46 +2,51 @@ package mcs51
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math/bits"
 )
 
 // Standard 8051 & DW8051 SFR addresses.
 const (
-	SFR_P0     byte = 0x80 // On RTL837x: SFR_FLASH_EXEC
-	SFR_SP     byte = 0x81
-	SFR_DPL    byte = 0x82
-	SFR_DPH    byte = 0x83
-	SFR_DPL1   byte = 0x84
-	SFR_DPH1   byte = 0x85
-	SFR_DPS    byte = 0x86 // selects DPTR0 or DPTR1
-	SFR_PCON   byte = 0x87
-	SFR_TCON   byte = 0x88
-	SFR_TMOD   byte = 0x89
-	SFR_TL0    byte = 0x8A
-	SFR_TL1    byte = 0x8B
-	SFR_TH0    byte = 0x8C
-	SFR_TH1    byte = 0x8D
-	SFR_CKCON  byte = 0x8E
-	SFR_P1     byte = 0x90
-	SFR_EXIF   byte = 0x91
-	SFR_MPAGE  byte = 0x92 // _XPAGE for MOVX @Ri
-	SFR_PSBANK byte = 0x96 // Code bank selector on RTL837x
-	SFR_SCON   byte = 0x98
-	SFR_SBUF   byte = 0x99
-	SFR_P2     byte = 0xA0 // On RTL837x: SFR_EXEC_GO
-	SFR_IE     byte = 0xA8
-	SFR_P3     byte = 0xB0
-	SFR_IP     byte = 0xB8
-	SFR_T2CON  byte = 0xC8
-	SFR_RCAP2L byte = 0xCA
-	SFR_RCAP2H byte = 0xCB
-	SFR_TL2    byte = 0xCC
-	SFR_TH2    byte = 0xCD
-	SFR_PSW    byte = 0xD0
-	SFR_ACC    byte = 0xE0
-	SFR_EIE    byte = 0xE8
-	SFR_B      byte = 0xF0
-	SFR_EIP    byte = 0xF8
+	SFR_P0      byte = 0x80 // On RTL837x: SFR_FLASH_EXEC
+	SFR_SP      byte = 0x81
+	SFR_DPL     byte = 0x82
+	SFR_DPH     byte = 0x83
+	SFR_DPL1    byte = 0x84
+	SFR_DPH1    byte = 0x85
+	SFR_DPS     byte = 0x86 // selects DPTR0 or DPTR1
+	SFR_PCON    byte = 0x87
+	SFR_TCON    byte = 0x88
+	SFR_TMOD    byte = 0x89
+	SFR_TL0     byte = 0x8A
+	SFR_TL1     byte = 0x8B
+	SFR_TH0     byte = 0x8C
+	SFR_TH1     byte = 0x8D
+	SFR_CKCON   byte = 0x8E
+	SFR_SPC_FNC byte = 0x8F // Program-write strobe (WRS bit 0; bits 7:1 hardwired 0)
+	SFR_P1      byte = 0x90
+	SFR_EXIF    byte = 0x91
+	SFR_MPAGE   byte = 0x92 // _XPAGE for MOVX @Ri
+	SFR_PSBANK  byte = 0x96 // Code bank selector on RTL837x
+	SFR_SCON    byte = 0x98
+	SFR_SBUF    byte = 0x99
+	SFR_P2      byte = 0xA0 // On RTL837x: SFR_EXEC_GO
+	SFR_IE      byte = 0xA8
+	SFR_P3      byte = 0xB0
+	SFR_IP      byte = 0xB8
+	SFR_SCON1   byte = 0xC0 // Serial Port 1 control
+	SFR_SBUF1   byte = 0xC1 // Serial Port 1 buffer
+	SFR_T2CON   byte = 0xC8
+	SFR_RCAP2L  byte = 0xCA
+	SFR_RCAP2H  byte = 0xCB
+	SFR_TL2     byte = 0xCC
+	SFR_TH2     byte = 0xCD
+	SFR_PSW     byte = 0xD0
+	SFR_EICON   byte = 0xD8 // Extended interrupt control (bit 6 hardwired 1, bits 2:0 = 0)
+	SFR_ACC     byte = 0xE0
+	SFR_EIE     byte = 0xE8
+	SFR_B       byte = 0xF0
+	SFR_EIP     byte = 0xF8
 )
 
 // PSW bit masks.
@@ -70,17 +75,24 @@ const (
 
 // DW8051 control bits and timing.
 const (
-	ckconStretch byte = 0x07   // CKCON MD2:0: cycles added to MOVX
-	ckconT0M     byte = 1 << 3 // CKCON TxM: timer x counts clk/4 instead of clk/12
-	ckconT1M     byte = 1 << 4
-	ckconT2M     byte = 1 << 5
-	ckconReset   byte = 0x01   // stretch 1, every timer on clk/12
-	dpsSel       byte = 1 << 0 // DPS SEL: the only bit that exists
-	tmodCounter0 byte = 1 << 2 // TMOD C/T0 selects the external input
-	tmodCounter1 byte = 1 << 6 // TMOD C/T1 selects the external input
-	t2conCounter byte = 1 << 1 // T2CON C/T2 selects the external input
-	t2conCapture byte = 1 << 0 // T2CON CP/RL2: capture mode unless overridden by RCLK or TCLK
-	t2conBaudGen byte = 0x30   // T2CON RCLK | TCLK: Timer 2 is a baud-rate generator
+	ckconStretch  byte = 0x07   // CKCON MD2:0: cycles added to MOVX
+	ckconT0M      byte = 1 << 3 // CKCON TxM: timer x counts clk/4 instead of clk/12
+	ckconT1M      byte = 1 << 4
+	ckconT2M      byte = 1 << 5
+	ckconReset    byte = 0x01   // stretch 1, every timer on clk/12
+	dpsSel        byte = 1 << 0 // DPS SEL: the only bit that exists
+	pconReset     byte = 0x30   // PCON bits 5:4 hardwired to 1 (Databook Table 2-6/2-7)
+	exifReset     byte = 0x08   // EXIF bit 3 hardwired to 1, bits 2:0 hardwired 0
+	ipReset       byte = 0x80   // IP bit 7 hardwired to 1
+	eiconReset    byte = 0x40   // EICON bit 6 hardwired to 1, bits 2:0 hardwired 0
+	eiconWritable byte = 0xB8   // SMOD1 (bit 7) + EPFI (bit 5) + PFI (bit 4) + WDTI (bit 3)
+	eieReset      byte = 0xE0   // EIE bits 7:5 hardwired to 1
+	eipReset      byte = 0xE0   // EIP bits 7:5 hardwired to 1
+	tmodCounter0  byte = 1 << 2 // TMOD C/T0 selects the external input
+	tmodCounter1  byte = 1 << 6 // TMOD C/T1 selects the external input
+	t2conCounter  byte = 1 << 1 // T2CON C/T2 selects the external input
+	t2conCapture  byte = 1 << 0 // T2CON CP/RL2: capture mode unless overridden by RCLK or TCLK
+	t2conBaudGen  byte = 0x30   // T2CON RCLK | TCLK: Timer 2 is a baud-rate generator
 
 	movxBaseCycles = 2 // MOVX takes these plus the CKCON stretch
 	vectorCycles   = 4 // the LCALL the core inserts to reach an interrupt vector
@@ -110,6 +122,9 @@ type CPU struct {
 
 	ReadCode CodeBankReader
 
+	// OnUnsupported is invoked when firmware writes to enable an unmodeled DW8051 core feature.
+	OnUnsupported func(key, detail string)
+
 	sfrReadHooks  [128]SFRReadHook
 	sfrWriteHooks [128]SFRWriteHook
 
@@ -135,7 +150,7 @@ func (c *CPU) Reset() {
 	c.PC = VecReset
 	c.irqActiveMask, c.irqInhibit, c.clk12 = 0, false, 0
 	c.serialTIPending = false
-	clear(c.SFR[:])
+	c.SFR = sfrSetMask
 	c.SFR[SFR_SP-0x80] = 0x07
 	c.SFR[SFR_P0-0x80] = 0xFF
 	c.SFR[SFR_P1-0x80] = 0xFF
@@ -188,10 +203,11 @@ func (c *CPU) ReadDirect(addr byte) byte {
 		c.updateParity()
 	}
 	idx := addr - 0x80
+	val := c.SFR[idx]
 	if h := c.sfrReadHooks[idx]; h != nil {
-		return h(c, addr)
+		val = h(c, addr)
 	}
-	return c.SFR[idx]
+	return (val &^ sfrClearMask[idx]) | sfrSetMask[idx]
 }
 
 // WriteDirect writes to direct address 0x00..0xFF (IRAM for 0x00..0x7F, SFR for 0x80..0xFF).
@@ -201,18 +217,69 @@ func (c *CPU) WriteDirect(addr, val byte) {
 		return
 	}
 	idx := addr - 0x80
+	norm := (val &^ sfrClearMask[idx]) | sfrSetMask[idx]
 	if h := c.sfrWriteHooks[idx]; h != nil {
-		h(c, addr, val)
+		h(c, addr, norm)
 	} else {
-		c.SFR[idx] = val
+		c.SFR[idx] = norm
+	}
+	if c.OnUnsupported != nil && sfrUnsupportedWatch[idx] {
+		c.reportUnsupportedSFRWrite(addr, val)
 	}
 	switch addr {
 	case SFR_ACC, SFR_PSW:
 		c.updateParity()
 	case SFR_IE, SFR_IP, SFR_EIE, SFR_EIP:
 		c.irqInhibit = true
-	case SFR_DPS:
-		c.SFR[idx] &= dpsSel // so INC DPS toggles the pointer
+	}
+}
+
+var (
+	// sfrClearMask clears hardwired-0 bits on SFR reads and writes.
+	sfrClearMask = [128]byte{
+		SFR_DPS - 0x80:     ^dpsSel,
+		SFR_SPC_FNC - 0x80: ^byte(0x01),
+		SFR_EXIF - 0x80:    0x07,
+		SFR_EICON - 0x80:   0x07,
+	}
+	// sfrSetMask holds both reset defaults and hardwired-1 bit masks for SFR reads, writes, and Reset().
+	sfrSetMask = [128]byte{
+		SFR_PCON - 0x80:  pconReset,
+		SFR_EXIF - 0x80:  exifReset,
+		SFR_IP - 0x80:    ipReset,
+		SFR_EICON - 0x80: eiconReset,
+		SFR_EIE - 0x80:   eieReset,
+		SFR_EIP - 0x80:   eipReset,
+	}
+	sfrUnsupportedWatch = [128]bool{
+		SFR_PCON - 0x80:    true,
+		SFR_SPC_FNC - 0x80: true,
+		SFR_SCON1 - 0x80:   true,
+		SFR_SBUF1 - 0x80:   true,
+		SFR_EICON - 0x80:   true,
+	}
+)
+
+func (c *CPU) reportUnsupportedSFRWrite(addr, val byte) {
+	switch addr {
+	case SFR_PCON:
+		if val&0x02 != 0 {
+			c.OnUnsupported("pcon-stop", fmt.Sprintf("PCON=0x%02X", val))
+		}
+	case SFR_SPC_FNC:
+		if val&0x01 != 0 {
+			c.OnUnsupported("spc-fnc", fmt.Sprintf("SPC_FNC=0x%02X", val))
+		}
+	case SFR_SCON1:
+		if val != 0 {
+			c.OnUnsupported("scon1", fmt.Sprintf("SCON1=0x%02X", val))
+		}
+	case SFR_SBUF1:
+		c.OnUnsupported("sbuf1", fmt.Sprintf("SBUF1=0x%02X", val))
+	case SFR_EICON:
+		if val&eiconWritable != 0 {
+			c.OnUnsupported("eicon", fmt.Sprintf("EICON=0x%02X", val))
+		}
 	}
 }
 
@@ -443,16 +510,19 @@ func (c *CPU) advanceTimers(cycles uint32) {
 		c.SFR[SFR_TH0-0x80] = byte(th0)
 	}
 
-	// Timer 1 (TR1 = TCON.6, active when Timer 0 is not in Mode 3 and Timer 1 is not in Mode 3)
+	// Timer 1: when Timer 0 is in Mode 3, TH0 borrows TR1 and TF1 while Timer 1 runs freely
+	// in its own TMOD[5:4] mode (halted only when mode1 == 3 or C/T1 == 1) without setting TF1.
 	ticks = rate(ckconT1M)
 	mode1 := (tmod >> 4) & 0x03
-	if mode0 != 3 && tcon&(1<<6) != 0 && tmod&tmodCounter1 == 0 {
+	t1Runs := mode1 != 3 && tmod&tmodCounter1 == 0 && (mode0 == 3 || tcon&(1<<6) != 0)
+	t1SetsTF1 := mode0 != 3
+	if t1Runs {
 		switch mode1 {
 		case 0: // 13-bit timer (TL1[4:0] + TH1[7:0])
 			tl1 := uint32(c.SFR[SFR_TL1-0x80] & 0x1F)
 			th1 := uint32(c.SFR[SFR_TH1-0x80])
 			val := (th1 << 5) | tl1
-			if val+ticks >= 0x2000 {
+			if val+ticks >= 0x2000 && t1SetsTF1 {
 				c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
 			}
 			val = (val + ticks) & 0x1FFF
@@ -462,7 +532,7 @@ func (c *CPU) advanceTimers(cycles uint32) {
 			tl1 := uint32(c.SFR[SFR_TL1-0x80])
 			th1 := uint32(c.SFR[SFR_TH1-0x80])
 			val := (th1 << 8) | tl1
-			if val+ticks >= 0x10000 {
+			if val+ticks >= 0x10000 && t1SetsTF1 {
 				c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
 			}
 			val = (val + ticks) & 0xFFFF
@@ -471,7 +541,9 @@ func (c *CPU) advanceTimers(cycles uint32) {
 		case 2: // 8-bit auto-reload
 			tl1 := uint32(c.SFR[SFR_TL1-0x80]) + ticks
 			if tl1 >= 0x100 {
-				c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
+				if t1SetsTF1 {
+					c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
+				}
 				th1 := uint32(c.SFR[SFR_TH1-0x80])
 				tl1 = th1 + (tl1-0x100)%(0x100-th1)
 			}

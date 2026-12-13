@@ -140,13 +140,12 @@ The DW8051 provides two 16-bit data pointers to accelerate memory block copies w
 
 ### Implementation
 
-- Source: [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`CPU.Step` Idle Mode check), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.dispatchISR` clearing `PCON.0`)
-- Relevant registers: `SFR_PCON` (`0x87`, bit `0x01` = `IDLE`, bit `0x80` = `SMOD0`)
+- Source: [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`CPU.Step` Idle Mode check), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.dispatchISR` clearing `PCON.0`; `CPU.OnUnsupported` reporting `pcon-stop` on `PCON.1`)
+- Relevant registers: `SFR_PCON` (`0x87`, bit `0x01` = `IDLE`, bit `0x02` = `STOP`, bit `0x80` = `SMOD0`)
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestIdleModePCONWakesOnInterrupt`, `TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`
-- Needed: Verify that a pending *disabled* interrupt flag (with `EA = 0` or individual `IE` bit `= 0`) does not clear `PCON.0` or wake the CPU from Idle Mode.
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestIdleModePCONWakesOnInterrupt`, `TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`, `TestNaturalAndEqualPriorityInterruptArbitration` (verifies masked pending flags do not wake Idle Mode), `TestCPUOnUnsupported`
 
 ### References
 
@@ -178,16 +177,14 @@ Neither `por_n` nor `rst_in_n` clears external or internal RAM (`IRAM` contents 
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.Reset`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`Machine.softReset`), [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.Reset`)
-- Relevant constants: `VecReset = 0x0000`, `ckconReset = 0x01`
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.Reset`, `sfrClearMask`, `sfrSetMask`, `CPU.ReadDirect`, `CPU.WriteDirect`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`Machine.softReset`), [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.Reset`)
+- Relevant constants: `VecReset = 0x0000`, `ckconReset = 0x01`, `pconReset = 0x30`, `exifReset = 0x08`, `ipReset = 0x80`, `eiconReset = 0x40`, `eieReset = 0xE0`, `eipReset = 0xE0`
 
 ### Tests
 
 - Existing:
-  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestDW8051InstructionCycles` (verifies `CKCON` reset value `0x01`)
+  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestDW8051InstructionCycles` (verifies `CKCON` reset value `0x01`), `TestResetPreservesIRAM`, `TestSFRResetDefaultsAndHardwiredBits` (verifies Table 2-6/2-7 reset values and hardwired `0`/`1` bit masks)
   - [`pkg/machine/reset_rtl837x_test.go`](../../pkg/machine/reset_rtl837x_test.go): `TestNICResetBitResetsOnlyNIC`, `TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments`; [`pkg/fabric/rtl837x/registers_test.go`](../../pkg/fabric/rtl837x/registers_test.go): `TestStandaloneASICResetBits`
-- Needed:
-  - Dedicated unit test in `pkg/mcs51` checking SFR reset defaults after mutating CPU state and calling `CPU.Reset()`.
 
 ### References
 
