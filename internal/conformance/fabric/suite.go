@@ -19,6 +19,21 @@ type PortLinkState struct {
 	RXPause    bool
 }
 
+// PortMIBSnapshot captures normalized per-port RX/TX/discard hardware MIB counters.
+type PortMIBSnapshot struct {
+	InOctets    uint64
+	InUcast     uint64
+	InMcast     uint64
+	InBcast     uint64
+	OutOctets   uint64
+	OutUcast    uint64
+	OutMcast    uint64
+	OutBcast    uint64
+	InDiscards  uint32
+	DropEvents  uint32
+	OutDiscards uint32
+}
+
 // Target parameterizes a switchcore fabric implementation under conformance testing.
 type Target struct {
 	Name                string
@@ -48,6 +63,7 @@ type Target struct {
 	SetUnknownFloodMask func(f fabric.Fabric, unknownUC, unknownMC, broadcast uint16)
 	ConfigureRLDP       func(f fabric.Fabric, enabled bool, periodMS uint16, magic [6]byte)
 	ReadRLDPLoopedMask  func(f fabric.Fabric) uint16
+	ReadPortMIB         func(f fabric.Fabric, port uint8) PortMIBSnapshot
 }
 
 // Run executes the cross-family L2 fabric conformance suite against target.
@@ -814,6 +830,107 @@ func Run(t *testing.T, target Target) {
 			f.SecondTick()
 			if got := target.ReadRLDPLoopedMask(f); got != 0 {
 				t.Fatalf("looped mask after disable = %#04x, want 0", got)
+			}
+		})
+
+		t.Run("MIBAccountingAcrossPolicyDrops", func(t *testing.T) {
+			if target.ReadPortMIB == nil {
+				t.Skip("ReadPortMIB hook not provided")
+			}
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			cpuPort := target.Model.CPUPort
+			cpuBit := uint16(1) << cpuPort
+
+			// Forwarded unicast (60B), multicast (96B), and broadcast (120B).
+			bcastFrame := make([]byte, 120)
+			copy(bcastFrame[0:6], bcast[:])
+			copy(bcastFrame[6:12], macA[:])
+			binary.BigEndian.PutUint16(bcastFrame[12:14], 0x0806)
+			mcastFrame := make([]byte, 96)
+			copy(mcastFrame[0:6], []byte{0x01, 0x00, 0x5E, 0x00, 0x00, 0x05})
+			copy(mcastFrame[6:12], macA[:])
+			binary.BigEndian.PutUint16(mcastFrame[12:14], 0x0800)
+			ucastFrame := makeFrame(macB, macA, 0x0800)
+
+			// Seed macB on PortB first so unicast is known to PortB.
+			for _, e := range f.Ingress(target.PortB, makeFrame(macA, macB, 0x0800)) {
+				f.CountTX(e.Port, e.Frame)
+			}
+			for _, frm := range [][]byte{ucastFrame, mcastFrame, bcastFrame} {
+				for _, e := range f.Ingress(target.PortA, frm) {
+					f.CountTX(e.Port, e.Frame)
+				}
+			}
+
+			mibA := target.ReadPortMIB(f, target.PortA)
+			wantInOct := uint64((60 + 4) + (96 + 4) + (120 + 4))
+			if mibA.InOctets != wantInOct || mibA.InUcast != 1 || mibA.InMcast != 1 || mibA.InBcast != 1 || mibA.InDiscards != 0 {
+				t.Fatalf("PortA RX MIB = %+v, want InOctets=%d 1u/1m/1b InDiscards=0", mibA, wantInOct)
+			}
+			mibB := target.ReadPortMIB(f, target.PortB)
+			if mibB.OutOctets < wantInOct || mibB.OutUcast < 1 || mibB.OutMcast < 1 || mibB.OutBcast < 1 {
+				t.Fatalf("PortB TX MIB = %+v, want >=1u/1m/1b OutOctets>=%d", mibB, wantInOct)
+			}
+
+			// Policy drops increment dot1dTpPortInDiscards (InDiscards):
+			// 1) VLAN AFT drop (untagged on TaggedOnly PortA)
+			target.ConfigureVLAN(f, 100, (1<<target.PortA)|(1<<target.PortB), 0)
+			target.SetPortVLAN(f, target.PortA, 100, fabric.AcceptTaggedOnly, true)
+			if out := f.Ingress(target.PortA, ucastFrame); len(out) != 0 {
+				t.Fatalf("AFT drop expected, got %+v", out)
+			}
+			// 2) VLAN ingress filter drop (tagged VID 200 on non-member PortA)
+			target.SetPortVLAN(f, target.PortA, 100, fabric.AcceptAll, true)
+			if out := f.Ingress(target.PortA, makeTaggedFrame(macB, macA, 200, 0x0800)); len(out) != 0 {
+				t.Fatalf("VLAN ingress filter drop expected, got %+v", out)
+			}
+			// 3) Port isolation drop (PortA isolated from all targets for known unicast macB)
+			target.SetPortIsolation(f, target.PortA, cpuBit)
+			if out := f.Ingress(target.PortA, makeTaggedFrame(macB, macA, 100, 0x0800)); len(out) != 0 {
+				t.Fatalf("port isolation drop expected, got %+v", out)
+			}
+			// 4) STP blocked drops non-BPDU (counts InDiscard) but traps BPDU (no InDiscard)
+			target.SetPortSTPState(f, target.PortA, fabric.STPBlocking)
+			if out := f.Ingress(target.PortA, ucastFrame); len(out) != 0 {
+				t.Fatalf("STP blocking drop expected, got %+v", out)
+			}
+			if out := f.Ingress(target.PortA, makeFrame(bpdu, macA, 0x0026)); len(out) != 1 || out[0].Port != cpuPort {
+				t.Fatalf("STP BPDU trap expected on blocking port, got %+v", out)
+			}
+
+			mibAAfter := target.ReadPortMIB(f, target.PortA)
+			if got := mibAAfter.InDiscards; got != 4 {
+				t.Fatalf("PortA InDiscards = %d, want 4 (AFT + igr-filter + isolation + STP)", got)
+			}
+			if mibAAfter.InMcast != 2 {
+				t.Fatalf("PortA InMcast = %d, want 2 (+1 BPDU)", mibAAfter.InMcast)
+			}
+
+			// Runt frames (<14B) and admin-disabled ports skip RX and InDiscard counters.
+			target.SetPortSTPState(f, target.PortA, fabric.STPForwarding)
+			f.Ingress(target.PortA, ucastFrame[:13])
+			target.SetPortAdmin(f, target.PortA, false)
+			f.Ingress(target.PortA, ucastFrame)
+			mibSkipped := target.ReadPortMIB(f, target.PortA)
+			if mibSkipped.InOctets != mibAAfter.InOctets || mibSkipped.InDiscards != mibAAfter.InDiscards {
+				t.Fatalf("runt/admin-disabled modified PortA MIB: before=%+v after=%+v", mibAAfter, mibSkipped)
+			}
+
+			// Explicit queue drop accounting: RXDrop -> DropEvents (+ InDiscards on 8367); TXDrop -> OutDiscards.
+			f.CountRXDrop(target.PortC)
+			f.CountTXDrop(target.PortC)
+			f.CountTXDrop(cpuPort)
+			mibC := target.ReadPortMIB(f, target.PortC)
+			if mibC.DropEvents != 1 || mibC.OutDiscards != 1 {
+				t.Fatalf("PortC queue drop MIB = %+v, want DropEvents=1 OutDiscards=1", mibC)
+			}
+			mibCPU := target.ReadPortMIB(f, cpuPort)
+			if mibCPU.OutDiscards != 1 {
+				t.Fatalf("CPU OutDiscards = %d, want 1", mibCPU.OutDiscards)
 			}
 		})
 	})

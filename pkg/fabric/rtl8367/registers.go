@@ -222,27 +222,27 @@ const (
 
 	mibMaxPorts   = 11
 	maxFrontPorts = 8
-	mibPortStride = 0x7C // 124 16-bit words per port
+	MIBPortStride = 0x7C // 124 16-bit words per port
 	ethFCSLen     = 4
 
-	mibOffIfInOctets              = 0  // 4 words (64-bit)
-	mibOffIfInUcastPkts           = 16 // 2 words (32-bit)
-	mibOffEtherStatsDropEvents    = 18 // 2 words (32-bit)
-	mibOffIfInMulticastPkts       = 20 // 2 words (32-bit)
-	mibOffIfInBroadcastPkts       = 22 // 2 words (32-bit)
-	mibOffEtherStatsOctets        = 40 // 4 words (64-bit)
-	mibOffEtherStatsPkts64        = 48 // 2 words (32-bit)
-	mibOffEtherStatsPkts65to127   = 50 // 2 words (32-bit)
-	mibOffEtherStatsPkts128to255  = 52 // 2 words (32-bit)
-	mibOffEtherStatsPkts256to511  = 54 // 2 words (32-bit)
-	mibOffEtherStatsPkts512to1023 = 56 // 2 words (32-bit)
-	mibOffEtherStatsPkts1024toMax = 58 // 2 words (32-bit)
-	mibOffIfOutOctets             = 60 // 4 words (64-bit)
-	mibOffIfOutDiscards           = 74 // 2 words (32-bit)
-	mibOffDot1dTpPortInDiscards   = 78 // 2 words (32-bit)
-	mibOffIfOutUcastPkts          = 82 // 2 words (32-bit)
-	mibOffIfOutMulticastPkts      = 84 // 2 words (32-bit)
-	mibOffIfOutBroadcastPkts      = 86 // 2 words (32-bit)
+	MIBOffIfInOctets              = 0  // 4 words (64-bit)
+	MIBOffIfInUcastPkts           = 16 // 2 words (32-bit)
+	MIBOffEtherStatsDropEvents    = 18 // 2 words (32-bit)
+	MIBOffIfInMulticastPkts       = 20 // 2 words (32-bit)
+	MIBOffIfInBroadcastPkts       = 22 // 2 words (32-bit)
+	MIBOffEtherStatsOctets        = 40 // 4 words (64-bit)
+	MIBOffEtherStatsPkts64        = 48 // 2 words (32-bit)
+	MIBOffEtherStatsPkts65to127   = 50 // 2 words (32-bit)
+	MIBOffEtherStatsPkts128to255  = 52 // 2 words (32-bit)
+	MIBOffEtherStatsPkts256to511  = 54 // 2 words (32-bit)
+	MIBOffEtherStatsPkts512to1023 = 56 // 2 words (32-bit)
+	MIBOffEtherStatsPkts1024toMax = 58 // 2 words (32-bit)
+	MIBOffIfOutOctets             = 60 // 4 words (64-bit)
+	MIBOffIfOutDiscards           = 74 // 2 words (32-bit)
+	MIBOffDot1dTpPortInDiscards   = 78 // 2 words (32-bit)
+	MIBOffIfOutUcastPkts          = 82 // 2 words (32-bit)
+	MIBOffIfOutMulticastPkts      = 84 // 2 words (32-bit)
+	MIBOffIfOutBroadcastPkts      = 86 // 2 words (32-bit)
 )
 
 // RegChipReset (0x1322) self-clearing software reset bits.
@@ -332,7 +332,7 @@ type ASIC struct {
 	CVLAN   [4096][4]uint16
 	L2Table [LUTSRAMSize][6]uint16
 	PHYOCP  map[uint32]uint16 // key: (phy << 16) | ocpAddr
-	MIB     [mibMaxPorts][mibPortStride]uint16
+	MIB     [mibMaxPorts][MIBPortStride]uint16
 
 	highestL2Idx       int
 	l2LearnCnt         uint16
@@ -475,13 +475,30 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 				a.OnSoftReset()
 			} else {
 				a.Reset()
+				if a.OnSwitchReset != nil {
+					a.OnSwitchReset()
+				}
 			}
 			return
 		}
 		if val&SwitchResetBit != 0 {
-			a.ResetL2Table()
+			a.Reset()
 			if a.OnSwitchReset != nil {
 				a.OnSwitchReset()
+			}
+			if tr := a.Tracer(); tr.Enabled(soc.TraceReset) {
+				ev := soc.TraceEvent{
+					Op:     "switch-reset",
+					Target: "rtl8367",
+					Detail: "reg=0x1322",
+				}
+				if a.cpu != nil {
+					ev.Cycle = a.cpu.Cycles
+					ev.PC = a.cpu.PC
+					ev.Bank = a.cpu.RawSFR(mcs51.SFR_PSBANK)
+					ev.HasCPU = true
+				}
+				tr.Emit(soc.TraceReset, ev)
 			}
 		}
 	case reg == RegGPIOIn0 || reg == RegGPIOIn1 || reg == RegGPIOIn2 || reg == RegGPIOIn3:
@@ -543,8 +560,8 @@ func (a *ASIC) execIndirectPHY(ctrl uint16) {
 }
 
 func (a *ASIC) mibWord(idx uint32) uint16 {
-	port := idx / mibPortStride
-	off := idx % mibPortStride
+	port := idx / MIBPortStride
+	off := idx % MIBPortStride
 	if port >= mibMaxPorts {
 		return 0
 	}
@@ -593,33 +610,33 @@ func (a *ASIC) CountRX(port uint8, frame []byte) {
 		return
 	}
 	wireLen := uint64(len(frame) + ethFCSLen)
-	a.addMIB64(port, mibOffIfInOctets, wireLen)
-	a.addMIB64(port, mibOffEtherStatsOctets, wireLen)
+	a.addMIB64(port, MIBOffIfInOctets, wireLen)
+	a.addMIB64(port, MIBOffEtherStatsOctets, wireLen)
 
 	da := [6]byte(frame[:6])
 	switch {
 	case fabric.IsBroadcastMAC(da):
-		a.addMIB32(port, mibOffIfInBroadcastPkts, 1)
+		a.addMIB32(port, MIBOffIfInBroadcastPkts, 1)
 	case fabric.IsMulticastMAC(da):
-		a.addMIB32(port, mibOffIfInMulticastPkts, 1)
+		a.addMIB32(port, MIBOffIfInMulticastPkts, 1)
 	default:
-		a.addMIB32(port, mibOffIfInUcastPkts, 1)
+		a.addMIB32(port, MIBOffIfInUcastPkts, 1)
 	}
 
 	var bucketOff int
 	switch {
 	case wireLen <= 64:
-		bucketOff = mibOffEtherStatsPkts64
+		bucketOff = MIBOffEtherStatsPkts64
 	case wireLen <= 127:
-		bucketOff = mibOffEtherStatsPkts65to127
+		bucketOff = MIBOffEtherStatsPkts65to127
 	case wireLen <= 255:
-		bucketOff = mibOffEtherStatsPkts128to255
+		bucketOff = MIBOffEtherStatsPkts128to255
 	case wireLen <= 511:
-		bucketOff = mibOffEtherStatsPkts256to511
+		bucketOff = MIBOffEtherStatsPkts256to511
 	case wireLen <= 1023:
-		bucketOff = mibOffEtherStatsPkts512to1023
+		bucketOff = MIBOffEtherStatsPkts512to1023
 	default:
-		bucketOff = mibOffEtherStatsPkts1024toMax
+		bucketOff = MIBOffEtherStatsPkts1024toMax
 	}
 	a.addMIB32(port, bucketOff, 1)
 }
@@ -629,16 +646,16 @@ func (a *ASIC) CountTX(port uint8, frame []byte) {
 	if port >= mibMaxPorts || len(frame) < 6 {
 		return
 	}
-	a.addMIB64(port, mibOffIfOutOctets, uint64(len(frame)+ethFCSLen))
+	a.addMIB64(port, MIBOffIfOutOctets, uint64(len(frame)+ethFCSLen))
 
 	da := [6]byte(frame[:6])
 	switch {
 	case fabric.IsBroadcastMAC(da):
-		a.addMIB32(port, mibOffIfOutBroadcastPkts, 1)
+		a.addMIB32(port, MIBOffIfOutBroadcastPkts, 1)
 	case fabric.IsMulticastMAC(da):
-		a.addMIB32(port, mibOffIfOutMulticastPkts, 1)
+		a.addMIB32(port, MIBOffIfOutMulticastPkts, 1)
 	default:
-		a.addMIB32(port, mibOffIfOutUcastPkts, 1)
+		a.addMIB32(port, MIBOffIfOutUcastPkts, 1)
 	}
 }
 
@@ -647,8 +664,15 @@ func (a *ASIC) CountRXDrop(port uint8) {
 	if port >= mibMaxPorts {
 		return
 	}
-	a.addMIB32(port, mibOffEtherStatsDropEvents, 1)
-	a.addMIB32(port, mibOffDot1dTpPortInDiscards, 1)
+	a.addMIB32(port, MIBOffEtherStatsDropEvents, 1)
+	a.addMIB32(port, MIBOffDot1dTpPortInDiscards, 1)
+}
+
+// CountInDiscard increments dot1dTpPortInDiscards when L2 switching drops an ingress frame.
+func (a *ASIC) CountInDiscard(port uint8) {
+	if port < mibMaxPorts {
+		a.addMIB32(port, MIBOffDot1dTpPortInDiscards, 1)
+	}
 }
 
 // CountTXDrop increments egress discard MIB counters for port.
@@ -656,5 +680,26 @@ func (a *ASIC) CountTXDrop(port uint8) {
 	if port >= mibMaxPorts {
 		return
 	}
-	a.addMIB32(port, mibOffIfOutDiscards, 1)
+	a.addMIB32(port, MIBOffIfOutDiscards, 1)
+}
+
+// ReadMIB32 latches the 4-word MIB SRAM block via RegMIBAddress and returns the 32-bit counter at wordOff.
+func (a *ASIC) ReadMIB32(port uint8, wordOff int) uint32 {
+	mibOff := int(port)*MIBPortStride + wordOff
+	a.WriteReg16(RegMIBAddress, uint16(mibOff>>2))
+	base := mibOff & 3
+	lo := uint32(a.ReadReg16(RegMIBCounter0 + uint16(base)))
+	hi := uint32(a.ReadReg16(RegMIBCounter0 + uint16(base+1)))
+	return (hi << 16) | lo
+}
+
+// ReadMIB64 latches the 4-word MIB SRAM block via RegMIBAddress and returns the 64-bit counter at wordOff.
+func (a *ASIC) ReadMIB64(port uint8, wordOff int) uint64 {
+	mibOff := int(port)*MIBPortStride + wordOff
+	a.WriteReg16(RegMIBAddress, uint16(mibOff>>2))
+	var v uint64
+	for i := range 4 {
+		v |= uint64(a.ReadReg16(RegMIBCounter0+uint16(i))) << (16 * i)
+	}
+	return v
 }

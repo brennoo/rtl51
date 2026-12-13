@@ -258,20 +258,10 @@ func TestCPURXOverflowCountsTXDropAcrossFamilies(t *testing.T) {
 		for range limit + 2 {
 			m.routeEgressLocked([]soc.Egress{{Port: cpuPort, SrcPort: 0, Frame: frame}})
 		}
-		const mibOffIfOutDiscards = 74
-		const mibOffIfOutBroadcastPkts = 86
-		readMIB32 := func(wordOff int) uint32 {
-			mibOff := int(cpuPort)*0x7C + wordOff
-			f.ASIC.WriteReg16(rtl8367.RegMIBAddress, uint16(mibOff>>2))
-			base := mibOff & 3
-			lo := uint32(f.ASIC.ReadReg16(rtl8367.RegMIBCounter0 + uint16(base)))
-			hi := uint32(f.ASIC.ReadReg16(rtl8367.RegMIBCounter0 + uint16(base+1)))
-			return (hi << 16) | lo
-		}
-		if got := readMIB32(mibOffIfOutBroadcastPkts); got != uint32(limit) {
+		if got := f.ASIC.ReadMIB32(cpuPort, rtl8367.MIBOffIfOutBroadcastPkts); got != uint32(limit) {
 			t.Fatalf("RTL8367 CPU ifOutBroadcastPkts = %d, want %d", got, limit)
 		}
-		if got := readMIB32(mibOffIfOutDiscards); got != 2 {
+		if got := f.ASIC.ReadMIB32(cpuPort, rtl8367.MIBOffIfOutDiscards); got != 2 {
 			t.Fatalf("RTL8367 CPU ifOutDiscards = %d, want 2", got)
 		}
 	})

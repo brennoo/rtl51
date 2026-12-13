@@ -16,6 +16,7 @@ import (
 
 	"github.com/brennoo/rtl51/internal/testfw"
 	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl8367"
 	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/machine"
@@ -408,6 +409,290 @@ func TestBootTPLinkDHCPAndHTTP(t *testing.T) {
 			body, _ := io.ReadAll(resp.Body)
 			if resp.StatusCode != http.StatusOK || len(body) == 0 {
 				t.Fatalf("HTTP status=%d bodyLen=%d", resp.StatusCode, len(body))
+			}
+		})
+	}
+}
+
+func TestRTL8367PortMIBAccountingAndDrops(t *testing.T) {
+	raw := bytes.Repeat([]byte{0xFF}, 0x80000)
+	raw[0], raw[1] = 0x00, 0x40
+	raw[2] = 0x80 // SJMP $
+	raw[3] = 0xFE
+
+	m, err := machine.New(raw, firmware.ImageInfo{
+		Kind:           firmware.ImageKindFullManaged,
+		ChipFamily:     chip.FamilyRTL8367,
+		ExpectedChipID: uint32(rtl8367.ChipIDRTL8370B),
+	}, machine.Options{})
+	if err != nil {
+		t.Fatalf("machine.New: %v", err)
+	}
+	a := m.Fabric.(*rtl8367.Fabric).ASIC
+	m.Attach(0)
+	att1 := m.Attach(1)
+	m.Attach(2)
+	m.Attach(3)
+
+	macA := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0A}
+	macB := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0B}
+	mkFrame := func(dst, src [6]byte, n int, etype uint16) []byte {
+		f := make([]byte, n)
+		copy(f[0:6], dst[:])
+		copy(f[6:12], src[:])
+		binary.BigEndian.PutUint16(f[12:14], etype)
+		return f
+	}
+
+	// Seed macB on port 1.
+	m.IngressFrame(1, mkFrame(macA, macB, 60, 0x0800))
+	m.StepBatch(1)
+	for len(att1.RX) > 0 {
+		<-att1.RX
+	}
+
+	// Forwarded unicast (60B), multicast (96B), and broadcast (120B) from port 0.
+	m.IngressFrame(0, mkFrame(macB, macA, 60, 0x0800))
+	m.IngressFrame(0, mkFrame([6]byte{0x01, 0x00, 0x5E, 0x01, 0x02, 0x03}, macA, 96, 0x0800))
+	m.IngressFrame(0, mkFrame([6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, macA, 120, 0x0806))
+	m.StepBatch(1)
+
+	if got := a.ReadMIB64(0, rtl8367.MIBOffIfInOctets); got != 64+100+124 {
+		t.Fatalf("port 0 ifInOctets = %d, want %d", got, 64+100+124)
+	}
+	if got := a.ReadMIB32(0, rtl8367.MIBOffEtherStatsPkts64); got != 1 {
+		t.Fatalf("port 0 pkts64 = %d, want 1", got)
+	}
+	if got := a.ReadMIB32(0, rtl8367.MIBOffEtherStatsPkts65to127); got != 2 {
+		t.Fatalf("port 0 pkts65to127 = %d, want 2", got)
+	}
+	if got := a.ReadMIB64(1, rtl8367.MIBOffIfOutOctets); got != 64+100+124 {
+		t.Fatalf("port 1 ifOutOctets = %d, want %d", got, 64+100+124)
+	}
+	if got := a.ReadMIB32(1, rtl8367.MIBOffIfOutUcastPkts); got != 1 {
+		t.Fatalf("port 1 ifOutUcastPkts = %d, want 1", got)
+	}
+	if got := a.ReadMIB32(1, rtl8367.MIBOffIfOutMulticastPkts); got != 1 {
+		t.Fatalf("port 1 ifOutMulticastPkts = %d, want 1", got)
+	}
+	if got := a.ReadMIB32(1, rtl8367.MIBOffIfOutBroadcastPkts); got != 1 {
+		t.Fatalf("port 1 ifOutBroadcastPkts = %d, want 1", got)
+	}
+
+	// Admin-disable port 2, flood ingress queue on disabled port 2 (counts no RX/dropEvents),
+	// flood ingress queue on enabled port 3 (counts etherStatsDropEvents + dot1dTpPortInDiscards),
+	// and flood egress attachment att1 (counts ifOutDiscards on port 1).
+	a.WriteReg16(rtl8367.GPHYDirectBase|(2<<5), 0x1140|fabric.BMCRPowerDown)
+	for range soc.MaxPortQueueDepth + 3 {
+		m.IngressFrame(2, mkFrame(macB, macA, 60, 0x0800))
+		m.IngressFrame(3, mkFrame(macB, macA, 60, 0x0800))
+	}
+	if got := a.ReadMIB32(2, rtl8367.MIBOffEtherStatsDropEvents); got != 0 {
+		t.Fatalf("admin-disabled port 2 etherStatsDropEvents = %d, want 0", got)
+	}
+	if got := a.ReadMIB32(3, rtl8367.MIBOffEtherStatsDropEvents); got != 3 {
+		t.Fatalf("port 3 etherStatsDropEvents = %d, want 3", got)
+	}
+	if got := a.ReadMIB32(3, rtl8367.MIBOffDot1dTpPortInDiscards); got != 3 {
+		t.Fatalf("port 3 dot1dTpPortInDiscards = %d, want 3", got)
+	}
+	// Drain queued port-3 frames before overflowing att1 via port 0.
+	m.StepBatch(1)
+	for len(att1.RX) > 0 {
+		<-att1.RX
+	}
+	preOutDisc1 := a.ReadMIB32(1, rtl8367.MIBOffIfOutDiscards)
+	for range cap(att1.RX) + 2 {
+		m.IngressFrame(0, mkFrame(macB, macA, 60, 0x0800))
+		m.StepBatch(1)
+	}
+	if got := a.ReadMIB32(1, rtl8367.MIBOffIfOutDiscards) - preOutDisc1; got != 2 {
+		t.Fatalf("port 1 ifOutDiscards delta = %d, want 2", got)
+	}
+}
+
+func TestRTL8367ResetModesClearAllVolatileState(t *testing.T) {
+	macSw := [6]byte{0x02, 0x36, 0x70, 0xAA, 0xBB, 0xCC}
+	macPeer := [6]byte{0x02, 0x36, 0x70, 0x00, 0x00, 0x05}
+	macStatic := [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
+
+	for _, tc := range []struct {
+		name           string
+		resetBit       uint16
+		wantSoftReset  bool
+		wantTraceOp    string
+		preserveDW8051 bool
+	}{
+		{name: "SwitchResetBit", resetBit: rtl8367.SwitchResetBit, wantSoftReset: false, wantTraceOp: "switch-reset", preserveDW8051: true},
+		{name: "ChipResetBit", resetBit: rtl8367.ChipResetBit, wantSoftReset: true, wantTraceOp: "soft-reset", preserveDW8051: false},
+		{name: "DW8051ResetBit", resetBit: rtl8367.DW8051ResetBit, wantSoftReset: true, wantTraceOp: "soft-reset", preserveDW8051: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := bytes.Repeat([]byte{0xFF}, 0x80000)
+			raw[0], raw[1] = 0x00, 0x40
+			raw[2] = 0x80 // SJMP $
+			raw[3] = 0xFE
+			const markerOff = 0x30210
+			raw[markerOff] = 0x5A
+
+			var traceBuf bytes.Buffer
+			tr := soc.NewTracer(&traceBuf, soc.TraceReset, soc.TraceJSONL)
+			m, err := machine.New(raw, firmware.ImageInfo{
+				Kind:           firmware.ImageKindFullManaged,
+				ChipFamily:     chip.FamilyRTL8367,
+				ExpectedChipID: uint32(rtl8367.ChipIDRTL8370B),
+			}, machine.Options{Tracer: tr})
+			if err != nil {
+				t.Fatalf("machine.New: %v", err)
+			}
+			f := m.Fabric.(*rtl8367.Fabric)
+			a := f.ASIC
+
+			att1 := m.Attach(1)
+			m.Attach(2)
+			m.SetPortSpeed(1, soc.Speed100M)
+			m.StepBatch(16)
+			cyclesBefore := m.Cycles()
+
+			// Dirty switchcore state across every L2/VLAN/LAG/IGMP/RLDP/PHY/MIB/NIC subsystem.
+			a.WriteReg16(rtl8367.RegDW8051Rdy, 0x0011)
+			a.WriteReg16(rtl8367.RegVLANCtrl, rtl8367.VLANCtrlEnableBit)
+			a.WriteReg16(rtl8367.RegVLANIngress, 0x07FF)
+			a.WriteReg16(rtl8367.RegTableWriteData0, 0x0007)
+			a.WriteReg16(rtl8367.RegTableAccessAddr, 100)
+			a.WriteReg16(rtl8367.RegTableAccessCtrl, rtl8367.TableCmdWrite|rtl8367.TableTypeCVLAN)
+			rec := rtl8367.EncodeL2Unicast(macStatic, 100, 0, true, 1, true, 0)
+			for i := range uint16(6) {
+				a.WriteReg16(rtl8367.RegTableWriteData0+i, rec[i])
+			}
+			a.WriteReg16(rtl8367.RegTableAccessCtrl, rtl8367.TableCmdWrite|rtl8367.TableTypeL2)
+			a.WriteReg16(rtl8367.RegLUTPort0LearnLimit+1, 5)
+			a.WriteReg16(rtl8367.RegLUTCfg, 0x00F8)
+			a.WriteReg16(rtl8367.RegPortIsolationBase+1, 0x0001)
+			a.WriteReg16(rtl8367.RegMSTI0Ctrl0, 0x0000)
+			a.WriteReg16(rtl8367.RegRMACtrl00, 0x0100)
+			a.WriteReg16(rtl8367.RegPortTrunkGroupMask, 0x0003)
+			a.WriteReg16(rtl8367.RegPortTrunkCtrl, 0x0007)
+			a.SetIGMPAction(1, fabric.IGMPv2, fabric.IGMPActionDrop)
+			a.WriteReg16(rtl8367.RegUnknIP4MCBehavior0, 0x0055)
+			a.WriteReg16(rtl8367.RegUnknUCFloodMask, 0x0002)
+			a.WriteReg16(rtl8367.RegRLDPRetryPeriodChk, 1000)
+			a.SetRLDPMagic(macSw)
+			a.WriteReg16(rtl8367.RegRLDPTxPortMask, 0x0003)
+			a.WriteReg16(rtl8367.RegRLDPCtrl0, rtl8367.RLDPEnableBit)
+			f.Switch.MAC = macSw
+			probes := f.SecondTick()
+			for _, e := range probes {
+				if e.Port == 1 {
+					f.Ingress(2, e.Frame)
+					break
+				}
+			}
+			a.WriteReg16(rtl8367.GPHYDirectBase|(2<<5), 0x1140|fabric.BMCRPowerDown)
+			a.CountRX(1, make([]byte, 64))
+			f.InjectCPURX(make([]byte, 60), 1)
+			m.CPU.PC = 0x0002
+			m.CPU.IRAM[0x40] = 0xA5
+			m.CPU.XDATA[0x0042] = 0x5A
+
+			// Trigger reset via split indirect 16-bit SFR register bus.
+			a.WriteReg16(rtl8367.RegChipReset, tc.resetBit)
+			m.StepBatch(4)
+
+			if got := a.ReadReg16(rtl8367.RegChipReset); got != 0 {
+				t.Fatalf("RegChipReset = %#04x, want 0", got)
+			}
+			if got := a.ReadReg16(rtl8367.RegDW8051Rdy); got != rtl8367.DW8051RdyDefault {
+				t.Fatalf("RegDW8051Rdy = %#04x, want %#04x", got, rtl8367.DW8051RdyDefault)
+			}
+			if a.VLANEnabled() || a.ReadReg16(rtl8367.RegVLANIngress) != 0 {
+				t.Fatal("VLAN control/ingress not cleared on reset")
+			}
+			if mbr, _, _, _ := a.CVLANEntry(100); mbr != 0 {
+				t.Fatalf("CVLAN[100] mbr = %#x, want 0", mbr)
+			}
+			if _, ok := a.LookupL2Unicast(macStatic, 100, 0, true); ok {
+				t.Fatal("static LUT entry survived reset")
+			}
+			if got := a.PortLearnLimit(1); got != rtl8367.LUTMaxEntries {
+				t.Fatalf("PortLearnLimit(1) = %d, want %d", got, rtl8367.LUTMaxEntries)
+			}
+			if got := a.ReadReg16(rtl8367.RegLUTCfg); got != 0 {
+				t.Fatalf("RegLUTCfg = %#04x, want 0", got)
+			}
+			if got := a.PortIsolationMask(1); got != rtl8367.PortIsolationDefault {
+				t.Fatalf("PortIsolationMask(1) = %#04x, want %#04x", got, rtl8367.PortIsolationDefault)
+			}
+			if got := a.STPState(1); got != fabric.STPForwarding {
+				t.Fatalf("STPState(1) = %v, want Forwarding", got)
+			}
+			if got := a.ReadReg16(rtl8367.RegRMACtrl00); got != 0x0080 {
+				t.Fatalf("RegRMACtrl00 = %#04x, want 0x0080", got)
+			}
+			if got := a.TrunkMembers(0); got != 0 {
+				t.Fatalf("TrunkMembers(0) = %#04x, want 0", got)
+			}
+			if got := a.IGMPAction(1, fabric.IGMPv2); got != fabric.IGMPActionASIC {
+				t.Fatalf("IGMPAction(1, IGMPv2) = %v, want ASIC default", got)
+			}
+			if got := a.ReadReg16(rtl8367.RegUnknIP4MCBehavior0); got != 0 {
+				t.Fatalf("RegUnknIP4MCBehavior0 = %#04x, want 0", got)
+			}
+			if got := a.ReadReg16(rtl8367.RegUnknUCFloodMask); got != rtl8367.PortIsolationDefault {
+				t.Fatalf("RegUnknUCFloodMask = %#04x, want %#04x", got, rtl8367.PortIsolationDefault)
+			}
+			if a.RLDPEnabled() || a.ReadReg16(rtl8367.RegRLDPLoopPortMask) != 0 || a.ReadReg16(rtl8367.RegRLDPTxPortMask) != rtl8367.RLDPTxMaskDefault {
+				t.Fatalf("RLDP state survived reset: en=%v loop=%#04x tx=%#04x", a.RLDPEnabled(), a.ReadReg16(rtl8367.RegRLDPLoopPortMask), a.ReadReg16(rtl8367.RegRLDPTxPortMask))
+			}
+			if !f.IngressActive(2) {
+				t.Fatal("port 2 remained admin-disabled after reset")
+			}
+			if got := a.ReadMIB32(1, rtl8367.MIBOffIfInUcastPkts); got != 0 {
+				t.Fatalf("port 1 MIB ifInUcastPkts = %d, want 0", got)
+			}
+			if got := f.NIC.Core().RXQueueLen(); got != 0 {
+				t.Fatalf("NIC RXQueueLen = %d, want 0", got)
+			}
+
+			// Preserved across all reset modes: flash NVRAM, attachments, peer speed, and monotonic Cycles.
+			if got := m.FlashBytes(); got[markerOff] != 0x5A {
+				t.Fatalf("flash marker = %#02x, want 0x5A", got[markerOff])
+			}
+			if st := a.ReadReg16(rtl8367.RegPort0Status + 1); st&rtl8367.PortStatusLinkBit == 0 || (st&rtl8367.PortStatusSpeedMask) != rtl8367.PortStatusSpeed100M {
+				t.Fatalf("port 1 status after reset = %#04x, want link-up 100M", st)
+			}
+			if m.Cycles() <= cyclesBefore {
+				t.Fatalf("CPU.Cycles did not stay monotonic: before=%d after=%d", cyclesBefore, m.Cycles())
+			}
+
+			// Verify post-reset traffic works cleanly through preserved attachments.
+			for len(att1.RX) > 0 {
+				<-att1.RX
+			}
+			bcast := make([]byte, 60)
+			copy(bcast[0:6], []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF})
+			copy(bcast[6:12], macPeer[:])
+			binary.BigEndian.PutUint16(bcast[12:14], 0x0806)
+			m.IngressFrame(2, bcast)
+			m.StepBatch(1)
+			select {
+			case <-att1.RX:
+			default:
+				t.Fatal("port 1 attachment did not receive post-reset broadcast")
+			}
+
+			// Check DW8051 state and TraceReset event separation between switch-only vs soft-reset.
+			if tc.wantSoftReset {
+				if m.ResetCount() != 1 || m.CPU.IRAM[0x40] != 0 || m.CPU.XDATA[0x0042] != 0 {
+					t.Fatalf("soft-reset failed to reset DW8051: resets=%d iram=%#x xdata=%#x", m.ResetCount(), m.CPU.IRAM[0x40], m.CPU.XDATA[0x0042])
+				}
+			} else {
+				if m.ResetCount() != 0 || m.CPU.IRAM[0x40] != 0xA5 || m.CPU.XDATA[0x0042] != 0x5A {
+					t.Fatalf("switch-only reset unexpectedly modified DW8051 state: resets=%d iram=%#x xdata=%#x", m.ResetCount(), m.CPU.IRAM[0x40], m.CPU.XDATA[0x0042])
+				}
+			}
+			if !strings.Contains(traceBuf.String(), tc.wantTraceOp) {
+				t.Fatalf("trace log %q missing %q", traceBuf.String(), tc.wantTraceOp)
 			}
 		})
 	}

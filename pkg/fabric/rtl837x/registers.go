@@ -439,6 +439,14 @@ func (a *ASIC) CountRXDrop(p uint8) {
 	}
 }
 
+// CountInDiscard increments the low 32 bits (dot1dTpPortInDiscards) of MIBOutDiscards when L2 switching drops a frame.
+func (a *ASIC) CountInDiscard(p uint8) {
+	if p <= CPUPort {
+		lo := uint32(a.MIB[p][MIBOutDiscards]) + 1
+		a.MIB[p][MIBOutDiscards] = (a.MIB[p][MIBOutDiscards] &^ 0xFFFFFFFF) | uint64(lo)
+	}
+}
+
 // ReadReg reads a 32-bit Switchcore register.
 func (a *ASIC) ReadReg(reg uint16) uint32 {
 	if a.OnRegRead != nil {
