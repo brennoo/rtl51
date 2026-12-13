@@ -88,9 +88,7 @@ func TestL2TableAccessMethods(t *testing.T) {
 	recUC0 := EncodeL2Unicast(macUC0, 10, 0, true, 1, true, 0)
 	recUC1 := EncodeL2Unicast(macUC1, 10, 0, true, 3, false, L2DefaultAge)
 	recMC := EncodeL2Multicast(macMC, 10, 0, true, (1<<1)|(1<<2))
-	var recL3MC [6]uint16
-	recL3MC[0] = 0x0001
-	recL3MC[3] = L2Word3L3LookupBit | 0x000A
+	recL3MC := EncodeIPMCv4([4]byte{0, 0, 0, 1}, [4]byte{224, 0, 10, 0}, 1<<2)
 
 	for _, rec := range [][6]uint16{recUC0, recMC, recUC1, recL3MC} {
 		if st := writeL2ViaTableCtrl(a, rec); st&TableStatusHitBit == 0 {

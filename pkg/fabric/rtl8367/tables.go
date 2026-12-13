@@ -231,6 +231,18 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 		return nil
 	}
 
+	if proto := fabric.ClassifyIGMPMLD(&f); proto != fabric.IGMPProtoNone {
+		switch s.asic.IGMPAction(srcPort, proto) {
+		case fabric.IGMPActionTrap:
+			out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
+			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionTrap, "", "igmp", uint16(1)<<s.cpuPort, out)
+			return out
+		case fabric.IGMPActionDrop:
+			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "igmp", "", 0, nil)
+			return nil
+		}
+	}
+
 	cpuAllowed := (isoMask>>s.cpuPort)&1 != 0 && (!vlanEn || (members>>s.cpuPort)&1 != 0)
 	if rma.matched && rma.action == fabric.RMAForwardNoCPU {
 		cpuAllowed = false
@@ -249,27 +261,54 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 	fwdMask := s.asic.ForwardingMask()
 	policyMask := s.frontMask & s.asic.AdminEnabledMask() & fwdMask & isoMask & members &^ (1 << srcPort)
 	floodBase := policyMask & s.asic.AttachedFrontMask()
-	floodMask := fabric.ApplyLAG(srcPort, &f, groups[:], floodBase, floodBase, floodBase)
 	keep := rma.matched && rma.keepFormat
 	if fabric.IsBroadcastMAC(da) {
+		bcFlood := s.applyLAGFlood(srcPort, &f, groups[:], floodBase&s.asic.FloodMask(da))
 		var out []soc.Egress
 		if cpuAllowed {
 			out = append(out, soc.Egress{Port: s.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.cpuPort, vlanEn, false)})
 		}
-		out = append(out, s.flood(srcPort, floodMask, &f, vid, untag, vlanEn, false)...)
-		s.emitFloodExplain(srcPort, false, &f, vid, "broadcast-trap", floodMask, out)
+		out = append(out, s.flood(srcPort, bcFlood, &f, vid, untag, vlanEn, false)...)
+		s.emitFloodExplain(srcPort, false, &f, vid, "broadcast-trap", bcFlood, out)
 		return out
 	}
 	if fabric.IsMulticastMAC(da) {
-		var out []soc.Egress
-		trapReason := ""
-		if rma.matched && rma.action == fabric.RMAForward && cpuAllowed {
-			out = append(out, soc.Egress{Port: s.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.cpuPort, vlanEn, keep)})
-			trapReason = "rma"
+		if rma.matched {
+			floodMask := s.applyLAGFlood(srcPort, &f, groups[:], floodBase)
+			var out []soc.Egress
+			trapReason := ""
+			if rma.action == fabric.RMAForward && cpuAllowed {
+				out = append(out, soc.Egress{Port: s.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.cpuPort, vlanEn, keep)})
+				trapReason = "rma"
+			}
+			out = append(out, s.flood(srcPort, floodMask, &f, vid, untag, vlanEn, keep)...)
+			s.emitFloodExplain(srcPort, false, &f, vid, trapReason, floodMask, out)
+			return out
 		}
-		out = append(out, s.flood(srcPort, floodMask, &f, vid, untag, vlanEn, keep)...)
-		s.emitFloodExplain(srcPort, false, &f, vid, trapReason, floodMask, out)
-		return out
+		if mbr, found := s.lookupMulticast(&f, da, vid, fid, ivl); found {
+			var out []soc.Egress
+			if cpuAllowed && (mbr>>s.cpuPort)&1 != 0 {
+				out = append(out, soc.Egress{Port: s.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.cpuPort, vlanEn, false)})
+			}
+			mcFlood := s.applyLAGFlood(srcPort, &f, groups[:], floodBase&mbr)
+			out = append(out, s.flood(srcPort, mcFlood, &f, vid, untag, vlanEn, false)...)
+			s.emitFloodExplain(srcPort, false, &f, vid, "", mcFlood, out)
+			return out
+		}
+		switch s.asic.UnknownMCBehavior(srcPort, da, f.Etype) {
+		case UnknMCDrop, UnknMCDropExcludeRMA:
+			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "unkn-mc-drop", "", 0, nil)
+			return nil
+		case UnknMCTrap:
+			out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
+			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionTrap, "", "unkn-mc-trap", uint16(1)<<s.cpuPort, out)
+			return out
+		default: // UnknMCFlood
+			umcFlood := s.applyLAGFlood(srcPort, &f, groups[:], floodBase&s.asic.FloodMask(da))
+			out := s.flood(srcPort, umcFlood, &f, vid, untag, vlanEn, false)
+			s.emitFloodExplain(srcPort, false, &f, vid, "", umcFlood, out)
+			return out
+		}
 	}
 
 	if dstPort, blocked, found := s.lookupUnicast(da, vid, fid, ivl); found {
@@ -311,9 +350,35 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 			}
 		}
 	}
-	out := s.flood(srcPort, floodMask, &f, vid, untag, vlanEn, false)
-	s.emitFloodExplain(srcPort, false, &f, vid, "", floodMask, out)
+	uucFlood := s.applyLAGFlood(srcPort, &f, groups[:], floodBase&s.asic.FloodMask(da))
+	out := s.flood(srcPort, uucFlood, &f, vid, untag, vlanEn, false)
+	s.emitFloodExplain(srcPort, false, &f, vid, "", uucFlood, out)
 	return out
+}
+
+func (s *Switch) applyLAGFlood(srcPort uint8, f *fabric.Frame, groups []fabric.LAGGroup, mask uint16) uint16 {
+	return fabric.ApplyLAG(srcPort, f, groups, mask, mask, mask)
+}
+
+func (s *Switch) lookupMulticast(f *fabric.Frame, da [6]byte, vid uint16, fid uint8, ivl bool) (uint16, bool) {
+	if !fabric.IsMulticastMAC(da) || fabric.IsBroadcastMAC(da) {
+		return 0, false
+	}
+	if f.Etype == 0x0800 && len(f.Body) >= 22 && fabric.IsIPv4MulticastMAC(da[:]) {
+		// Per RFC 791 §3.1, IPv4 options (e.g., Router Alert) follow byte 20, so SIP/DIP stay at l3[12:16]/[16:20].
+		l3 := f.Body[2:]
+		if ihl := int(l3[0]&0x0F) * 4; l3[0]>>4 == 4 && ihl >= 20 && len(l3) >= ihl {
+			sip := [4]byte(l3[12:16])
+			dip := [4]byte(l3[16:20])
+			if rec, ok := s.asic.LookupIPMCv4(sip, dip); ok {
+				return l2McastMask(rec), true
+			}
+		}
+	}
+	if rec, ok := s.asic.LookupL2Multicast(da, vid, fid, ivl); ok {
+		return l2McastMask(rec), true
+	}
+	return 0, false
 }
 
 func (s *Switch) lookupUnicast(da [6]byte, vid uint16, fid uint8, ivl bool) (dstPort uint8, blocked, found bool) {
@@ -379,7 +444,25 @@ func (s *Switch) forwardOrFloodCPU(f *fabric.Frame, da [6]byte, vid uint16, fid 
 	}
 	floodMask := liveAllowed
 	if allowLookup {
-		floodMask = fabric.ApplyLAG(s.cpuPort, f, groups[:], liveAllowed, liveAllowed, liveAllowed)
+		if fabric.IsMulticastMAC(da) && !fabric.IsBroadcastMAC(da) {
+			if s.asic.evalRMA(f).matched {
+				floodMask = s.applyLAGFlood(s.cpuPort, f, groups[:], liveAllowed)
+			} else if mbr, found := s.lookupMulticast(f, da, vid, fid, ivl); found {
+				floodMask = s.applyLAGFlood(s.cpuPort, f, groups[:], liveAllowed&mbr)
+			} else {
+				switch s.asic.UnknownMCBehavior(s.cpuPort, da, f.Etype) {
+				case UnknMCDrop, UnknMCDropExcludeRMA:
+					s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "unkn-mc-drop", "", 0, nil)
+					return nil
+				case UnknMCTrap:
+					s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "unkn-mc-trap", "", 0, nil)
+					return nil
+				}
+				floodMask = s.applyLAGFlood(s.cpuPort, f, groups[:], liveAllowed&s.asic.FloodMask(da))
+			}
+		} else {
+			floodMask = s.applyLAGFlood(s.cpuPort, f, groups[:], liveAllowed&s.asic.FloodMask(da))
+		}
 	}
 	out := s.flood(s.cpuPort, floodMask, f, vid, untag, vlanEn, keep)
 	s.emitFloodExplain(s.cpuPort, true, f, vid, "", floodMask, out)

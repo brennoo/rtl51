@@ -19,10 +19,19 @@ const (
 	RTL8367RegRMACtrlCSSTP           uint16 = 0x0831
 	RTL8367RegRMACtrlLLDP            uint16 = 0x0832
 	RTL8367RegRMALLDPEn              uint16 = 0x0833
+	RTL8367RegUnknUCFloodMask        uint16 = 0x0890
+	RTL8367RegUnknMCFloodMask        uint16 = 0x0891
+	RTL8367RegBCFloodMask            uint16 = 0x0892
 	RTL8367RegPortIsolationBase      uint16 = 0x08A2
 	RTL8367RegPortSecurityCtrl       uint16 = 0x08C8
+	RTL8367RegUnknIP4MCBehavior0     uint16 = 0x08C9
+	RTL8367RegUnknIP4MCBehavior1     uint16 = 0x08CA
+	RTL8367RegUnknIP6MCBehavior0     uint16 = 0x08CB
+	RTL8367RegUnknIP6MCBehavior1     uint16 = 0x08CC
+	RTL8367RegUnknL2MCBehavior0      uint16 = 0x08CD
 	RTL8367RegPortTrunkCtrl          uint16 = 0x08CF
 	RTL8367RegPortTrunkGroupMask     uint16 = 0x08D0
+	RTL8367RegUnknL2MCBehavior1      uint16 = 0x08D5
 	RTL8367RegMSTI0Ctrl0             uint16 = 0x0A00
 	RTL8367RegMSTI0Ctrl1             uint16 = 0x0A01
 	RTL8367RegLUTPort0LearnLimit     uint16 = 0x0A20
@@ -59,6 +68,8 @@ const (
 	RTL8367RegNICCTXCPRH             uint16 = 0x1A53
 	RTL8367RegNICSTXCURPKTRL         uint16 = 0x1A56
 	RTL8367RegNICSTXCURPKTRH         uint16 = 0x1A57
+	RTL8367RegIGMPPort0Ctrl          uint16 = 0x1C05
+	RTL8367RegIGMPExtPort0Ctrl       uint16 = 0x1CB0
 	RTL8367RegGPHYOCPMSB0            uint16 = 0x1D15
 	RTL8367RegGPIOIn0                uint16 = 0x1D19
 	RTL8367RegGPIOIn1                uint16 = 0x1D1A
@@ -141,6 +152,7 @@ const (
 	RTL8367VLANCtrlEnableBit    uint16 = 1 << 0
 	RTL8367CVLANIVLBit          uint16 = 1 << 14
 	RTL8367PortIsolationDefault uint16 = 0x07FF
+	RTL8367FloodMaskDefault     uint16 = 0x07FF
 
 	RTL8367RMAPortIsoLeakyBit uint16 = 1 << 0
 	RTL8367RMAVLANLeakyBit    uint16 = 1 << 1
