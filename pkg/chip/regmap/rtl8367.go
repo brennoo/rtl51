@@ -3,6 +3,13 @@ package regmap
 // Core RTL8367C / RTL8370B 16-bit switchcore register addresses.
 const (
 	RTL8367RegPort0MiscCfg           uint16 = 0x000E
+	RTL8367RegRateIngressBase        uint16 = 0x000F
+	RTL8367RateIngressStride         uint16 = 0x20
+	RTL8367RegRateIngressEnd         uint16 = 0x00EF
+	RTL8367RegQoSCtrl                uint16 = 0x0302
+	RTL8367RegRateEgressBase         uint16 = 0x038C
+	RTL8367RateEgressStride          uint16 = 2
+	RTL8367RegRateEgressEnd          uint16 = 0x039B
 	RTL8367RegTableAccessCtrl        uint16 = 0x0500
 	RTL8367RegTableAccessAddr        uint16 = 0x0501
 	RTL8367RegTableAccessStatus      uint16 = 0x0502
@@ -32,6 +39,9 @@ const (
 	RTL8367RegPortTrunkCtrl          uint16 = 0x08CF
 	RTL8367RegPortTrunkGroupMask     uint16 = 0x08D0
 	RTL8367RegUnknL2MCBehavior1      uint16 = 0x08D5
+	RTL8367RegQoSPriSelBase          uint16 = 0x0900
+	RTL8367RegQoSPriSelEnd           uint16 = 0x0903
+	RTL8367RegMirrorCtrl             uint16 = 0x09DA
 	RTL8367RegMSTI0Ctrl0             uint16 = 0x0A00
 	RTL8367RegMSTI0Ctrl1             uint16 = 0x0A01
 	RTL8367RegLUTPort0LearnLimit     uint16 = 0x0A20
@@ -54,6 +64,8 @@ const (
 	RTL8367RegDW8051Rdy              uint16 = 0x1336
 	RTL8367RegPort0Status            uint16 = 0x1352
 	RTL8367RegMagicID                uint16 = 0x13C2
+	RTL8367RegStormCtrlBase          uint16 = 0x1400
+	RTL8367RegStormCtrlEnd           uint16 = 0x14FF
 	RTL8367RegRLDPCtrl0              uint16 = 0x18E0
 	RTL8367RegRLDPRetryPeriodLoop    uint16 = 0x18E2
 	RTL8367RegRLDPRetryPeriodChk     uint16 = 0x18E3

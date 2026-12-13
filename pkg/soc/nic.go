@@ -57,6 +57,15 @@ type NICCore struct {
 	rxSeq     byte
 	rxIntSts  atomic.Uint32
 	txResyncs uint64
+	tracer    atomic.Pointer[Tracer]
+}
+
+// SetTracer installs or clears the NIC and EX1 IRQ tracer.
+func (n *NICCore) SetTracer(t *Tracer) {
+	if n == nil {
+		return
+	}
+	n.tracer.Store(t)
 }
 
 // NewNICCore constructs a shared DW8051 NIC DMA core parameterized by cfg.
@@ -105,40 +114,92 @@ func (n *NICCore) AttachSFRs(cpu *mcs51.CPU) {
 		byteCount := int(words8) * 8
 
 		if ringPtr&0x8000 != 0 {
-			n.WriteTXDMA(int(ringPtr&0x7FFF), c.XDATA[:], xdataAddr, byteCount)
+			n.writeTXDMA(int(ringPtr&0x7FFF), c.XDATA[:], xdataAddr, byteCount, c)
 			return
 		}
-		n.ReadRXDMA(int(ringPtr&0x3FFF), c.XDATA[:], xdataAddr, byteCount)
+		n.readRXDMA(int(ringPtr&0x3FFF), c.XDATA[:], xdataAddr, byteCount, c)
 	})
 }
 
 // WriteTXDMA copies count bytes from xdata[addr:] into the TX ring at ringOff and advances txHead.
 func (n *NICCore) WriteTXDMA(ringOff int, xdata []byte, addr uint16, count int) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	newHead, resync := WriteTXRingDMA(n.txRing, n.txSlot, n.txHead, ringOff, xdata, addr, count)
-	if resync {
-		n.txResyncs++
-		return
+	n.writeTXDMA(ringOff, xdata, addr, count, nil)
+}
+
+func (n *NICCore) writeTXDMA(ringOff int, xdata []byte, addr uint16, count int, cpu *mcs51.CPU) {
+	var resync bool
+	func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		var newHead uint16
+		newHead, resync = WriteTXRingDMA(n.txRing, n.txSlot, n.txHead, ringOff, xdata, addr, count)
+		if resync {
+			n.txResyncs++
+		} else {
+			n.txHead = newHead
+		}
+	}()
+
+	if tr := n.tracer.Load(); tr.Enabled(TraceNIC) {
+		op := "dma-tx"
+		if resync {
+			op = "tx-resync"
+		}
+		tr.EmitCPU(TraceNIC, cpu, TraceEvent{
+			Op:       op,
+			Target:   "nic",
+			Addr:     uint32(addr),
+			HasAddr:  true,
+			Value:    uint32(count),
+			HasValue: true,
+			Fields:   map[string]any{"ringOff": ringOff, "resync": resync},
+		})
 	}
-	n.txHead = newHead
 }
 
 // ReadRXDMA copies count bytes circularly from the staged RX ring at ringOff into xdata[addr:].
 func (n *NICCore) ReadRXDMA(ringOff int, xdata []byte, addr uint16, count int) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.readRXDMA(ringOff, xdata, addr, count, nil)
+}
+
+func (n *NICCore) readRXDMA(ringOff int, xdata []byte, addr uint16, count int, cpu *mcs51.CPU) {
 	avail := len(xdata) - int(addr)
 	if count <= 0 || avail <= 0 {
 		return
 	}
-	copyFromRing(xdata[int(addr):int(addr)+min(count, avail)], n.rxRing, ringOff)
+	copied := min(count, avail)
+	func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		copyFromRing(xdata[int(addr):int(addr)+copied], n.rxRing, ringOff)
+	}()
+
+	if tr := n.tracer.Load(); tr.Enabled(TraceNIC) {
+		tr.EmitCPU(TraceNIC, cpu, TraceEvent{
+			Op:       "dma-rx",
+			Target:   "nic",
+			Addr:     uint32(addr),
+			HasAddr:  true,
+			Value:    uint32(copied),
+			HasValue: true,
+			Fields:   map[string]any{"ringOff": ringOff},
+		})
+	}
 }
 
 // InjectRXFrame wraps ethFrame in an 8-byte 0x8899 v4 CPU tag and 8-byte RX ring descriptor
 // and stages or queues it for DW8051 consumption. It returns false when dropped.
 func (n *NICCore) InjectRXFrame(ethFrame []byte, srcPort byte) bool {
 	if len(ethFrame) < 14 {
+		if tr := n.tracer.Load(); tr.Enabled(TraceNIC) {
+			tr.Emit(TraceNIC, TraceEvent{
+				Op:       "rx-drop",
+				Target:   "nic",
+				Value:    uint32(srcPort),
+				HasValue: true,
+				Detail:   "undersized",
+			})
+		}
 		return false
 	}
 	minRXLen := n.cfg.MinRXTaggedLen
@@ -146,76 +207,159 @@ func (n *NICCore) InjectRXFrame(ethFrame []byte, srcPort byte) bool {
 		minRXLen = n.cfg.MinRXTaggedLenFunc()
 	}
 
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	var (
+		accepted  bool
+		qlen      int
+		taggedLen int
+	)
+	func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
 
-	ctrl := IsControlFrame(ethFrame)
-	limit := MaxNICRXQueueDepth - NICRXControlHeadroom
-	if ctrl {
-		limit = MaxNICRXQueueDepth
-	}
-	if len(n.rxQueue) >= limit {
+		ctrl := IsControlFrame(ethFrame)
+		limit := MaxNICRXQueueDepth - NICRXControlHeadroom
+		if ctrl {
+			limit = MaxNICRXQueueDepth
+		}
+		if len(n.rxQueue) >= limit {
+			qlen = len(n.rxQueue)
+			return
+		}
+
+		n.rxSeq++
+		taggedLen = max(len(ethFrame)+8, minRXLen)
+
+		pkt := make([]byte, 8+taggedLen)
+		pkt[0] = n.rxSeq
+		pkt[3] = srcPort & 0x0F
+		if n.cfg.DescLenBigEndian {
+			binary.BigEndian.PutUint16(pkt[n.cfg.DescLenOffset:], uint16(taggedLen))
+		} else {
+			binary.LittleEndian.PutUint16(pkt[n.cfg.DescLenOffset:], uint16(taggedLen))
+		}
+		WriteCPUTaggedFrame(pkt[8:], ethFrame, 0, uint16(srcPort))
+
+		if ctrl && len(n.rxQueue) > 1 {
+			// Deliver link-local control frames ahead of queued data floods without disturbing rxQueue[0] in rxRing.
+			pos := 1
+			for pos < len(n.rxQueue) && IsControlFrame(n.rxQueue[pos][8:]) {
+				pos++
+			}
+			n.rxQueue = slices.Insert(n.rxQueue, pos, pkt)
+		} else {
+			n.rxQueue = append(n.rxQueue, pkt)
+			if len(n.rxQueue) == 1 {
+				n.stageNextRXLocked()
+			}
+		}
+		n.rxIntSts.Or(n.cfg.RXIntBit)
+		qlen = len(n.rxQueue)
+		accepted = true
+	}()
+
+	if !accepted {
+		if tr := n.tracer.Load(); tr.Enabled(TraceNIC) {
+			tr.Emit(TraceNIC, TraceEvent{
+				Op:       "rx-drop",
+				Target:   "nic",
+				Value:    uint32(srcPort),
+				HasValue: true,
+				Detail:   "queue-full",
+				Fields:   map[string]any{"queueLen": qlen},
+			})
+		}
 		return false
 	}
 
-	n.rxSeq++
-	taggedLen := max(len(ethFrame)+8, minRXLen)
-
-	pkt := make([]byte, 8+taggedLen)
-	pkt[0] = n.rxSeq
-	pkt[3] = srcPort & 0x0F
-	if n.cfg.DescLenBigEndian {
-		binary.BigEndian.PutUint16(pkt[n.cfg.DescLenOffset:], uint16(taggedLen))
-	} else {
-		binary.LittleEndian.PutUint16(pkt[n.cfg.DescLenOffset:], uint16(taggedLen))
+	if tr := n.tracer.Load(); tr.Enabled(TraceNIC) {
+		tr.Emit(TraceNIC, TraceEvent{
+			Op:       "rx-inject",
+			Target:   "nic",
+			Value:    uint32(taggedLen),
+			HasValue: true,
+			Fields:   map[string]any{"srcPort": srcPort, "queueLen": qlen},
+		})
 	}
-	WriteCPUTaggedFrame(pkt[8:], ethFrame, 0, uint16(srcPort))
-
-	if ctrl && len(n.rxQueue) > 1 {
-		// Deliver link-local control frames ahead of queued data floods without disturbing rxQueue[0] in rxRing.
-		pos := 1
-		for pos < len(n.rxQueue) && IsControlFrame(n.rxQueue[pos][8:]) {
-			pos++
-		}
-		n.rxQueue = slices.Insert(n.rxQueue, pos, pkt)
-	} else {
-		n.rxQueue = append(n.rxQueue, pkt)
-		if len(n.rxQueue) == 1 {
-			n.stageNextRXLocked()
-		}
-	}
-	n.rxIntSts.Or(n.cfg.RXIntBit)
 	return true
 }
 
 // ConsumeRX retires the staged RX packet, stages the next queued packet if any, and updates RXIS.
 func (n *NICCore) ConsumeRX() {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if len(n.rxQueue) > 0 {
-		n.rxQueue = n.rxQueue[1:]
-		n.stageNextRXLocked()
-	}
-	if len(n.rxQueue) > 0 {
-		n.rxIntSts.Or(n.cfg.RXIntBit)
-	} else {
-		n.rxIntSts.And(^n.cfg.RXIntBit)
+	var (
+		consumed  bool
+		remaining int
+	)
+	func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		consumed = len(n.rxQueue) > 0
+		if consumed {
+			n.rxQueue = n.rxQueue[1:]
+			n.stageNextRXLocked()
+		}
+		if len(n.rxQueue) > 0 {
+			n.rxIntSts.Or(n.cfg.RXIntBit)
+		} else {
+			n.rxIntSts.And(^n.cfg.RXIntBit)
+		}
+		remaining = len(n.rxQueue)
+	}()
+
+	if consumed {
+		if tr := n.tracer.Load(); tr.Enabled(TraceNIC) {
+			tr.Emit(TraceNIC, TraceEvent{
+				Op:       "rx-consume",
+				Target:   "nic",
+				Value:    uint32(remaining),
+				HasValue: true,
+			})
+		}
 	}
 }
 
 // DrainTX extracts every complete packet from txSlot up to txHead, resyncing on bad descriptors.
 func (n *NICCore) DrainTX() []NICTXFrame {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	var out []NICTXFrame
-	for n.txSlot != n.txHead {
-		f, ok := n.extractTXFrameLocked()
-		if !ok {
-			n.txSlot = n.txHead
-			n.txResyncs++
-			break
+	var (
+		out      []NICTXFrame
+		resynced bool
+		slot     uint16
+	)
+	func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		for n.txSlot != n.txHead {
+			f, ok := n.extractTXFrameLocked()
+			if !ok {
+				n.txSlot = n.txHead
+				n.txResyncs++
+				resynced = true
+				break
+			}
+			out = append(out, f)
 		}
-		out = append(out, f)
+		slot = n.txSlot
+	}()
+
+	if len(out) > 0 || resynced {
+		if tr := n.tracer.Load(); tr.Enabled(TraceNIC) {
+			if resynced {
+				tr.Emit(TraceNIC, TraceEvent{
+					Op:       "tx-resync",
+					Target:   "nic",
+					Value:    uint32(slot),
+					HasValue: true,
+					Detail:   "bad-desc",
+				})
+			}
+			if len(out) > 0 {
+				tr.Emit(TraceNIC, TraceEvent{
+					Op:       "tx-drain",
+					Target:   "nic",
+					Value:    uint32(len(out)),
+					HasValue: true,
+				})
+			}
+		}
 	}
 	return out
 }
@@ -268,7 +412,7 @@ func (n *NICCore) ClearIntStatus(mask uint32) {
 
 // PumpIRQ asserts External Interrupt 1 (TCON.3 / IE1) when rxIEEnabled and RXIS are both set.
 func (n *NICCore) PumpIRQ(cpu *mcs51.CPU, rxIEEnabled bool) {
-	PumpEX1IRQ(cpu, rxIEEnabled, (n.rxIntSts.Load()&n.cfg.RXIntBit) != 0)
+	PumpEX1IRQWithTracer(cpu, rxIEEnabled, (n.rxIntSts.Load()&n.cfg.RXIntBit) != 0, n.tracer.Load(), "nic-rx")
 }
 
 func (n *NICCore) stageNextRXLocked() {

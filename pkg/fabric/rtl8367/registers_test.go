@@ -425,3 +425,56 @@ func TestMIBCountersReadAndReset(t *testing.T) {
 		t.Fatalf("port 10 after global reset = %d, want 0", got)
 	}
 }
+
+func TestUnsupportedReporting(t *testing.T) {
+	tracker := soc.NewUnsupportedTracker(nil)
+	fab, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B), Unsupported: tracker}, fabric.Callbacks{})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	a, sw := fab.ASIC, fab.Switch
+	a.SetPortAttached(0, true)
+	a.SetPortAttached(1, true)
+
+	// Negative checks: disabled defaults (0 for mirror/QoS/storm, 0xFFFF for rate limits) must stay silent.
+	a.WriteReg16(0x09DA, 0x0000)
+	a.WriteReg16(0x0302, 0x0000)
+	a.WriteReg16(0x0901, 0x0000)
+	a.WriteReg16(0x1411, 0x0000)
+	a.WriteReg16(0x002F, 0xFFFF)
+	a.WriteReg16(0x038E, 0xFFFF)
+	if tracker.Len() != 0 {
+		t.Fatalf("unexpected unsupported events for default-disabled writes: %+v", tracker.Snapshot())
+	}
+
+	// Positive checks: active mirror, QoS, storm, ingress/egress rate limits, and IGMPActionASIC.
+	a.WriteReg16(0x09DA, 0x0001)
+	a.WriteReg16(0x0302, 0x0F0F)
+	a.WriteReg16(0x0900, 0x0044)
+	a.WriteReg16(0x1410, 0x0010)
+	a.WriteReg16(0x000F, 0x0100)
+	a.WriteReg16(0x038C, 0x0100)
+
+	a.SetIGMPAction(0, fabric.IGMPv2, fabric.IGMPActionASIC)
+	igmp := makeIGMPPacket([6]byte{0x01, 0x00, 0x5E, 0x00, 0x00, 0x16}, [6]byte{0x02, 0, 0, 0, 0, 1},
+		[4]byte{192, 168, 1, 10}, [4]byte{224, 0, 0, 0x16}, []byte{0x16, 0x00, 0x00, 0x00, 224, 0, 0, 1})
+	sw.Ingress(0, igmp)
+
+	got := make(map[string]bool)
+	for _, ev := range tracker.Snapshot() {
+		got[ev.Subsystem+":"+ev.Key] = true
+	}
+	for _, want := range []string{
+		"rtl8367-mirror:mirror-ctrl",
+		"rtl8367-qos:qos-0x0302",
+		"rtl8367-qos:qos-0x0900",
+		"rtl8367-storm:storm-0x1410",
+		"rtl8367-ratelimit:rate-0x000F",
+		"rtl8367-ratelimit:rate-0x038C",
+		"rtl8367-igmp:igmp-asic-port-0",
+	} {
+		if !got[want] {
+			t.Fatalf("missing unsupported event %q; snapshot=%+v", want, tracker.Snapshot())
+		}
+	}
+}

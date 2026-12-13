@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/brennoo/rtl51/pkg/fabric"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 // EncodeCVLAN packs member mask, untag mask, FID/MSTI, and IVL flag into 4 16-bit CVLAN table words.
@@ -103,7 +104,7 @@ func (a *ASIC) execTableAccess(ctrl uint16) {
 			op = "write"
 		}
 		detail := fmt.Sprintf("unmodeled indirect table %s type=%d addr=0x%04X", op, tblType, a.Regs[RegTableAccessAddr])
-		a.unsupported.ReportUnsupported("rtl8367-table", fmt.Sprintf("type=%d", tblType), detail, a.cpu)
+		soc.ReportUnsupported(a.unsupported, "rtl8367-table", fmt.Sprintf("type=%d", tblType), detail, a.cpu)
 	}
 	if !isWrite {
 		for i := range uint16(10) {

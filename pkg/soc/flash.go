@@ -345,16 +345,16 @@ func (fc *FlashController) erase(base, n int) {
 func (fc *FlashController) logUnhandled(cpu *mcs51.CPU, tconf, cmdW, cmdR byte) {
 	key := fmt.Sprintf("tconf=0x%02X,cmd=0x%02X,cmd_r=0x%02X", tconf, cmdW, cmdR)
 	detail := fmt.Sprintf("TCONF=0x%02X CMD=0x%02X CMD_R=0x%02X", tconf, cmdW, cmdR)
-	if fc.Unsupported != nil {
-		fc.Unsupported.ReportUnsupported("spi-flash", key, detail, cpu)
-		return
+	target := fc.Unsupported
+	if target == nil {
+		if fc.defaultUnsupported == nil {
+			fc.defaultUnsupported = NewUnsupportedTracker(func(ev UnsupportedEvent) {
+				log.Printf("[rtl51] unhandled flash command: %s", ev.Detail)
+			})
+		}
+		target = fc.defaultUnsupported
 	}
-	if fc.defaultUnsupported == nil {
-		fc.defaultUnsupported = NewUnsupportedTracker(func(ev UnsupportedEvent) {
-			log.Printf("[rtl51] unhandled flash command: %s", ev.Detail)
-		})
-	}
-	fc.defaultUnsupported.ReportUnsupported("spi-flash", key, detail, cpu)
+	ReportUnsupported(target, "spi-flash", key, detail, cpu)
 }
 
 func flashHasAddr(tconf, cmdW, cmdR byte) bool {

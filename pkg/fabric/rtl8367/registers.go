@@ -363,6 +363,53 @@ func (a *ASIC) Tracer() *soc.Tracer {
 	return a.tracer.Load()
 }
 
+var rtl8367UnsupportedRegRules = []soc.UnsupportedRegRule{
+	{
+		Subsystem:   "rtl8367-mirror",
+		KeyExact:    "mirror-ctrl",
+		Start:       regmap.RTL8367RegMirrorCtrl,
+		End:         regmap.RTL8367RegMirrorCtrl,
+		IgnoreValue: 0,
+	},
+	{
+		Subsystem:   "rtl8367-qos",
+		KeyPrefix:   "qos-",
+		Start:       regmap.RTL8367RegQoSCtrl,
+		End:         regmap.RTL8367RegQoSCtrl,
+		IgnoreValue: 0,
+	},
+	{
+		Subsystem:   "rtl8367-qos",
+		KeyPrefix:   "qos-",
+		Start:       regmap.RTL8367RegQoSPriSelBase,
+		End:         regmap.RTL8367RegQoSPriSelEnd,
+		IgnoreValue: 0,
+	},
+	{
+		Subsystem:   "rtl8367-storm",
+		KeyPrefix:   "storm-",
+		Start:       regmap.RTL8367RegStormCtrlBase,
+		End:         regmap.RTL8367RegStormCtrlEnd,
+		IgnoreValue: 0,
+	},
+	{
+		Subsystem:   "rtl8367-ratelimit",
+		KeyPrefix:   "rate-",
+		Start:       regmap.RTL8367RegRateIngressBase,
+		End:         regmap.RTL8367RegRateIngressEnd,
+		Stride:      regmap.RTL8367RateIngressStride,
+		IgnoreValue: 0xFFFF,
+	},
+	{
+		Subsystem:   "rtl8367-ratelimit",
+		KeyPrefix:   "rate-",
+		Start:       regmap.RTL8367RegRateEgressBase,
+		End:         regmap.RTL8367RegRateEgressEnd,
+		Stride:      regmap.RTL8367RateEgressStride,
+		IgnoreValue: 0xFFFF,
+	},
+}
+
 // NewASIC initializes a 16-bit switchcore ASIC for chipID, normalizing unrecognized IDs to ChipIDRTL8370B.
 func NewASIC(chipID uint16) *ASIC {
 	if chipID != ChipIDRTL8367C {
@@ -538,6 +585,7 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 		}
 	default:
 		a.Regs[reg] = val
+		soc.ReportUnsupportedRegWrite(a.unsupported, rtl8367UnsupportedRegRules, reg, uint32(val), 4, a.cpu)
 	}
 
 	if a.OnRegWrite != nil {

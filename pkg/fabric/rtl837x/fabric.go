@@ -52,6 +52,7 @@ func New(cfg fabric.Config, cb fabric.Callbacks) (*Fabric, error) {
 	asic.SetTracer(cfg.Tracer)
 	asic.unsupported = cfg.Unsupported
 	nic := NewNIC(asic)
+	nic.Core().SetTracer(cfg.Tracer)
 	sw := NewSwitch(asic)
 	if cfg.SwitchMAC != ([6]byte{}) {
 		sw.MAC = cfg.SwitchMAC
@@ -93,9 +94,12 @@ func (f *Fabric) AttachCPU(cpu *mcs51.CPU) {
 	f.NIC.AttachSFRs(cpu)
 }
 
-// SetTracer attaches or updates the switchcore Tracer on f.
+// SetTracer attaches or updates the switchcore and NIC Tracer on f.
 func (f *Fabric) SetTracer(t *soc.Tracer) {
 	f.ASIC.SetTracer(t)
+	if f.NIC != nil {
+		f.NIC.Core().SetTracer(t)
+	}
 }
 
 // PumpIRQ asserts EX1 (IE1) when NIC RX interrupts are pending and enabled.

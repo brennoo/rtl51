@@ -3,6 +3,7 @@ package rtl837x
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 
 	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
@@ -392,6 +393,10 @@ func (s *Switch) forward(p uint8, f *fabric.Frame, vid, limit uint16, keep bool)
 			case fabric.IGMPActionDrop:
 				s.emitExplain(p, f.Raw, f, vid, 0, fabric.ActionDrop, "igmp", "", nil)
 				return nil
+			case fabric.IGMPActionASIC:
+				if s.asic != nil && s.asic.unsupported != nil {
+					soc.ReportUnsupported(s.asic.unsupported, "rtl837x-igmp", fmt.Sprintf("igmp-asic-port-%d", p), fmt.Sprintf("proto=%d", proto), s.asic.cpu)
+				}
 			}
 		}
 	}

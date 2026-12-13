@@ -2,6 +2,7 @@ package rtl8367
 
 import (
 	"bytes"
+	"fmt"
 	"math/bits"
 
 	"github.com/brennoo/rtl51/pkg/fabric"
@@ -255,6 +256,10 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 		case fabric.IGMPActionDrop:
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "igmp", "", 0, nil)
 			return nil
+		case fabric.IGMPActionASIC:
+			if s.asic != nil && s.asic.unsupported != nil {
+				soc.ReportUnsupported(s.asic.unsupported, "rtl8367-igmp", fmt.Sprintf("igmp-asic-port-%d", srcPort), fmt.Sprintf("proto=%d", proto), s.asic.cpu)
+			}
 		}
 	}
 
