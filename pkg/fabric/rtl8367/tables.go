@@ -47,10 +47,6 @@ func (s *Switch) AgeTick() {
 	}
 }
 
-func (s *Switch) activeFrontMask() uint16 {
-	return s.asic.AttachedFrontMask() & s.asic.AdminEnabledMask()
-}
-
 func (s *Switch) learn(srcPort uint8, sa [6]byte, vid uint16, fid uint8, ivl bool) (allow, trap bool, reason string) {
 	if !fabric.IsLearnableSourceMAC(sa, s.MAC) {
 		return true, false, ""
