@@ -1195,3 +1195,53 @@ func TestReadAndNormalizeDuplicateAndInvalidContentLength(t *testing.T) {
 		}
 	})
 }
+
+func TestProxyRejectsRequestTransferEncodingWith501(t *testing.T) {
+	swIP := netip.MustParseAddr("10.10.1.34")
+
+	for _, raw := range []string{
+		"POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+		"POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello",
+	} {
+		if _, err := readAndNormalizeHTTPRequest(strings.NewReader(raw), swIP); !errors.Is(err, errUnsupportedTransferEncoding) {
+			t.Fatalf("err = %v, want %v", err, errUnsupportedTransferEncoding)
+		}
+	}
+
+	soc := newSyntheticSoC(t)
+	b, err := NewBridge(soc, frontChip(t, soc, 1))
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	t.Cleanup(b.Close)
+
+	ln, err := b.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
+	if err != nil {
+		t.Fatalf("StartTCPProxy: %v", err)
+	}
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	req := "POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+	if _, err := io.WriteString(conn, req); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNotImplemented || !resp.Close {
+		t.Fatalf("got status=%d close=%v, want 501 close=true", resp.StatusCode, resp.Close)
+	}
+	if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF after 501 response, got err=%v", err)
+	}
+}

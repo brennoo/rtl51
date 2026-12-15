@@ -615,11 +615,13 @@ const (
 	maxUploadTransferTimeout = 10 * time.Minute
 	http400Response          = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 	http413Response          = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+	http501Response          = "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 )
 
 var (
-	errRequestTooLarge = errors.New("HTTP request exceeds maximum size")
-	errInvalidRequest  = errors.New("malformed HTTP request")
+	errRequestTooLarge             = errors.New("HTTP request exceeds maximum size")
+	errInvalidRequest              = errors.New("malformed HTTP request")
+	errUnsupportedTransferEncoding = errors.New("unsupported request Transfer-Encoding")
 )
 
 func writeHTTP413AndDrain(conn net.Conn) {
@@ -659,6 +661,9 @@ func (b *Bridge) handleProxyConn(ctx context.Context, clientConn net.Conn, switc
 			} else if errors.Is(err, errInvalidRequest) {
 				_ = clientConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				_, _ = io.WriteString(clientConn, http400Response)
+			} else if errors.Is(err, errUnsupportedTransferEncoding) {
+				_ = clientConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				_, _ = io.WriteString(clientConn, http501Response)
 			}
 			return
 		}
@@ -1136,6 +1141,10 @@ func readHTTPRequestFromBuf(br *bufio.Reader, conn net.Conn, bodyReadTimeout tim
 		onHeadersDone()
 	}
 
+	if headerHasTransferEncoding(raw) {
+		return nil, nil, false, errUnsupportedTransferEncoding
+	}
+
 	contentLen, clErr := parseContentLength(raw)
 	if clErr != nil {
 		return nil, nil, false, clErr
@@ -1176,6 +1185,17 @@ func readAndNormalizeHTTPRequest(r io.Reader, switchIP netip.Addr) ([]byte, erro
 		return hdr, nil
 	}
 	return normalizeHTTPHeaders(hdr, body, switchIP), nil
+}
+
+func headerHasTransferEncoding(hdr []byte) bool {
+	_, rest, _ := bytes.Cut(hdr, []byte("\r\n"))
+	for line := range bytes.SplitSeq(rest, []byte("\r\n")) {
+		name, _, ok := strings.Cut(string(line), ":")
+		if ok && strings.EqualFold(strings.TrimSpace(name), "transfer-encoding") {
+			return true
+		}
+	}
+	return false
 }
 
 func headerHasExpectContinue(hdr []byte) bool {
