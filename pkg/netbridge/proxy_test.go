@@ -9,9 +9,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -62,10 +65,10 @@ func TestReadAndNormalizeHTTPRequestSizeLimit(t *testing.T) {
 	t.Run("exact_headers_at_limit", func(t *testing.T) {
 		prefix := "GET /info.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: "
 		suffix := "\r\n\r\n"
-		padLen := maxHTTPRequestBytes - len(prefix) - len(suffix)
+		padLen := maxHTTPHeaderBytes - len(prefix) - len(suffix)
 		raw := prefix + strings.Repeat("a", padLen) + suffix
-		if len(raw) != maxHTTPRequestBytes {
-			t.Fatalf("len(raw) = %d, want %d", len(raw), maxHTTPRequestBytes)
+		if len(raw) != maxHTTPHeaderBytes {
+			t.Fatalf("len(raw) = %d, want %d", len(raw), maxHTTPHeaderBytes)
 		}
 
 		got, err := readAndNormalizeHTTPRequest(strings.NewReader(raw), swIP)
@@ -77,10 +80,24 @@ func TestReadAndNormalizeHTTPRequestSizeLimit(t *testing.T) {
 		}
 	})
 
+	t.Run("large_firmware_upload_900kb", func(t *testing.T) {
+		const uploadSize = 950 << 10
+		hdr := fmt.Sprintf("POST /httpupg.cgi?cmd=fw_upgrade HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n", uploadSize)
+		body := strings.Repeat("f", uploadSize)
+		got, err := readAndNormalizeHTTPRequest(strings.NewReader(hdr+body), swIP)
+		if err != nil {
+			t.Fatalf("unexpected error on 950 KB upload: %v", err)
+		}
+		_, gotBody, ok := bytes.Cut(got, []byte("\r\n\r\n"))
+		if !ok || string(gotBody) != body {
+			t.Fatalf("body mismatch: ok=%v len=%d want=%d", ok, len(gotBody), len(body))
+		}
+	})
+
 	t.Run("exact_headers_and_body_at_limit", func(t *testing.T) {
 		hdrPrefix := "POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: "
 		// Solve for body length so len(hdr) + bodyLen == maxHTTPRequestBytes.
-		bodyLen := maxHTTPRequestBytes - len(hdrPrefix) - len("65536\r\n\r\n")
+		bodyLen := maxHTTPRequestBytes - len(hdrPrefix) - len("5242880\r\n\r\n")
 		hdr := fmt.Sprintf("%s%d\r\n\r\n", hdrPrefix, bodyLen)
 		bodyLen = maxHTTPRequestBytes - len(hdr)
 		hdr = fmt.Sprintf("%s%d\r\n\r\n", hdrPrefix, bodyLen)
@@ -111,8 +128,8 @@ func TestReadAndNormalizeHTTPRequestSizeLimit(t *testing.T) {
 		if !errors.Is(err, errRequestTooLarge) {
 			t.Fatalf("err = %v, want %v", err, errRequestTooLarge)
 		}
-		if cr.n > maxHTTPRequestBytes+1 {
-			t.Fatalf("read %d bytes, expected bounded read <= %d", cr.n, maxHTTPRequestBytes+1)
+		if cr.n > maxHTTPHeaderBytes+1 {
+			t.Fatalf("read %d bytes, expected bounded read <= %d", cr.n, maxHTTPHeaderBytes+1)
 		}
 	})
 
@@ -136,7 +153,7 @@ func TestReadAndNormalizeHTTPRequestSizeLimit(t *testing.T) {
 
 	t.Run("body_exceeds_limit_by_one", func(t *testing.T) {
 		hdrPrefix := "POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: "
-		bodyLen := maxHTTPRequestBytes + 1 - len(hdrPrefix) - len("65536\r\n\r\n")
+		bodyLen := maxHTTPRequestBytes + 1 - len(hdrPrefix) - len("5242880\r\n\r\n")
 		hdr := fmt.Sprintf("%s%d\r\n\r\n", hdrPrefix, bodyLen)
 		bodyLen = maxHTTPRequestBytes + 1 - len(hdr)
 		hdr = fmt.Sprintf("%s%d\r\n\r\n", hdrPrefix, bodyLen)
@@ -286,32 +303,30 @@ func TestProxyRejectsOversizeRequestsWith413(t *testing.T) {
 	}
 
 	t.Run("oversize_headers", func(t *testing.T) {
-		payload := "GET /info.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Huge: " + strings.Repeat("A", maxHTTPRequestBytes) + "\r\n\r\n"
+		payload := "GET /info.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Huge: " + strings.Repeat("A", maxHTTPHeaderBytes) + "\r\n\r\n"
 		check413(t, func(conn net.Conn) {
 			_, _ = io.WriteString(conn, payload)
 		})
 	})
 
 	t.Run("oversize_content_length_without_body", func(t *testing.T) {
-		// Send only the headers declaring a 1 MiB body and never send the body;
+		// Send only the headers declaring a 10 MiB body and never send the body;
 		// the proxy must respond with 413 immediately instead of waiting for the 10s read deadline.
-		hdr := "POST /upload.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n"
+		hdr := "POST /upload.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10485760\r\n\r\n"
 		check413(t, func(conn net.Conn) {
 			_, _ = io.WriteString(conn, hdr)
 		})
 	})
 
 	t.Run("oversize_body", func(t *testing.T) {
-		body := strings.Repeat("B", maxHTTPRequestBytes+1024)
-		payload := fmt.Sprintf("POST /upload.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		hdr := fmt.Sprintf("POST /upload.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n", maxHTTPRequestBytes+1024)
+		// Write enough body bytes (< max413DrainBytes) so the proxy drains cleanly and sends FIN -> EOF.
 		check413(t, func(conn net.Conn) {
-			_, _ = io.WriteString(conn, payload)
+			_, _ = io.WriteString(conn, hdr+strings.Repeat("B", 128<<10))
 		})
 	})
 
-	t.Run("oversize_body_sequential_write_before_read", func(t *testing.T) {
-		// Write the entire oversize request before reading the response; half-close + drain
-		// must prevent a kernel TCP RST from clobbering the 413 response.
+	t.Run("oversize_5mb_body_returns_413", func(t *testing.T) {
 		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
 		if err != nil {
 			t.Fatalf("Dial: %v", err)
@@ -319,8 +334,68 @@ func TestProxyRejectsOversizeRequestsWith413(t *testing.T) {
 		defer conn.Close()
 		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 
-		body := strings.Repeat("C", maxHTTPRequestBytes+16*1024)
+		body := strings.Repeat("B", maxHTTPRequestBytes+1024)
 		payload := fmt.Sprintf("POST /upload.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		go func() {
+			_, _ = io.WriteString(conn, payload)
+		}()
+
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusRequestEntityTooLarge || !resp.Close {
+			t.Fatalf("got status=%d close=%v, want 413 close=true", resp.StatusCode, resp.Close)
+		}
+		if _, err := br.ReadByte(); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+			t.Fatalf("unexpected trailing read err=%v", err)
+		}
+	})
+
+	t.Run("oversize_body_sequential_write_before_read", func(t *testing.T) {
+		// Write an oversize Content-Length POST body (< max413DrainBytes) before reading the response;
+		// half-close + drain must prevent a kernel TCP RST from clobbering the 413 response.
+		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+		hdr := fmt.Sprintf("POST /upload.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n", maxHTTPRequestBytes+1024)
+		if _, err := io.WriteString(conn, hdr+strings.Repeat("C", 128<<10)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusRequestEntityTooLarge || !resp.Close {
+			t.Fatalf("got status=%d close=%v, want 413 close=true", resp.StatusCode, resp.Close)
+		}
+		if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF after 413 response, got err=%v", err)
+		}
+	})
+
+	t.Run("oversize_header_sequential_write_before_read", func(t *testing.T) {
+		// Write an oversize request exceeding the header limit before reading the response;
+		// half-close + drain must prevent a kernel TCP RST from clobbering the 413 response.
+		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+		payload := "GET /info.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Huge: " + strings.Repeat("C", maxHTTPHeaderBytes+16*1024) + "\r\n\r\n"
 		if _, err := io.WriteString(conn, payload); err != nil {
 			t.Fatalf("Write: %v", err)
 		}
@@ -422,15 +497,17 @@ func startFakeSwitchHTTP(t *testing.T, soc *machine.Machine, chipPort uint8, ini
 				defer conn.Close()
 				stopConn := context.AfterFunc(ctx, func() { _ = conn.Close() })
 				defer stopConn()
-				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-				buf := make([]byte, 4096)
-				n, _ := conn.Read(buf)
-				if n > 0 {
+				_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+				br := bufio.NewReader(conn)
+				hdr, body, _, err := readHTTPRequestFromBuf(br, conn, 10*time.Second, nil)
+				if err == nil && len(hdr) > 0 {
+					full := append(bytes.Clone(hdr), body...)
 					select {
-					case f.reqs <- string(buf[:n]):
+					case f.reqs <- string(full):
 					case <-ctx.Done():
 					}
 				}
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok")
 			})
 		}
@@ -489,12 +566,16 @@ func TestProxyDynamicDefaultReferer(t *testing.T) {
 		if _, err := io.WriteString(conn, rawReq); err != nil {
 			return "", fmt.Errorf("Write: %w", err)
 		}
-		resp, err := io.ReadAll(conn)
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 		if err != nil {
-			return "", fmt.Errorf("ReadAll: %w", err)
+			return "", fmt.Errorf("ReadResponse: %w", err)
 		}
-		if !strings.Contains(string(resp), "200 OK") {
-			return "", fmt.Errorf("unexpected response: %q", resp)
+		defer resp.Body.Close()
+		if _, err := io.ReadAll(resp.Body); err != nil {
+			return "", fmt.Errorf("ReadBody: %w", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("unexpected status: %s", resp.Status)
 		}
 		select {
 		case got := <-fakeSw.reqs:
@@ -574,4 +655,543 @@ func TestNormalizeHTTPHeadersPreservesSessionCookie(t *testing.T) {
 	if !bytes.Contains(got, []byte("Cookie: session=0123456789abcdef\r\n")) {
 		t.Fatalf("RTLPlayground session cookie was not preserved:\n%s", got)
 	}
+}
+
+func TestProxyKeepAliveConnectionReuse(t *testing.T) {
+	soc := newSyntheticSoC(t)
+	soc.Info.IP = net.IPv4(10, 10, 1, 34)
+	fakeSw := startFakeSwitchHTTP(t, soc, 0, [4]byte{10, 10, 1, 34})
+	b, err := NewBridge(soc, 1)
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	t.Cleanup(b.Close)
+	runCPUs(t, soc)
+
+	ln, err := b.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
+	if err != nil {
+		t.Fatalf("StartTCPProxy: %v", err)
+	}
+
+	t.Run("raw_conn_multiple_requests_and_close", func(t *testing.T) {
+		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		br := bufio.NewReader(conn)
+
+		for i := range 3 {
+			req := fmt.Sprintf("GET /info.cgi?n=%d HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", i)
+			if _, err := io.WriteString(conn, req); err != nil {
+				t.Fatalf("Write req %d: %v", i, err)
+			}
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("ReadResponse req %d: %v", i, err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatalf("ReadAll req %d: %v", i, err)
+			}
+			if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+				t.Fatalf("req %d: status=%d body=%q", i, resp.StatusCode, body)
+			}
+			if !slices.Equal(resp.TransferEncoding, []string{"chunked"}) {
+				t.Fatalf("req %d: TransferEncoding=%v, want [chunked]", i, resp.TransferEncoding)
+			}
+			if resp.Close {
+				t.Fatalf("req %d: expected keep-alive, got Connection: close", i)
+			}
+			<-fakeSw.reqs
+		}
+
+		// Idle keep-alive connection must not hold proxyMu or mark Bridge as Busy.
+		busyDeadline := time.Now().Add(200 * time.Millisecond)
+		for b.Busy() && time.Now().Before(busyDeadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if b.Busy() {
+			t.Fatal("Bridge.Busy() = true while keep-alive connection is idle")
+		}
+		secondClient := &http.Client{
+			Transport: &http.Transport{DisableKeepAlives: true},
+			Timeout:   5 * time.Second,
+		}
+		secondResp, err := secondClient.Get("http://" + ln.Addr().String() + "/second.cgi")
+		if err != nil {
+			t.Fatalf("second client GET while first idle: %v", err)
+		}
+		secondResp.Body.Close()
+		<-fakeSw.reqs
+
+		// Fourth request on the original connection with Connection: close terminates it cleanly.
+		if _, err := io.WriteString(conn, "GET /bye.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"); err != nil {
+			t.Fatalf("Write close req: %v", err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("ReadResponse close req: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !resp.Close {
+			t.Fatalf("expected Connection: close on 4th response, headers=%v", resp.Header)
+		}
+		if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF after Connection: close, got err=%v", err)
+		}
+		<-fakeSw.reqs
+	})
+
+	t.Run("http_client_reuses_connection", func(t *testing.T) {
+		tr := &http.Transport{DisableKeepAlives: false}
+		defer tr.CloseIdleConnections()
+		client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+
+		var reused []bool
+		for i := range 3 {
+			trace := &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) {
+					reused = append(reused, info.Reused)
+				},
+			}
+			req, err := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), http.MethodGet, fmt.Sprintf("http://%s/p%d", ln.Addr().String(), i), nil)
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("Do req %d: %v", i, err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+			<-fakeSw.reqs
+		}
+		if len(reused) != 3 || reused[0] || !reused[1] || !reused[2] {
+			t.Fatalf("expected [false true true] connection reuse, got %v", reused)
+		}
+	})
+}
+
+func TestProxyForwards900KBFirmwareUpload(t *testing.T) {
+	soc := newSyntheticSoC(t)
+	soc.Info.IP = net.IPv4(10, 10, 1, 34)
+	fakeSw := startFakeSwitchHTTP(t, soc, 0, [4]byte{10, 10, 1, 34})
+	b, err := NewBridge(soc, 1)
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	t.Cleanup(b.Close)
+	runCPUs(t, soc)
+
+	ln, err := b.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
+	if err != nil {
+		t.Fatalf("StartTCPProxy: %v", err)
+	}
+
+	const uploadSize = 950 << 10
+	payload := strings.Repeat("U", uploadSize)
+	client := &http.Client{Timeout: max(30*time.Second, httpClientTimeout)}
+	resp, err := client.Post("http://"+ln.Addr().String()+"/httpupg.cgi?cmd=fw_upgrade", "application/octet-stream", strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST 950 KB upload: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Fatalf("unexpected upload response: status=%d body=%q", resp.StatusCode, body)
+	}
+
+	select {
+	case got := <-fakeSw.reqs:
+		_, gotBody, ok := strings.Cut(got, "\r\n\r\n")
+		if !ok || gotBody != payload {
+			t.Fatalf("forwarded upload body mismatch: ok=%v len=%d want=%d", ok, len(gotBody), len(payload))
+		}
+	case <-time.After(max(10*time.Second, httpClientTimeout)):
+		t.Fatal("timed out waiting for forwarded 950 KB upload")
+	}
+}
+
+func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
+	t.Run("truncated_close_delimited_on_read_error", func(t *testing.T) {
+		swConn := io.MultiReader(
+			strings.NewReader("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\npartial"),
+			errReader{err: errors.New("i/o timeout")},
+		)
+		var out bytes.Buffer
+		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		if canReuse {
+			t.Fatal("canReuse = true after mid-stream read error, want false")
+		}
+		if bytes.HasSuffix(out.Bytes(), []byte("0\r\n\r\n")) {
+			t.Fatalf("truncated chunked stream emitted final zero chunk:\n%q", out.String())
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(&out), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+		if _, err := io.ReadAll(resp.Body); err == nil {
+			t.Fatal("expected body read error on truncated chunked stream, got nil")
+		}
+	})
+
+	t.Run("truncated_content_length_returns_non_reusable", func(t *testing.T) {
+		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+		var out bytes.Buffer
+		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		if canReuse {
+			t.Fatal("canReuse = true on short Content-Length body, want false")
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(&out), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+		if _, err := io.ReadAll(resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected io.ErrUnexpectedEOF, got %v", err)
+		}
+	})
+
+	t.Run("valid_content_length_preserves_framing_and_keep_alive", func(t *testing.T) {
+		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+		var out bytes.Buffer
+		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		if !canReuse {
+			t.Fatal("canReuse = false on valid Content-Length response, want true")
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(&out), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if resp.ContentLength != 5 || len(resp.TransferEncoding) != 0 || resp.Close || string(body) != "hello" {
+			t.Fatalf("unexpected response: cl=%d te=%v close=%v body=%q", resp.ContentLength, resp.TransferEncoding, resp.Close, body)
+		}
+	})
+
+	t.Run("streams_chunks_before_upstream_eof", func(t *testing.T) {
+		swRead, swWrite := io.Pipe()
+		clientRead, clientWrite := io.Pipe()
+		defer clientRead.Close()
+
+		reuseCh := make(chan bool, 1)
+		go func() {
+			defer clientWrite.Close()
+			reuseCh <- streamSwitchResponse(swRead, clientWrite, false, false, true, true, nil)
+		}()
+
+		go func() {
+			_, _ = io.WriteString(swWrite, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nfirst-")
+		}()
+
+		resp, err := http.ReadResponse(bufio.NewReader(clientRead), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse before EOF: %v", err)
+		}
+		defer resp.Body.Close()
+
+		firstBuf := make([]byte, len("first-"))
+		if _, err := io.ReadFull(resp.Body, firstBuf); err != nil {
+			t.Fatalf("ReadFull first chunk before upstream EOF: %v", err)
+		}
+		if string(firstBuf) != "first-" {
+			t.Fatalf("first chunk = %q, want %q", firstBuf, "first-")
+		}
+
+		// Complete upstream response and verify remainder + keep-alive reuse.
+		go func() {
+			_, _ = io.WriteString(swWrite, "second")
+			_ = swWrite.Close()
+		}()
+
+		rest, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("ReadAll rest: %v", err)
+		}
+		if string(rest) != "second" {
+			t.Fatalf("rest = %q, want %q", rest, "second")
+		}
+		if !<-reuseCh {
+			t.Fatal("expected canReuse = true after clean EOF")
+		}
+	})
+
+	t.Run("duplicate_conflicting_content_length_strips_cl_and_closes", func(t *testing.T) {
+		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello")
+		var out bytes.Buffer
+		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		if canReuse {
+			t.Fatal("canReuse = true on conflicting Content-Length headers, want false")
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(&out), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if !resp.Close || len(resp.Header.Values("Content-Length")) != 0 || string(body) != "hello" {
+			t.Fatalf("unexpected response: close=%v cl=%v body=%q", resp.Close, resp.Header.Values("Content-Length"), body)
+		}
+	})
+
+	t.Run("duplicate_identical_content_length_deduplicates", func(t *testing.T) {
+		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello")
+		var out bytes.Buffer
+		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		if !canReuse {
+			t.Fatal("canReuse = false on identical Content-Length headers, want true")
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(&out), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if resp.Close || resp.ContentLength != 5 || len(resp.Header.Values("Content-Length")) != 1 || string(body) != "hello" {
+			t.Fatalf("unexpected response: close=%v cl=%d vals=%v body=%q", resp.Close, resp.ContentLength, resp.Header.Values("Content-Length"), body)
+		}
+	})
+
+	t.Run("chunked_with_extension_and_trailer_reuses_connection", func(t *testing.T) {
+		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Trailer\r\n\r\n5;ext=1\r\nhello\r\n0;last=yes\r\nX-Trailer: ok\r\n\r\n")
+		var out bytes.Buffer
+		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		if !canReuse {
+			t.Fatal("canReuse = false on valid chunked response with extension and trailer, want true")
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(&out), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if resp.Close || string(body) != "hello" || resp.Trailer.Get("X-Trailer") != "ok" {
+			t.Fatalf("unexpected chunked response: close=%v body=%q trailer=%v", resp.Close, body, resp.Trailer)
+		}
+	})
+
+	t.Run("chunked_truncated_before_terminator_closes", func(t *testing.T) {
+		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+		var out bytes.Buffer
+		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		if canReuse {
+			t.Fatal("canReuse = true on truncated chunked stream, want false")
+		}
+	})
+
+	t.Run("no_body_strips_stale_transfer_encoding", func(t *testing.T) {
+		var combined bytes.Buffer
+
+		// 204 No Content carrying a stale Transfer-Encoding: chunked (and Content-Length).
+		canReuse204 := streamSwitchResponse(
+			strings.NewReader("HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"),
+			&combined, false, false, true, true, nil,
+		)
+		// HEAD response carrying a stale Transfer-Encoding: chunked alongside Content-Length: 12.
+		canReuseHEAD := streamSwitchResponse(
+			strings.NewReader("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 12\r\n\r\n"),
+			&combined, false, true, true, true, nil,
+		)
+		// Followed on the same connection by a normal 200 OK body to prove framing stayed in sync.
+		canReuse200 := streamSwitchResponse(
+			strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+			&combined, false, false, true, true, nil,
+		)
+		if !canReuse204 || !canReuseHEAD || !canReuse200 {
+			t.Fatalf("expected all responses reusable, got 204=%v HEAD=%v 200=%v", canReuse204, canReuseHEAD, canReuse200)
+		}
+
+		br := bufio.NewReader(&combined)
+		r1, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("ReadResponse 204: %v", err)
+		}
+		b1, err := io.ReadAll(r1.Body)
+		r1.Body.Close()
+		if err != nil || r1.StatusCode != http.StatusNoContent || len(r1.TransferEncoding) != 0 || len(r1.Header.Values("Content-Length")) != 0 || len(b1) != 0 {
+			t.Fatalf("unexpected 204: status=%d te=%v cl=%v body=%q err=%v", r1.StatusCode, r1.TransferEncoding, r1.Header.Values("Content-Length"), b1, err)
+		}
+
+		headReq, _ := http.NewRequest(http.MethodHead, "http://127.0.0.1/", nil)
+		r2, err := http.ReadResponse(br, headReq)
+		if err != nil {
+			t.Fatalf("ReadResponse HEAD: %v", err)
+		}
+		b2, err := io.ReadAll(r2.Body)
+		r2.Body.Close()
+		if err != nil || r2.StatusCode != http.StatusOK || len(r2.TransferEncoding) != 0 || r2.ContentLength != 12 || len(b2) != 0 {
+			t.Fatalf("unexpected HEAD: status=%d te=%v cl=%d body=%q err=%v", r2.StatusCode, r2.TransferEncoding, r2.ContentLength, b2, err)
+		}
+
+		r3, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("ReadResponse 200: %v", err)
+		}
+		b3, err := io.ReadAll(r3.Body)
+		r3.Body.Close()
+		if err != nil || r3.StatusCode != http.StatusOK || string(b3) != "ok" {
+			t.Fatalf("unexpected 200: status=%d body=%q err=%v", r3.StatusCode, b3, err)
+		}
+	})
+
+	t.Run("chunked_oversized_cumulative_trailers_closes", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n")
+		line := "X-Pad: " + strings.Repeat("a", 1024) + "\r\n"
+		for sb.Len() < maxHTTPHeaderBytes+2048 {
+			sb.WriteString(line)
+		}
+		sb.WriteString("\r\n")
+		var out bytes.Buffer
+		if streamSwitchResponse(strings.NewReader(sb.String()), &out, false, false, true, true, nil) {
+			t.Fatal("expected canReuse = false when cumulative trailers exceed maxHTTPHeaderBytes")
+		}
+	})
+
+	t.Run("chunked_upstream_dechunked_for_http10_client", func(t *testing.T) {
+		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Trailer\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n")
+		var out bytes.Buffer
+		canReuse := streamSwitchResponse(swConn, &out, false, false, true, false, nil)
+		if canReuse {
+			t.Fatal("canReuse = true for HTTP/1.0 client receiving chunked upstream, want false")
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(&out), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if !resp.Close || len(resp.TransferEncoding) != 0 || resp.Header.Get("Transfer-Encoding") != "" || resp.Header.Get("Trailer") != "" || string(body) != "hello world" {
+			t.Fatalf("unexpected HTTP/1.0 de-chunked response: close=%v te=%v hdrTE=%q hdrTrailer=%q body=%q",
+				resp.Close, resp.TransferEncoding, resp.Header.Get("Transfer-Encoding"), resp.Header.Get("Trailer"), body)
+		}
+	})
+}
+
+func TestScaledTransferTimeout(t *testing.T) {
+	if got := scaledTransferTimeout(1024); got != 30*time.Second {
+		t.Fatalf("scaledTransferTimeout(1 KiB) = %v, want 30s", got)
+	}
+	if got := scaledTransferTimeout(maxHTTPHeaderBytes); got != 30*time.Second {
+		t.Fatalf("scaledTransferTimeout(64 KiB) = %v, want 30s", got)
+	}
+	if got := scaledTransferTimeout(950 << 10); got <= 30*time.Second {
+		t.Fatalf("scaledTransferTimeout(950 KiB) = %v, want > 30s", got)
+	}
+	if got := scaledTransferTimeout(10 << 20); got != maxUploadTransferTimeout {
+		t.Fatalf("scaledTransferTimeout(10 MiB) = %v, want %v", got, maxUploadTransferTimeout)
+	}
+}
+
+func TestProxyTransferTimeoutGating(t *testing.T) {
+	if got := proxyTransferTimeout([]byte("POST /ip.cgi HTTP/1.1\r\n\r\n")); got != 400*time.Millisecond {
+		t.Fatalf("POST /ip.cgi timeout = %v, want 400ms", got)
+	}
+	nonUpgrade := make([]byte, 1500<<10)
+	copy(nonUpgrade, "POST /port.cgi HTTP/1.1\r\n\r\n")
+	if got := proxyTransferTimeout(nonUpgrade); got != 30*time.Second {
+		t.Fatalf("large non-upgrade POST timeout = %v, want 30s", got)
+	}
+	fwUpgrade := make([]byte, 950<<10)
+	copy(fwUpgrade, "POST /httpupg.cgi?cmd=fw_upgrade HTTP/1.1\r\n\r\n")
+	if got := proxyTransferTimeout(fwUpgrade); got <= 30*time.Second {
+		t.Fatalf("POST /httpupg.cgi timeout = %v, want > 30s", got)
+	}
+}
+
+func TestReadAndNormalizeDuplicateAndInvalidContentLength(t *testing.T) {
+	swIP := netip.MustParseAddr("10.10.1.34")
+
+	t.Run("conflicting_duplicate_content_length", func(t *testing.T) {
+		raw := "POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello"
+		if _, err := readAndNormalizeHTTPRequest(strings.NewReader(raw), swIP); !errors.Is(err, errInvalidRequest) {
+			t.Fatalf("err = %v, want %v", err, errInvalidRequest)
+		}
+	})
+
+	t.Run("negative_and_non_numeric_content_length", func(t *testing.T) {
+		for _, cl := range []string{"-1", "abc", "5, 5"} {
+			raw := fmt.Sprintf("POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %s\r\n\r\n", cl)
+			if _, err := readAndNormalizeHTTPRequest(strings.NewReader(raw), swIP); !errors.Is(err, errInvalidRequest) {
+				t.Fatalf("Content-Length %q: err = %v, want %v", cl, err, errInvalidRequest)
+			}
+		}
+	})
+
+	t.Run("identical_duplicate_content_length_deduplicated", func(t *testing.T) {
+		raw := "POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
+		got, err := readAndNormalizeHTTPRequest(strings.NewReader(raw), swIP)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if n := bytes.Count(got, []byte("Content-Length:")); n != 1 {
+			t.Fatalf("Content-Length count = %d, want 1:\n%s", n, got)
+		}
+		if !bytes.HasSuffix(got, []byte("\r\n\r\nhello")) {
+			t.Fatalf("missing body:\n%s", got)
+		}
+	})
+
+	t.Run("proxy_returns_400_on_conflicting_content_length", func(t *testing.T) {
+		soc := newSyntheticSoC(t)
+		b, err := NewBridge(soc, frontChip(t, soc, 1))
+		if err != nil {
+			t.Fatalf("NewBridge: %v", err)
+		}
+		t.Cleanup(b.Close)
+
+		ln, err := b.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
+		if err != nil {
+			t.Fatalf("StartTCPProxy: %v", err)
+		}
+
+		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+		req := "POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello"
+		if _, err := io.WriteString(conn, req); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusBadRequest || !resp.Close {
+			t.Fatalf("got status=%d close=%v, want 400 close=true", resp.StatusCode, resp.Close)
+		}
+		if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF after 400 response, got err=%v", err)
+		}
+	})
 }

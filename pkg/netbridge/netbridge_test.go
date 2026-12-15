@@ -1,8 +1,12 @@
 package netbridge
 
 import (
+	"bytes"
+	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -394,4 +398,90 @@ func TestRebootCGIRecoversCleanly(t *testing.T) {
 		t.Fatalf("NIC TXResyncs = %d across reboot, want 0", resyncs)
 	}
 	checkMacFwdTable(t, newWebClient(t, bridge, bridge.SwitchIP().String()), bridge.HostMAC())
+}
+
+func TestWebUIFirmwareUpgrade(t *testing.T) {
+	if testing.Short() {
+		t.Skip("boots firmware")
+	}
+	const hrrf191 = "../../firmwares/HRRF_V1.9.1_ZX-SWTGW218AS_0425.bin"
+	testfw.Require(t, swtg118)
+	testfw.Require(t, hrrf191)
+
+	uploadBytes, err := os.ReadFile(hrrf191)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", hrrf191, err)
+	}
+	if len(uploadBytes) < 900<<10 {
+		t.Fatalf("unexpectedly small upload fixture: %d bytes", len(uploadBytes))
+	}
+
+	soc, _, bridge := bootBridge(t, swtg118)
+	runCPUs(t, soc)
+
+	ln, err := bridge.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
+	if err != nil {
+		t.Fatalf("StartTCPProxy: %v", err)
+	}
+
+	tr := &http.Transport{DisableKeepAlives: false}
+	defer tr.CloseIdleConnections()
+	w := newRawWebClient(t, "http://"+ln.Addr().String(), tr)
+	w.c.Timeout = max(2*time.Minute, 6*httpClientTimeout)
+	w.login()
+
+	origHdr := bytes.Clone(soc.FlashBytes()[0x1D000:0x1D014])
+
+	// Enter the loader's HTTP firmware upgrade mode via POST /fwug.cgi.
+	w.post("/fwug.cgi", "cmd=enter_loader")
+
+	waitFor(t, max(30*time.Second, httpClientTimeout), "loader /httpug.cgi ready", func() bool {
+		status, body, err := w.fetch(http.MethodGet, "/httpug.cgi", "")
+		return err == nil && status == http.StatusOK && strings.Contains(body, "/httpupg.cgi?cmd=fw_upgrade")
+	})
+
+	var payload bytes.Buffer
+	mw := multipart.NewWriter(&payload)
+	if err := mw.SetBoundary("----rtl51fwupg"); err != nil {
+		t.Fatalf("SetBoundary: %v", err)
+	}
+	part, err := mw.CreateFormFile("file", "upgrade.bin")
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	if _, err := part.Write(uploadBytes); err != nil {
+		t.Fatalf("Write multipart payload: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("Close multipart writer: %v", err)
+	}
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, w.base+"/httpupg.cgi?cmd=fw_upgrade", &payload)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Cookie", w.cookie)
+
+	resp, err := w.c.Do(req)
+	if err != nil {
+		t.Fatalf("POST /httpupg.cgi?cmd=fw_upgrade: %v", err)
+	}
+	respBytes, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("ReadAll upload response: %v", err)
+	}
+	respBody := string(respBytes)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(respBody, "Upgrade Successfully") {
+		t.Fatalf("unexpected upgrade response: status=%d\n%s", resp.StatusCode, respBody)
+	}
+
+	gotHdr := soc.FlashBytes()[0x1D000:0x1D014]
+	if bytes.Equal(gotHdr, origHdr) {
+		t.Fatalf("flash runtime header at 0x1D000 did not change after upload")
+	}
+	if !bytes.Equal(gotHdr, uploadBytes[:20]) {
+		t.Fatalf("flash runtime header at 0x1D000 = %x, want %x", gotHdr, uploadBytes[:20])
+	}
 }
