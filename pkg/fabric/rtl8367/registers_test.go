@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
@@ -452,8 +453,7 @@ func TestUnsupportedReporting(t *testing.T) {
 		t.Fatalf("unexpected unsupported events for default-disabled writes: %+v", tracker.Snapshot())
 	}
 
-	// Positive checks: active mirror, QoS, storm, ingress/egress rate limits, and IGMPActionASIC.
-	a.WriteReg16(0x09DA, 0x0001)
+	// Positive checks: active QoS, storm, ingress/egress rate limits, and IGMPActionASIC.
 	a.WriteReg16(0x0302, 0x0F0F)
 	a.WriteReg16(0x0900, 0x0044)
 	a.WriteReg16(0x1410, 0x0010)
@@ -470,7 +470,6 @@ func TestUnsupportedReporting(t *testing.T) {
 		got[ev.Subsystem+":"+ev.Key] = true
 	}
 	for _, want := range []string{
-		"rtl8367-mirror:mirror-ctrl",
 		"rtl8367-qos:qos-0x0302",
 		"rtl8367-qos:qos-0x0900",
 		"rtl8367-storm:storm-0x1410",
@@ -605,5 +604,96 @@ func TestRTL8367SSiliconDefaultsIPMCAndLUT(t *testing.T) {
 	}
 	if got := a.ReadMIB32(0, 80); got != 2 {
 		t.Fatalf("MIB word 80 (dot1dTpPortInDiscards) = %d, want 2", got)
+	}
+}
+
+func TestMirroringSwitchMACAndRTCT(t *testing.T) {
+	a := NewASIC(ChipIDRTL8367C)
+	a.SetPortAttached(0, true)
+	a.SetPortAttached(1, true)
+	a.SetPortAttached(4, true)
+	sw := NewSwitch(a)
+
+	// 1. SwitchMAC sync via 0x1209..0x120B + CPU-bound mirror exclusion.
+	a.WriteReg16(regmap.RTL8367RegSwitchMAC0, 0x5E05)
+	a.WriteReg16(regmap.RTL8367RegSwitchMAC1, 0x6710)
+	a.WriteReg16(regmap.RTL8367RegSwitchMAC2, 0x0683)
+	a.WriteReg16(regmap.RTL8367RegMirrorSrcMask, 1<<0)
+	a.WriteReg16(regmap.RTL8367RegMirrorCtrl, (4<<4)|0x0200) // RX mirror port 0 -> port 4
+
+	cpuFrame := make([]byte, 64)
+	copy(cpuFrame[0:6], []byte{0x06, 0x83, 0x67, 0x10, 0x5E, 0x05})
+	copy(cpuFrame[6:12], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01})
+	cpuFrame[12], cpuFrame[13] = 0x08, 0x00
+	out := sw.Ingress(0, cpuFrame)
+	if len(out) != 1 || out[0].Port != sw.cpuPort {
+		t.Fatalf("CPU-bound frame should trap to CPU without mirror, got %+v", out)
+	}
+
+	// 2. Port-to-port RX mirror: port 0 -> port 1 mirrors to port 4.
+	learnP1 := make([]byte, 64)
+	copy(learnP1[0:6], []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF})
+	copy(learnP1[6:12], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x11})
+	learnP1[12], learnP1[13] = 0x08, 0x00
+	sw.Ingress(1, learnP1)
+
+	p2p := make([]byte, 64)
+	copy(p2p[0:6], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x11})
+	copy(p2p[6:12], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01})
+	p2p[12], p2p[13] = 0x08, 0x00
+	out = sw.Ingress(0, p2p)
+	var hitP1, hitMirror bool
+	for _, eg := range out {
+		if eg.Port == 1 {
+			hitP1 = true
+		}
+		if eg.Port == 4 {
+			hitMirror = true
+		}
+	}
+	if !hitP1 || !hitMirror {
+		t.Fatalf("RX mirror: expected forward to port 1 + mirror to port 4, got %+v", out)
+	}
+
+	// 3. Port-to-port TX mirror: monitor TX on port 1 -> mirror to port 4.
+	a.WriteReg16(regmap.RTL8367RegMirrorSrcMask, 1<<1)
+	a.WriteReg16(regmap.RTL8367RegMirrorCtrl, (4<<4)|0x0400) // TX mirror port 1 -> port 4
+	out = sw.Ingress(0, p2p)
+	hitP1, hitMirror = false, false
+	for _, eg := range out {
+		if eg.Port == 1 {
+			hitP1 = true
+		}
+		if eg.Port == 4 {
+			hitMirror = true
+		}
+	}
+	if !hitP1 || !hitMirror {
+		t.Fatalf("TX mirror: expected forward to port 1 + mirror to port 4, got %+v", out)
+	}
+
+	// 4. Hardware GPHY RTCT cable test: attached port 0 = OK (0x60/0), detached port 2 = Open (0x48/0x21).
+	a.writePHYOCP(0, OCPRTCTCtrl, 0x00F1)
+	if a.readPHYOCP(0, OCPRTCTCtrl)&0x8000 == 0 {
+		t.Fatalf("RTCT_CTRL done bit 15 not set on port 0")
+	}
+	for pair := range uint16(4) {
+		a.writePHYOCP(0, OCPRTCTSRAMAddr, 0x802A+pair*4)
+		if st := a.readPHYOCP(0, OCPRTCTSRAMData); st != 0x0060 {
+			t.Fatalf("attached port 0 pair %d status = 0x%04X, want 0x0060", pair, st)
+		}
+		a.writePHYOCP(0, OCPRTCTSRAMAddr, 0x802C+pair*4)
+		if ln := a.readPHYOCP(0, OCPRTCTSRAMData); ln != 0x0000 {
+			t.Fatalf("attached port 0 pair %d len = 0x%04X, want 0x0000", pair, ln)
+		}
+	}
+	a.writePHYOCP(2, OCPRTCTCtrl, 0x00F1)
+	a.writePHYOCP(2, OCPRTCTSRAMAddr, 0x802A)
+	if st := a.readPHYOCP(2, OCPRTCTSRAMData); st != 0x0048 {
+		t.Fatalf("detached port 2 pair A status = 0x%04X, want 0x0048", st)
+	}
+	a.writePHYOCP(2, OCPRTCTSRAMAddr, 0x802C)
+	if ln := a.readPHYOCP(2, OCPRTCTSRAMData); ln != 0x0021 {
+		t.Fatalf("detached port 2 pair A len = 0x%04X, want 0x0021", ln)
 	}
 }

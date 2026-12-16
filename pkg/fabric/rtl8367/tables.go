@@ -166,11 +166,48 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 		s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionDrop, "rldp-probe", "", 0, nil)
 		return nil
 	}
+	if mac, ok := s.asic.SwitchMAC(); ok {
+		s.MAC = mac
+	}
 	out := s.ingressForward(srcPort, raw, &f)
+	out = s.appendMirror(srcPort, raw, out)
 	if len(out) == 0 {
 		s.asic.CountInDiscard(srcPort)
 	}
 	return out
+}
+
+func (s *Switch) appendMirror(srcPort uint8, raw []byte, out []soc.Egress) []soc.Egress {
+	dstPort, rxMask, txMask := s.asic.MirrorConfig()
+	if (rxMask | txMask) == 0 {
+		return out
+	}
+	if !s.asic.isValidFrontPort(dstPort) || (s.asic.AdminEnabledMask()>>dstPort)&1 == 0 {
+		return out
+	}
+	// Physical RTL8367S silicon does not mirror frames trapped or destined solely to the CPU port.
+	if len(out) == 1 && out[0].Port == s.cpuPort {
+		return out
+	}
+	matched := (rxMask>>srcPort)&1 != 0
+	if !matched && txMask != 0 {
+		for _, eg := range out {
+			if eg.Port < 16 && (txMask>>eg.Port)&1 != 0 {
+				matched = true
+				break
+			}
+		}
+	}
+	if !matched || dstPort == srcPort {
+		return out
+	}
+	for _, eg := range out {
+		if eg.Port == dstPort {
+			return out
+		}
+	}
+	s.asic.CountTX(dstPort, raw)
+	return append(out, soc.Egress{Port: dstPort, SrcPort: srcPort, Frame: bytes.Clone(raw)})
 }
 
 func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []soc.Egress {

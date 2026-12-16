@@ -47,7 +47,7 @@ var specRTL8367 = Spec{
 		FeatureDynamicClock:  {Status: StatusSupported, Notes: "RegDW8051Rdy (0x1336) strap divider"},
 		FeaturePortLinkIRQ:   {Status: StatusUnsupported, Notes: "Switchcore port/link IRQ unmodeled"},
 		FeatureNICDMA:        {Status: StatusSupported, Notes: "0x1800 RX / 0x1000 TX rings, BE length desc, 0x8899 v4 tags, csum offload, EX1"},
-		FeaturePHYMDIO:       {Status: StatusSupported, Notes: "Direct (0x2000..0x2FFF) & indirect (0x1D15, 0x1F00..0x1F04) GPHY OCP, BMCR/BMSR/ANAR/GBCR, pause, patch_ready"},
+		FeaturePHYMDIO:       {Status: StatusSupported, Notes: "Direct (0x2000..0x2FFF) & indirect (0x1D15, 0x1F00..0x1F04) GPHY OCP, BMCR/BMSR/ANAR/GBCR, pause, patch_ready, RTCT (0xA422/0xA436/0xA438)"},
 		FeatureSoftReset:     {Status: StatusSupported, Notes: "RegChipReset (0x1322) chip, switchcore, and DW8051 resets"},
 		FeatureMIB:           {Status: StatusSupported, Notes: "Per-port 0x7C-word MIB SRAM via 0x1000..0x1005"},
 		FeatureVLAN:          {Status: StatusSupported, Notes: "Indirect 4K CVLAN (0x0500 type 3), 32 Member Config/PVID, AFT, ingress filter, egress tag modes, CPU KEEP"},

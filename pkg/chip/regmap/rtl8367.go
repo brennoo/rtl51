@@ -58,7 +58,12 @@ const (
 	RTL8367RegMIBAddress             uint16 = 0x1004
 	RTL8367RegMIBCtrl0               uint16 = 0x1005
 	RTL8367RegSWC0                   uint16 = 0x1200
+	RTL8367RegSwitchMAC0             uint16 = 0x1209
+	RTL8367RegSwitchMAC1             uint16 = 0x120A
+	RTL8367RegSwitchMAC2             uint16 = 0x120B
 	RTL8367RegCPUCtrl                uint16 = 0x121A
+	RTL8367RegMirrorCtrl             uint16 = 0x121C
+	RTL8367RegMirrorSrcMask          uint16 = 0x12FB
 	RTL8367RegChipID                 uint16 = 0x1300
 	RTL8367RegChipVer                uint16 = 0x1301
 	RTL8367RegChipReset              uint16 = 0x1322
@@ -239,13 +244,16 @@ const (
 	RTL8367IndrectAccessPHYNumMask uint16 = 0x00E0
 	RTL8367IndrectAccessOCP5_1Mask uint16 = 0x001F
 
-	RTL8367OCPMIIBMCR   uint16 = 0xA400
-	RTL8367OCPMIIBMSR   uint16 = 0xA402
-	RTL8367OCPMIIPHYID1 uint16 = 0xA404
-	RTL8367OCPMIIPHYID2 uint16 = 0xA406
-	RTL8367OCPMIIANAR   uint16 = 0xA408
-	RTL8367OCPMIIGBCR   uint16 = 0xA412
-	RTL8367OCPPHYStatus uint16 = 0xA420
+	RTL8367OCPMIIBMCR      uint16 = 0xA400
+	RTL8367OCPMIIBMSR      uint16 = 0xA402
+	RTL8367OCPMIIPHYID1    uint16 = 0xA404
+	RTL8367OCPMIIPHYID2    uint16 = 0xA406
+	RTL8367OCPMIIANAR      uint16 = 0xA408
+	RTL8367OCPMIIGBCR      uint16 = 0xA412
+	RTL8367OCPPHYStatus    uint16 = 0xA420
+	RTL8367OCPRTCTCtrl     uint16 = 0xA422
+	RTL8367OCPRTCTSRAMAddr uint16 = 0xA436
+	RTL8367OCPRTCTSRAMData uint16 = 0xA438
 
 	RTL8367OCPPatchStatus   uint16 = 0xB800
 	RTL8367OCPPatchReadyBit uint16 = 1 << 6
