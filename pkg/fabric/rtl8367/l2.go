@@ -106,7 +106,7 @@ func l2EntryAge(rec [6]uint16) uint8 {
 }
 
 func l2EntryStatic(rec [6]uint16) bool {
-	return rec[4]&L2Word4StaticBit != 0
+	return rec[4]&L2Word4StaticBit != 0 || rec[5]&L2Word5NoSALearnBit != 0
 }
 
 func l2EntrySABlock(rec [6]uint16) bool {
@@ -386,6 +386,9 @@ func (a *ASIC) handleL2TableAccess(ctrl uint16) {
 		rec := a.L2Table[idx]
 		for i := range uint16(6) {
 			a.Regs[RegTableReadData0+i] = rec[i]
+		}
+		if a.chipID == ChipIDRTL8367C {
+			a.Regs[RegTableReadData0+5] |= L2Word5ValidBit
 		}
 		a.Regs[RegTableAccessStatus] = encodeTableStatus(idx, true)
 	}

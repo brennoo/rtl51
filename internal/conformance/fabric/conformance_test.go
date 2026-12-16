@@ -149,6 +149,9 @@ func configureRTL8367VLAN(f fabric.Fabric, vid, mbr, untag uint16) {
 func setRTL8367PortVLAN(f fabric.Fabric, port uint8, pvid uint16, aft fabric.AcceptFrameType, ingressFilter bool) {
 	a := f.(*rtl8367.Fabric).ASIC
 	a.WriteReg16(rtl8367.RegVLANCtrl, rtl8367.VLANCtrlEnableBit)
+	// Clear PORTn_MISC_CFG[5:4] from the RTL8367S power-on RealKeepFormat default (3) to table-based 802.1Q (0).
+	miscReg := rtl8367.RegPort0MiscCfg + (uint16(port) << 5)
+	a.WriteReg16(miscReg, a.ReadReg16(miscReg)&^rtl8367.PortMiscCfgEgressModeMask)
 	mcIdx := uint16(port)
 	a.WriteReg16(rtl8367.RegVLANMemberCfgBase+4*mcIdx+3, pvid&0x0FFF)
 	pvidReg := rtl8367.RegVLANPVIDCtrl0 + uint16(port>>1)
@@ -588,6 +591,9 @@ func TestFabricConformance(t *testing.T) {
 				if err != nil {
 					t.Fatalf("rtl8367.NewFabric: %v", err)
 				}
+				// Conformance PortAdminDisableAndLinkSpeed verifies dst-admin-disabled without link-down auto-flush.
+				a := f.(*rtl8367.Fabric).ASIC
+				a.WriteReg16(rtl8367.RegLUTCfg, a.ReadReg16(rtl8367.RegLUTCfg)&^rtl8367.LUTCfgLinkDownAgeoutBit)
 				return f
 			},
 			SetPortAdmin:        setRTL8367PortAdmin,

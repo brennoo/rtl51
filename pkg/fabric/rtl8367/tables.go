@@ -305,6 +305,10 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 			s.emitFloodExplain(srcPort, false, &f, vid, trapReason, floodMask, out)
 			return out
 		}
+		if !s.asic.IPMCAllowed(srcPort, &f, da) {
+			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "ipmc-port-disabled", "", 0, nil)
+			return nil
+		}
 		if mbr, found := s.lookupMulticast(&f, da, vid, fid, ivl); found {
 			var out []soc.Egress
 			if cpuAllowed && (mbr>>s.cpuPort)&1 != 0 {

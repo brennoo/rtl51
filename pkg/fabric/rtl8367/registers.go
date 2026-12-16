@@ -14,9 +14,10 @@ var _ soc.RegBackend16 = (*ASIC)(nil)
 
 // Silicon chip identifiers and versions for the RTL8367C / RTL8370B family.
 const (
-	ChipIDRTL8367C uint16 = chip.IDRTL8367C // 5 UTP ports (0..4), CPU port 7
-	ChipIDRTL8370B uint16 = chip.IDRTL8370B // 8 UTP ports (0..7), CPU port 10
-	ChipVerDefault uint16 = chip.ChipVerRTL8367Default
+	ChipIDRTL8367C  uint16 = chip.IDRTL8367C // 5 UTP ports (0..4), CPU port 7
+	ChipIDRTL8370B  uint16 = chip.IDRTL8370B // 8 UTP ports (0..7), CPU port 10
+	ChipVerDefault  uint16 = chip.ChipVerRTL8367Default
+	ChipVerRTL8367S uint16 = regmap.RTL8367ChipVerS
 )
 
 func modelForChip(chipID uint16) chip.ModelSpec {
@@ -119,6 +120,7 @@ const (
 	RegNICSTXCURPKTRL         = regmap.RTL8367RegNICSTXCURPKTRL
 	RegNICSTXCURPKTRH         = regmap.RTL8367RegNICSTXCURPKTRH
 	RegIGMPPort0Ctrl          = regmap.RTL8367RegIGMPPort0Ctrl
+	RegIGMPMLDCfg3            = regmap.RTL8367RegIGMPMLDCfg3
 	RegIGMPExtPort0Ctrl       = regmap.RTL8367RegIGMPExtPort0Ctrl
 	RegGPHYOCPMSB0            = regmap.RTL8367RegGPHYOCPMSB0 // CPU_OCPADR[15:10] in bits [11:6]
 	RegGPIOIn0                = regmap.RTL8367RegGPIOIn0     // GPIO input pins 0..15 (active-low reset button pulled high)
@@ -181,18 +183,20 @@ const (
 	TableStatusBusyBit     = regmap.RTL8367TableStatusBusyBit
 	TableStatusAddr11Bit   = regmap.RTL8367TableStatusAddr11Bit
 
-	L2Word3L3LookupBit = regmap.RTL8367L2Word3L3LookupBit
-	L2Word3IVLBit      = regmap.RTL8367L2Word3IVLBit
-	L2Word3SPA3Bit     = regmap.RTL8367L2Word3SPA3Bit
-	L2Word4FIDShift    = regmap.RTL8367L2Word4FIDShift
-	L2Word4FIDMask     = regmap.RTL8367L2Word4FIDMask
-	L2Word4SPALowShift = regmap.RTL8367L2Word4SPALowShift
-	L2Word4SPALowMask  = regmap.RTL8367L2Word4SPALowMask
-	L2Word4AgeShift    = regmap.RTL8367L2Word4AgeShift
-	L2Word4AgeMask     = regmap.RTL8367L2Word4AgeMask
-	L2Word4StaticBit   = regmap.RTL8367L2Word4StaticBit
-	L2Word4SABlockBit  = regmap.RTL8367L2Word4SABlockBit
-	L2Word5DABlockBit  = regmap.RTL8367L2Word5DABlockBit
+	L2Word3L3LookupBit  = regmap.RTL8367L2Word3L3LookupBit
+	L2Word3IVLBit       = regmap.RTL8367L2Word3IVLBit
+	L2Word3SPA3Bit      = regmap.RTL8367L2Word3SPA3Bit
+	L2Word4FIDShift     = regmap.RTL8367L2Word4FIDShift
+	L2Word4FIDMask      = regmap.RTL8367L2Word4FIDMask
+	L2Word4SPALowShift  = regmap.RTL8367L2Word4SPALowShift
+	L2Word4SPALowMask   = regmap.RTL8367L2Word4SPALowMask
+	L2Word4AgeShift     = regmap.RTL8367L2Word4AgeShift
+	L2Word4AgeMask      = regmap.RTL8367L2Word4AgeMask
+	L2Word4StaticBit    = regmap.RTL8367L2Word4StaticBit
+	L2Word4SABlockBit   = regmap.RTL8367L2Word4SABlockBit
+	L2Word5DABlockBit   = regmap.RTL8367L2Word5DABlockBit
+	L2Word5NoSALearnBit = regmap.RTL8367L2Word5NoSALearnBit
+	L2Word5ValidBit     = regmap.RTL8367L2Word5ValidBit
 
 	PortSecurityLearnOverActShift = regmap.RTL8367PortSecurityLearnOverActShift
 	PortSecurityLearnOverActMask  = regmap.RTL8367PortSecurityLearnOverActMask
@@ -226,6 +230,8 @@ const (
 	ethFCSLen     = 4
 
 	MIBOffIfInOctets              = 0  // 4 words (64-bit)
+	MIBOffFCSErrors               = 4  // 2 words (32-bit)
+	MIBOffSymbolErrors            = 6  // 2 words (32-bit)
 	MIBOffIfInUcastPkts           = 16 // 2 words (32-bit)
 	MIBOffEtherStatsDropEvents    = 18 // 2 words (32-bit)
 	MIBOffIfInMulticastPkts       = 20 // 2 words (32-bit)
@@ -238,8 +244,8 @@ const (
 	MIBOffEtherStatsPkts512to1023 = 56 // 2 words (32-bit)
 	MIBOffEtherStatsPkts1024toMax = 58 // 2 words (32-bit)
 	MIBOffIfOutOctets             = 60 // 4 words (64-bit)
-	MIBOffIfOutDiscards           = 74 // 2 words (32-bit)
-	MIBOffDot1dTpPortInDiscards   = 78 // 2 words (32-bit)
+	MIBOffIfOutDiscards           = 78 // 2 words (32-bit)
+	MIBOffDot1dTpPortInDiscards   = 80 // 2 words (32-bit)
 	MIBOffIfOutUcastPkts          = 82 // 2 words (32-bit)
 	MIBOffIfOutMulticastPkts      = 84 // 2 words (32-bit)
 	MIBOffIfOutBroadcastPkts      = 86 // 2 words (32-bit)
@@ -470,6 +476,23 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegRLDPTxPortMask] = RLDPTxMaskDefault
 
 	a.Regs[RegPort0Status+uint16(a.cpuPort)] = PortStatusSpeed1000M | PortStatusDuplexBit | PortStatusLinkBit
+	for p := range uint16(maxFrontPorts) {
+		a.Regs[regmap.RTL8367RegRateIngressBase+(p<<5)] = 0xFFFF
+		a.Regs[regmap.RTL8367RegRateIngressBase+(p<<5)+1] = 0x0001
+		a.Regs[regmap.RTL8367RegRateEgressBase+(p<<1)] = 0xFFFF
+		a.Regs[regmap.RTL8367RegRateEgressBase+(p<<1)+1] = 0x0001
+	}
+	if a.chipID == ChipIDRTL8367C {
+		// Power-on defaults probed on physical RTL8367S silicon (0x6367 rev 0x00A0).
+		for p := range uint16(8) {
+			a.Regs[RegPort0MiscCfg+(p<<5)] = regmap.RTL8367PortMiscCfgSDefault
+			a.Regs[RegIGMPPort0Ctrl+p] = regmap.RTL8367IGMPPortCtrlSDefault
+		}
+		a.Regs[RegIGMPMLDCfg3] = regmap.RTL8367IGMPMLDCfg3Default
+		a.Regs[regmap.RTL8367RegSWC0] = regmap.RTL8367SWC0SDefault
+		a.Regs[RegLUTCfg] = regmap.RTL8367LUTCfgSDefault
+		a.Regs[regmap.RTL8367RegMirrorCtrl] = regmap.RTL8367MirrorCtrl2SDefault
+	}
 	a.bmsrLinkLatchedLow = 0xFF
 
 	for phy := range uint8(maxFrontPorts) {
@@ -501,6 +524,9 @@ func (a *ASIC) ReadReg16(reg uint16) uint16 {
 		}
 	case RegChipVer:
 		if a.Regs[RegMagicID] == MagicIDUnlock {
+			if a.chipID == ChipIDRTL8367C {
+				return ChipVerRTL8367S
+			}
 			return ChipVerDefault
 		}
 	case RegIndrectAccessStatus, RegMIBCtrl0:

@@ -57,6 +57,7 @@ const (
 	RTL8367RegMIBCounter3            uint16 = 0x1003
 	RTL8367RegMIBAddress             uint16 = 0x1004
 	RTL8367RegMIBCtrl0               uint16 = 0x1005
+	RTL8367RegSWC0                   uint16 = 0x1200
 	RTL8367RegCPUCtrl                uint16 = 0x121A
 	RTL8367RegChipID                 uint16 = 0x1300
 	RTL8367RegChipVer                uint16 = 0x1301
@@ -89,6 +90,7 @@ const (
 	RTL8367RegNICSTXCURPKTRL         uint16 = 0x1A56
 	RTL8367RegNICSTXCURPKTRH         uint16 = 0x1A57
 	RTL8367RegIGMPPort0Ctrl          uint16 = 0x1C05
+	RTL8367RegIGMPMLDCfg3            uint16 = 0x1C15
 	RTL8367RegIGMPExtPort0Ctrl       uint16 = 0x1CB0
 	RTL8367RegGPHYOCPMSB0            uint16 = 0x1D15
 	RTL8367RegGPIOIn0                uint16 = 0x1D19
@@ -106,10 +108,18 @@ const (
 const (
 	RTL8367PortMiscCfgEgressModeShift        = 4
 	RTL8367PortMiscCfgEgressModeMask  uint16 = 0x0030
+	RTL8367PortMiscCfgSDefault        uint16 = 0x48B0
 	RTL8367EgressTagOriginal          uint8  = 0
 	RTL8367EgressTagKeepFormat        uint8  = 1
 	RTL8367EgressTagPriority          uint8  = 2
 	RTL8367EgressTagRealKeepFormat    uint8  = 3
+	RTL8367IGMPPortCtrlSDefault       uint16 = 0x7C00
+	RTL8367IGMPPortCtrlIPMCEnBit      uint16 = 1 << 10
+	RTL8367IGMPMLDCfg3Default         uint16 = 0x0024
+	RTL8367SWC0SDefault               uint16 = 0x7FCB
+	RTL8367LUTCfgSDefault             uint16 = 0x020E
+	RTL8367MirrorCtrl2SDefault        uint16 = 0x0013
+	RTL8367ChipVerS                   uint16 = 0x00A0
 
 	RTL8367TableCmdWrite    uint16 = 1 << 3
 	RTL8367TableTypeMask    uint16 = 0x0007
@@ -139,18 +149,20 @@ const (
 	RTL8367TableStatusBusyBit     uint16 = 1 << 13
 	RTL8367TableStatusAddr11Bit   uint16 = 1 << 14
 
-	RTL8367L2Word3L3LookupBit uint16 = 1 << 12
-	RTL8367L2Word3IVLBit      uint16 = 1 << 13
-	RTL8367L2Word3SPA3Bit     uint16 = 1 << 15
-	RTL8367L2Word4FIDShift           = 3
-	RTL8367L2Word4FIDMask     uint16 = 0x0078
-	RTL8367L2Word4SPALowShift        = 8
-	RTL8367L2Word4SPALowMask  uint16 = 0x0700
-	RTL8367L2Word4AgeShift           = 11
-	RTL8367L2Word4AgeMask     uint16 = 0x3800
-	RTL8367L2Word4StaticBit   uint16 = 1 << 14
-	RTL8367L2Word4SABlockBit  uint16 = 1 << 15
-	RTL8367L2Word5DABlockBit  uint16 = 1 << 0
+	RTL8367L2Word3L3LookupBit  uint16 = 1 << 12
+	RTL8367L2Word3IVLBit       uint16 = 1 << 13
+	RTL8367L2Word3SPA3Bit      uint16 = 1 << 15
+	RTL8367L2Word4FIDShift            = 3
+	RTL8367L2Word4FIDMask      uint16 = 0x0078
+	RTL8367L2Word4SPALowShift         = 8
+	RTL8367L2Word4SPALowMask   uint16 = 0x0700
+	RTL8367L2Word4AgeShift            = 11
+	RTL8367L2Word4AgeMask      uint16 = 0x3800
+	RTL8367L2Word4StaticBit    uint16 = 1 << 14
+	RTL8367L2Word4SABlockBit   uint16 = 1 << 15
+	RTL8367L2Word5DABlockBit   uint16 = 1 << 0
+	RTL8367L2Word5NoSALearnBit uint16 = 1 << 5
+	RTL8367L2Word5ValidBit     uint16 = 1 << 6
 
 	RTL8367PortSecurityLearnOverActShift        = 4
 	RTL8367PortSecurityLearnOverActMask  uint16 = 0x0030

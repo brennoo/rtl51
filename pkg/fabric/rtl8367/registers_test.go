@@ -125,8 +125,12 @@ func TestASICUnlockAndChipIDVia8051(t *testing.T) {
 		if got := binary.BigEndian.Uint16(h.CPU.XDATA[0x0004:]); got != chipID {
 			t.Fatalf("chip 0x%04X: unlocked RegChipID = 0x%04X, want 0x%04X", chipID, got, chipID)
 		}
-		if got := binary.BigEndian.Uint16(h.CPU.XDATA[0x0006:]); got != ChipVerDefault {
-			t.Fatalf("chip 0x%04X: unlocked RegChipVer = 0x%04X, want 0x%04X", chipID, got, ChipVerDefault)
+		wantVer := ChipVerDefault
+		if chipID == ChipIDRTL8367C {
+			wantVer = ChipVerRTL8367S
+		}
+		if got := binary.BigEndian.Uint16(h.CPU.XDATA[0x0006:]); got != wantVer {
+			t.Fatalf("chip 0x%04X: unlocked RegChipVer = 0x%04X, want 0x%04X", chipID, got, wantVer)
 		}
 		if got := binary.BigEndian.Uint16(h.CPU.XDATA[0x0008:]); got != MagicIDUnlock {
 			t.Fatalf("chip 0x%04X: post-read write staging = 0x%04X, want 0x%04X", chipID, got, MagicIDUnlock)
@@ -476,5 +480,107 @@ func TestUnsupportedReporting(t *testing.T) {
 		if !got[want] {
 			t.Fatalf("missing unsupported event %q; snapshot=%+v", want, tracker.Snapshot())
 		}
+	}
+}
+
+func TestRTL8367SSiliconDefaultsIPMCAndLUT(t *testing.T) {
+	a := NewASIC(ChipIDRTL8367C)
+	a.SetPortAttached(0, true)
+	a.SetPortAttached(1, true)
+	sw := NewSwitch(a)
+
+	// 1. Unlocked ChipVer and power-on defaults probed on physical RTL8367S silicon.
+	a.WriteReg16(RegMagicID, MagicIDUnlock)
+	if got := a.ReadReg16(RegChipVer); got != ChipVerRTL8367S {
+		t.Fatalf("CHIP_VER = 0x%04X, want 0x%04X", got, ChipVerRTL8367S)
+	}
+	if got := a.ReadReg16(RegPort0MiscCfg); got != 0x48B0 {
+		t.Fatalf("PORT0_MISC_CFG default = 0x%04X, want 0x48B0", got)
+	}
+	if got := a.ReadReg16(RegIGMPPort0Ctrl); got != 0x7C00 {
+		t.Fatalf("IGMP_PORT0_CONTROL default = 0x%04X, want 0x7C00", got)
+	}
+	if got := a.ReadReg16(RegIGMPMLDCfg3); got != 0x0024 {
+		t.Fatalf("IGMP_MLD_CFG3 default = 0x%04X, want 0x0024", got)
+	}
+	if got := a.ReadReg16(RegLUTCfg); got != 0x020E {
+		t.Fatalf("LUT_CFG default = 0x%04X, want 0x020E", got)
+	}
+	if got := a.ReadReg16(0x000F); got != 0xFFFF {
+		t.Fatalf("ingress rate default = 0x%04X, want 0xFFFF", got)
+	}
+	if got := a.ReadReg16(0x038C); got != 0xFFFF {
+		t.Fatalf("egress rate default = 0x%04X, want 0xFFFF", got)
+	}
+
+	// 2. IPMC bit 10 gating: clearing bit 10 drops 239.1.2.3 while bypassing 224.0.0.251 (mDNS).
+	mcData := make([]byte, 64)
+	copy(mcData[0:6], []byte{0x01, 0x00, 0x5E, 0x01, 0x02, 0x03})
+	copy(mcData[6:12], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01})
+	mcData[12], mcData[13] = 0x08, 0x00
+	mcData[14] = 0x45
+	copy(mcData[30:34], []byte{239, 1, 2, 3})
+
+	mdns := make([]byte, 64)
+	copy(mdns[0:6], []byte{0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB})
+	copy(mdns[6:12], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01})
+	mdns[12], mdns[13] = 0x08, 0x00
+	mdns[14] = 0x45
+	copy(mdns[30:34], []byte{224, 0, 0, 251})
+
+	if out := sw.Ingress(0, mcData); len(out) == 0 {
+		t.Fatalf("239.1.2.3 should flood with default 0x7C00")
+	}
+	a.WriteReg16(RegIGMPPort0Ctrl, 0x0055) // clobbers bits [14:10]
+	if out := sw.Ingress(0, mcData); len(out) != 0 {
+		t.Fatalf("239.1.2.3 should drop when 0x1C05 bit 10 is cleared, got %+v", out)
+	}
+	if out := sw.Ingress(0, mdns); len(out) == 0 {
+		t.Fatalf("224.0.0.251 should bypass via 0x1C15 bit 2 even with 0x1C05=0x0055")
+	}
+	a.WriteReg16(RegIGMPPort0Ctrl, 0x7D55)
+	if out := sw.Ingress(0, mcData); len(out) == 0 {
+		t.Fatalf("239.1.2.3 should flood again with 0x1C05=0x7D55")
+	}
+
+	// 3. L2 LUT w[5] bit 5 (nosalearn) protects an entry from SA overwrite and dynamic flush,
+	//    and LUT reads on RTL8367C/S set hardware valid bit 6 (0x0040) in w[5].
+	mac := [6]byte{0x02, 0x83, 0x67, 0x00, 0x00, 0x07}
+	rec := EncodeL2Unicast(mac, 1, 0, true, 7, false, 3)
+	rec[5] = L2Word5NoSALearnBit
+	for i := range uint16(6) {
+		a.WriteReg16(RegTableWriteData0+i, rec[i])
+	}
+	a.WriteReg16(RegTableAccessCtrl, TableCmdWrite|TableTypeL2)
+
+	spoof := make([]byte, 64)
+	copy(spoof[0:6], []byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x0E})
+	copy(spoof[6:12], mac[:])
+	spoof[12], spoof[13] = 0x88, 0xCC
+	sw.Ingress(0, spoof)
+
+	// Dynamic-only flush on all ports must keep w[5].nosalearn intact.
+	a.WriteReg16(RegL2FlushCtrl1, 0)
+	a.WriteReg16(RegL2FlushCtrl2, 0x00FF)
+
+	gotRec, ok := a.LookupL2Unicast(mac, 1, 0, true)
+	if !ok || l2EntryPort(gotRec) != 7 {
+		t.Fatalf("nosalearn MAC moved or flushed (ok=%v, port=%d), want CPU port 7", ok, l2EntryPort(gotRec))
+	}
+	a.WriteReg16(RegTableAccessAddr, 0)
+	a.WriteReg16(RegTableAccessCtrl, TableTypeL2|(uint16(LUTReadMethodNextL2UC)<<TableAccessMethodShift))
+	if w5 := a.ReadReg16(RegTableReadData0 + 5); w5&(L2Word5NoSALearnBit|L2Word5ValidBit) != (L2Word5NoSALearnBit | L2Word5ValidBit) {
+		t.Fatalf("LUT read w[5] = 0x%04X, want bits 5+6 (0x0060) set", w5)
+	}
+
+	// 4. Corrected MIB discard word offsets: ifOutDiscards=78, dot1dTpPortInDiscards=80.
+	//    Step 2 already dropped 1 IPMC frame on port 0, incrementing dot1dTpPortInDiscards to 1.
+	a.CountTXDrop(0)
+	a.CountInDiscard(0)
+	if got := a.ReadMIB32(0, 78); got != 1 {
+		t.Fatalf("MIB word 78 (ifOutDiscards) = %d, want 1", got)
+	}
+	if got := a.ReadMIB32(0, 80); got != 2 {
+		t.Fatalf("MIB word 80 (dot1dTpPortInDiscards) = %d, want 2", got)
 	}
 }
