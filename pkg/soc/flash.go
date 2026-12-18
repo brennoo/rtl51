@@ -33,14 +33,20 @@ const (
 	SPICmdWriteStatus  byte = 0x01
 	SPICmdPageProgram  byte = 0x02
 	SPICmdReadData     byte = 0x03
+	SPICmdWriteDisable byte = 0x04
 	SPICmdReadStatus   byte = 0x05
 	SPICmdWriteEnable  byte = 0x06
 	SPICmdFastRead     byte = 0x0B
+	SPICmdWriteStatus3 byte = 0x11
+	SPICmdReadStatus3  byte = 0x15
 	SPICmdSectorErase  byte = 0x20
+	SPICmdWriteStatus2 byte = 0x31
+	SPICmdReadStatus2  byte = 0x35
 	SPICmdProgSecReg   byte = 0x42
 	SPICmdEraseSecReg  byte = 0x44
 	SPICmdReadSecReg   byte = 0x48
 	SPICmdReadUniqueID byte = 0x4B
+	SPICmdVolSRWriteEn byte = 0x50
 	SPICmdBlockErase32 byte = 0x52
 	SPICmdReadSFDP     byte = 0x5A
 	SPICmdChipErase    byte = 0x60
@@ -50,25 +56,55 @@ const (
 	SPICmdBlockErase64 byte = 0xD8
 )
 
-// FlashMedia holds raw physical SPI NOR flash chip contents (memory, UID, OTP security sector, JEDEC ID, SFDP).
+const (
+	sr1Busy byte = 0x01
+	sr1WEL  byte = 0x02
+
+	sr2LockLB1      byte = 0x08
+	sr2LockLB2      byte = 0x10
+	sr2LockLB3      byte = 0x20
+	sr2LockMask     byte = sr2LockLB1 | sr2LockLB2 | sr2LockLB3
+	sr2WritableMask byte = 0x7B // CMP (bit 6), LB3..LB1 (bits 5..3), QE (bit 1), SRL (bit 0)
+
+	sr3Default      byte = 0x60 // W25Q16JV default DRV1:DRV0 = 11b (25%)
+	sr3WritableMask byte = 0x64 // DRV1 (bit 6), DRV0 (bit 5), WPS (bit 2)
+
+	// Scaled BUSY durations in 4-clock DW8051 instruction cycles: long enough for real firmware
+	// 0x05 polls (+20/+45 cycles) to observe SR1.0=1, while keeping 900KB+ Web UI upgrades fast.
+	flashBusyWriteStatusCycles uint64 = 32
+	flashBusyProgramCycles     uint64 = 64
+	flashBusyEraseCycles       uint64 = 256
+	flashBusyChipEraseCycles   uint64 = 1024
+)
+
+// FlashMedia holds raw physical SPI NOR flash chip contents (memory, UID, W25Q16JV security registers, JEDEC ID, SFDP).
 // A nil JEDECID leaves FlashController to select its size-based Winbond default.
 type FlashMedia struct {
-	Data    []byte
-	UID     [8]byte
-	OTP     [1024]byte
-	JEDECID *[3]byte
-	SFDP    [256]byte
+	Data            []byte
+	UID             [8]byte
+	SecReg          [3][256]byte
+	SecRegZeroAlias bool
+	JEDECID         *[3]byte
+	SFDP            [256]byte
 }
 
-// FlashController emulates the Realtek SPI NOR flash controller + 64-bit Unique ID + 1KB OTP Security Sector.
+// FlashController emulates the Realtek SPI NOR flash controller + 64-bit Unique ID + 3x256B Security Registers.
 // All writes mutate only the in-memory copy-on-write buffer.
 type FlashController struct {
 	Data               []byte
 	UID                [8]byte
-	OTP                [1024]byte
+	SecReg             [3][256]byte
+	SecRegZeroAlias    bool
 	JEDECID            *[3]byte
 	SFDP               [256]byte
 	StatusReg          byte
+	StatusReg2         byte
+	StatusReg3         byte
+	nvStatusReg1       byte
+	nvStatusReg2       byte
+	nvStatusReg3       byte
+	volSRWriteEn       bool
+	busyUntil          uint64
 	Unsupported        UnsupportedReporter
 	Tracer             *Tracer
 	defaultUnsupported *UnsupportedTracker // fallback deduplicator when Unsupported is nil
@@ -82,11 +118,14 @@ func NewFlashController(media FlashMedia) *FlashController {
 		jedecID = new(*media.JEDECID)
 	}
 	return &FlashController{
-		Data:    media.Data,
-		UID:     media.UID,
-		OTP:     media.OTP,
-		JEDECID: jedecID,
-		SFDP:    media.SFDP,
+		Data:            media.Data,
+		UID:             media.UID,
+		SecReg:          media.SecReg,
+		SecRegZeroAlias: media.SecRegZeroAlias,
+		JEDECID:         jedecID,
+		SFDP:            media.SFDP,
+		StatusReg3:      sr3Default,
+		nvStatusReg3:    sr3Default,
 	}
 }
 
@@ -95,9 +134,14 @@ func (fc *FlashController) SetTracer(t *Tracer) {
 	fc.Tracer = t
 }
 
-// Reset clears volatile SPI flash controller state while preserving flash contents, UID, OTP, JEDEC ID, and SFDP.
+// Reset clears volatile SPI flash controller state while preserving flash contents, UID, Security Registers,
+// non-volatile status registers (including OTP lock bits LB1-LB3), JEDEC ID, and SFDP.
 func (fc *FlashController) Reset() {
-	fc.StatusReg = 0
+	fc.StatusReg = fc.nvStatusReg1
+	fc.StatusReg2 = fc.nvStatusReg2
+	fc.StatusReg3 = fc.nvStatusReg3
+	fc.volSRWriteEn = false
+	fc.busyUntil = 0
 }
 
 // AttachSFRs hooks the SPI flash SFRs (0x80) onto the DW8051 CPU.
@@ -136,59 +180,192 @@ func (fc *FlashController) getDataBytes(cpu *mcs51.CPU) [4]byte {
 	}
 }
 
+func (fc *FlashController) secRegIndex(addr uint32) (int, bool) {
+	switch addr & 0xFFFF00 {
+	case 0x001000:
+		return 0, true
+	case 0x002000:
+		return 1, true
+	case 0x003000:
+		return 2, true
+	case 0x000000:
+		if fc.SecRegZeroAlias {
+			return 0, true
+		}
+	}
+	return -1, false
+}
+
+func (fc *FlashController) secRegLocked(idx int) bool {
+	return (fc.StatusReg2 & (sr2LockLB1 << idx)) != 0
+}
+
+func (fc *FlashController) refreshBusy(cpu *mcs51.CPU) bool {
+	if fc.StatusReg&sr1Busy == 0 {
+		return false
+	}
+	if cpu != nil && cpu.Cycles >= fc.busyUntil {
+		fc.StatusReg &^= sr1Busy
+		fc.busyUntil = 0
+		return false
+	}
+	return true
+}
+
+func (fc *FlashController) startBusy(cpu *mcs51.CPU, cycles uint64) {
+	fc.StatusReg &^= sr1WEL
+	fc.volSRWriteEn = false
+	if cpu == nil || cycles == 0 {
+		fc.StatusReg &^= sr1Busy
+		fc.busyUntil = 0
+		return
+	}
+	fc.StatusReg |= sr1Busy
+	fc.busyUntil = cpu.Cycles + cycles
+}
+
+func (fc *FlashController) writeStatus(cpu *mcs51.CPU, cmdW, tconf byte) {
+	wel := (fc.StatusReg & sr1WEL) != 0
+	if fc.refreshBusy(cpu) || (!wel && !fc.volSRWriteEn) {
+		return
+	}
+	in := fc.getDataBytes(cpu)
+	volatile := fc.volSRWriteEn
+	fc.volSRWriteEn = false
+
+	applySR2 := func(val byte) {
+		// LB1-LB3 (bits 5..3) are OTP and can never be cleared once set.
+		next := (val & sr2WritableMask) | (fc.StatusReg2 & sr2LockMask)
+		fc.StatusReg2 = next
+		if !volatile {
+			fc.nvStatusReg2 = next
+		}
+	}
+
+	switch cmdW {
+	case SPICmdWriteStatus:
+		nextSR1 := in[0] &^ (sr1Busy | sr1WEL)
+		fc.StatusReg = nextSR1
+		if !volatile {
+			fc.nvStatusReg1 = nextSR1
+		}
+		if tconf == 0x1A {
+			applySR2(in[1])
+		}
+	case SPICmdWriteStatus2:
+		applySR2(in[0])
+	case SPICmdWriteStatus3:
+		nextSR3 := in[0] & sr3WritableMask
+		fc.StatusReg3 = nextSR3
+		if !volatile {
+			fc.nvStatusReg3 = nextSR3
+		}
+	}
+
+	if !volatile {
+		fc.startBusy(cpu, flashBusyWriteStatusCycles)
+	}
+}
+
 func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 	tconf := cpu.RawSFR(SFR_FLASH_TCONF)
 	cmdR := cpu.RawSFR(SFR_FLASH_CMD_R)
 	cmdW := cpu.RawSFR(SFR_FLASH_CMD)
 	addr := fc.flashAddr(cpu)
-	wel := (fc.StatusReg & 0x02) != 0 // Program, erase and status writes are ignored without Write Enable
+	busy := fc.refreshBusy(cpu)
+	wel := (fc.StatusReg & sr1WEL) != 0 // Program, erase and non-volatile status writes require WEL
 
 	// In Realtek SPI flash controller (TCONF bit 4 suppresses the 24-bit address phase):
-	// - TCONF == 0x11: Read Status Register via CMD_R (0x05)
-	// - TCONF == 0x18: Single-byte command via CMD (0x06 Write Enable, 0x60/0xC7 Chip Erase)
-	// - TCONF == 0x19: Write Status Register via CMD (0x01)
+	// - TCONF == 0x11: Read Status Register via CMD_R (0x05/0x35/0x15)
+	// - TCONF == 0x18: Single-byte command via CMD (0x04 WRDI, 0x06 WREN, 0x50 VolSRWE, 0x60/0xC7 Chip Erase)
+	// - TCONF == 0x19 / 0x1A: Write Status Register via CMD (0x01 SR1/SR1+SR2, 0x31 SR2, 0x11 SR3)
 	// - TCONF == 0x08: Erase command via CMD (0x20 Sector Erase, 0x52/0xD8 Block Erase, 0x60/0xC7 Chip Erase,
-	//   0x44 Security Sector Erase)
-	// - TCONF == 0x09..0x0C or 0x48..0x4C: Write 1..4 bytes via CMD (0x02 Page Program, 0x42 Security Sector Program)
-	// - TCONF == 0x03 or 0x04: Read 3..4 bytes via CMD_R (0x03/0x0B/0xBB Flash Read, 0x4B UID Read, 0x48 Security Sector Read, 0x9F JEDEC ID)
+	//   0x44 Security Register Erase)
+	// - TCONF == 0x09..0x0C or 0x48..0x4C: Write 1..4 bytes via CMD (0x02 Page Program, 0x42 Security Register Program)
+	// - TCONF == 0x03 or 0x04: Read 3..4 bytes via CMD_R (0x03/0x0B/0xBB Flash Read, 0x4B UID Read,
+	//   0x48 Security Register Read, 0x5A SFDP Read, 0x9F JEDEC ID)
 	switch {
-	case tconf == 0x11 || (tconf < 0x08 && cmdR == SPICmdReadStatus):
-		fc.setData32(cpu, [4]byte{fc.StatusReg})
+	case tconf == 0x11 || (tconf < 0x08 && (cmdR == SPICmdReadStatus || cmdR == SPICmdReadStatus2 || cmdR == SPICmdReadStatus3)):
+		switch cmdR {
+		case SPICmdReadStatus:
+			fc.setData32(cpu, [4]byte{fc.StatusReg})
+		case SPICmdReadStatus2:
+			fc.setData32(cpu, [4]byte{fc.StatusReg2})
+		case SPICmdReadStatus3:
+			fc.setData32(cpu, [4]byte{fc.StatusReg3})
+		default:
+			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
+			fc.setData32(cpu, [4]byte{0xFF, 0xFF, 0xFF, 0xFF})
+		}
 
 	case tconf == 0x18:
 		switch cmdW {
 		case SPICmdWriteEnable:
-			fc.StatusReg |= 0x02 // Set WEL bit
+			if !busy {
+				fc.StatusReg |= sr1WEL
+				fc.volSRWriteEn = false
+			}
+		case SPICmdWriteDisable:
+			if !busy {
+				fc.StatusReg &^= sr1WEL
+				fc.volSRWriteEn = false
+			}
+		case SPICmdVolSRWriteEn:
+			if !busy {
+				fc.volSRWriteEn = true
+			}
 		case SPICmdChipErase, SPICmdChipErase2:
-			fc.erase(0, len(fc.Data))
+			if !busy {
+				fc.erase(cpu, 0, len(fc.Data), flashBusyChipEraseCycles)
+			}
 		default:
 			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
 		}
 
 	case tconf == 0x19:
-		switch {
-		case cmdW != SPICmdWriteStatus:
+		switch cmdW {
+		case SPICmdWriteStatus, SPICmdWriteStatus2, SPICmdWriteStatus3:
+			fc.writeStatus(cpu, cmdW, tconf)
+		default:
 			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
-		case wel:
-			fc.StatusReg = cpu.RawSFR(SFR_FLASH_DATA0) &^ 0x03
 		}
+
+	case tconf == 0x1A:
+		if cmdW != SPICmdWriteStatus {
+			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
+			break
+		}
+		fc.writeStatus(cpu, cmdW, tconf)
 
 	case tconf == 0x08:
 		switch cmdW {
 		case SPICmdSectorErase: // 4 KB
-			fc.erase(int(addr&0xFFF000), 0x1000)
+			if !busy {
+				fc.erase(cpu, int(addr&0xFFF000), 0x1000, flashBusyEraseCycles)
+			}
 		case SPICmdBlockErase32: // 32 KB
-			fc.erase(int(addr&0xFF8000), 0x8000)
+			if !busy {
+				fc.erase(cpu, int(addr&0xFF8000), 0x8000, flashBusyEraseCycles)
+			}
 		case SPICmdBlockErase64: // 64 KB
-			fc.erase(int(addr&0xFF0000), 0x10000)
+			if !busy {
+				fc.erase(cpu, int(addr&0xFF0000), 0x10000, flashBusyEraseCycles)
+			}
 		case SPICmdChipErase, SPICmdChipErase2:
-			fc.erase(0, len(fc.Data))
+			if !busy {
+				fc.erase(cpu, 0, len(fc.Data), flashBusyChipEraseCycles)
+			}
 		case SPICmdEraseSecReg:
-			if wel {
-				for i := range fc.OTP {
-					fc.OTP[i] = 0xFF
+			if !busy && wel {
+				fc.volSRWriteEn = false
+				if idx, ok := fc.secRegIndex(addr); ok && !fc.secRegLocked(idx) {
+					for i := range fc.SecReg[idx] {
+						fc.SecReg[idx][i] = 0xFF
+					}
+					fc.startBusy(cpu, flashBusyEraseCycles)
+				} else {
+					fc.StatusReg &^= sr1WEL
 				}
-				fc.StatusReg &^= 0x03
 			}
 		default:
 			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
@@ -199,9 +376,10 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
 			break
 		}
-		if !wel {
+		if busy || !wel {
 			break
 		}
+		fc.volSRWriteEn = false
 		count := int(tconf & 0x07)
 		if count == 0 {
 			count = 4
@@ -215,18 +393,25 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 					fc.Data[idx] &= in[i]
 				}
 			}
+			fc.startBusy(cpu, flashBusyProgramCycles)
 		case SPICmdProgSecReg:
-			for i := range count {
-				idx := int(addr&0x3FF) + i
-				if idx >= 0 && idx < len(fc.OTP) {
-					fc.OTP[idx] &= in[i]
+			if idx, ok := fc.secRegIndex(addr); ok && !fc.secRegLocked(idx) {
+				pageOff := int(addr) & 0xFF
+				for i := range count {
+					fc.SecReg[idx][(pageOff+i)&0xFF] &= in[i]
 				}
+				fc.startBusy(cpu, flashBusyProgramCycles)
+			} else {
+				fc.StatusReg &^= sr1WEL
 			}
 		}
-		fc.StatusReg &^= 0x03
 
 	default:
 		// Read operation using CMD_R
+		if busy {
+			fc.setData32(cpu, [4]byte{0xFF, 0xFF, 0xFF, 0xFF})
+			break
+		}
 		switch cmdR {
 		case SPICmdReadUniqueID:
 			// On Realtek SPI controller, DUMMYCYCLES (0x9D) == 0x08 (default) shifts 32 dummy bits -> uint32(uid64 >> 32).
@@ -241,9 +426,13 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 			fc.setData32(cpu, out)
 
 		case SPICmdReadSecReg:
-			var out [4]byte
-			readWrapped(fc.OTP[:], addr, out[:])
-			fc.setData32(cpu, out)
+			if idx, ok := fc.secRegIndex(addr); ok {
+				var out [4]byte
+				readWrapped(fc.SecReg[idx][:], addr, out[:])
+				fc.setData32(cpu, out)
+			} else {
+				fc.setData32(cpu, [4]byte{0xFF, 0xFF, 0xFF, 0xFF})
+			}
 
 		case SPICmdReadSFDP:
 			fc.setData32(cpu, fc.readSFDP(addr, cpu.RawSFR(SFR_FLASH_DUMMYCYCLES)))
@@ -263,7 +452,7 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 			}
 			fc.setData32(cpu, [4]byte{0xEF, 0x40, capCode, 0x00})
 
-		default: // SPICmdFastRead (0x0B), SPICmdFastReadDIO (0xBB), SPICmdReadData (0x03)
+		case SPICmdReadData, SPICmdFastRead, SPICmdFastReadDIO:
 			var out [4]byte
 			for i := range 4 {
 				idx := int(addr) + i
@@ -274,6 +463,10 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 				}
 			}
 			fc.setData32(cpu, out)
+
+		default:
+			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
+			fc.setData32(cpu, [4]byte{0xFF, 0xFF, 0xFF, 0xFF})
 		}
 	}
 
@@ -330,15 +523,16 @@ func (fc *FlashController) readSFDP(addr uint32, dummyCycles byte) [4]byte {
 	return out
 }
 
-// erase sets n bytes from base to 0xFF, clipped to the flash size. It needs Write Enable and clears it.
-func (fc *FlashController) erase(base, n int) {
-	if (fc.StatusReg & 0x02) == 0 {
+// erase sets n bytes from base to 0xFF, clipped to the flash size. It needs Write Enable and enters BUSY.
+func (fc *FlashController) erase(cpu *mcs51.CPU, base, n int, busyCycles uint64) {
+	if (fc.StatusReg & sr1WEL) == 0 {
 		return
 	}
+	fc.volSRWriteEn = false
 	for idx := base; idx < base+n && idx < len(fc.Data); idx++ {
 		fc.Data[idx] = 0xFF
 	}
-	fc.StatusReg &^= 0x03
+	fc.startBusy(cpu, busyCycles)
 }
 
 // logUnhandled reports an erase or program opcode the controller does not model, once per unique command.
@@ -357,50 +551,74 @@ func (fc *FlashController) logUnhandled(cpu *mcs51.CPU, tconf, cmdW, cmdR byte) 
 	ReportUnsupported(target, "spi-flash", key, detail, cpu)
 }
 
+func isWriteTConf(tconf byte) bool {
+	switch {
+	case tconf == 0x18, tconf == 0x19, tconf == 0x1A, tconf == 0x08:
+		return true
+	case (tconf >= 0x09 && tconf <= 0x0C) || (tconf >= 0x48 && tconf <= 0x4C):
+		return true
+	default:
+		return false
+	}
+}
+
 func flashHasAddr(tconf, cmdW, cmdR byte) bool {
 	if tconf&0x10 != 0 {
 		return false
 	}
-	if tconf < 0x08 && cmdR == SPICmdReadStatus {
+	if tconf < 0x08 && (cmdR == SPICmdReadStatus || cmdR == SPICmdReadStatus2 || cmdR == SPICmdReadStatus3) {
 		return false
 	}
 	if tconf == 0x08 {
-		return cmdW != SPICmdChipErase && cmdW != SPICmdChipErase2 && cmdW != SPICmdEraseSecReg
+		return cmdW != SPICmdChipErase && cmdW != SPICmdChipErase2
 	}
 	if (tconf >= 0x09 && tconf <= 0x0C) || (tconf >= 0x48 && tconf <= 0x4C) {
 		return true
 	}
-	return cmdR != SPICmdReadJEDECID && cmdR != SPICmdReadUniqueID
+	return cmdR != SPICmdReadJEDECID && cmdR != SPICmdReadUniqueID &&
+		cmdR != SPICmdReadStatus && cmdR != SPICmdReadStatus2 && cmdR != SPICmdReadStatus3
 }
 
 func flashOpName(tconf, cmdW, cmdR byte) string {
-	cmd := cmdR
-	switch {
-	case tconf == 0x11 || (tconf < 0x08 && cmdR == SPICmdReadStatus):
-		return "read-status"
-	case tconf == 0x18, tconf == 0x19, tconf == 0x08,
-		(tconf >= 0x09 && tconf <= 0x0C) || (tconf >= 0x48 && tconf <= 0x4C):
-		cmd = cmdW
+	if isWriteTConf(tconf) {
+		switch cmdW {
+		case SPICmdWriteEnable:
+			return "write-enable"
+		case SPICmdWriteDisable:
+			return "write-disable"
+		case SPICmdVolSRWriteEn:
+			return "vol-sr-write-enable"
+		case SPICmdWriteStatus:
+			return "write-status"
+		case SPICmdWriteStatus2:
+			return "write-status2"
+		case SPICmdWriteStatus3:
+			return "write-status3"
+		case SPICmdPageProgram:
+			return "page-program"
+		case SPICmdProgSecReg:
+			return "prog-secreg"
+		case SPICmdSectorErase:
+			return "sector-erase"
+		case SPICmdBlockErase32:
+			return "block-erase-32k"
+		case SPICmdBlockErase64:
+			return "block-erase-64k"
+		case SPICmdChipErase, SPICmdChipErase2:
+			return "chip-erase"
+		case SPICmdEraseSecReg:
+			return "erase-secreg"
+		default:
+			return "flash-cmd"
+		}
 	}
-	switch cmd {
-	case SPICmdWriteEnable:
-		return "write-enable"
-	case SPICmdWriteStatus:
-		return "write-status"
-	case SPICmdPageProgram:
-		return "page-program"
-	case SPICmdProgSecReg:
-		return "prog-secreg"
-	case SPICmdSectorErase:
-		return "sector-erase"
-	case SPICmdBlockErase32:
-		return "block-erase-32k"
-	case SPICmdBlockErase64:
-		return "block-erase-64k"
-	case SPICmdChipErase, SPICmdChipErase2:
-		return "chip-erase"
-	case SPICmdEraseSecReg:
-		return "erase-secreg"
+	switch cmdR {
+	case SPICmdReadStatus:
+		return "read-status"
+	case SPICmdReadStatus2:
+		return "read-status2"
+	case SPICmdReadStatus3:
+		return "read-status3"
 	case SPICmdReadUniqueID:
 		return "read-uid"
 	case SPICmdReadSecReg:

@@ -17,7 +17,7 @@ import (
 )
 
 func TestFlashProvisioningParity(t *testing.T) {
-	allFF := bytes.Repeat([]byte{0xFF}, 1024)
+	allFF := bytes.Repeat([]byte{0xFF}, 256)
 	cases := []struct {
 		name    string
 		algo    firmware.OTPAlgo
@@ -54,22 +54,28 @@ func TestFlashProvisioningParity(t *testing.T) {
 			if fc.UID != tc.wantUID {
 				t.Fatalf("UID = %x, want %x", fc.UID, tc.wantUID)
 			}
+			wantAlias := tc.algo != firmware.OTPAlgoNone
+			if fc.SecRegZeroAlias != wantAlias {
+				t.Fatalf("SecRegZeroAlias = %v, want %v", fc.SecRegZeroAlias, wantAlias)
+			}
 
-			var wantOTP [1024]byte
-			copy(wantOTP[:], allFF)
+			var wantSecReg [3][256]byte
+			for r := range wantSecReg {
+				copy(wantSecReg[r][:], allFF)
+			}
 			if tc.algo != firmware.OTPAlgoNone {
 				otpBytes, err := firmware.GenerateOTP(tc.algo, tc.wantUID)
 				if err != nil {
 					t.Fatalf("GenerateOTP: %v", err)
 				}
 				if tc.hexOTP {
-					hex.Encode(wantOTP[:64], otpBytes)
+					hex.Encode(wantSecReg[0][:64], otpBytes)
 				} else {
-					copy(wantOTP[:], otpBytes)
+					copy(wantSecReg[0][:], otpBytes)
 				}
 			}
-			if fc.OTP != wantOTP {
-				t.Fatalf("OTP mismatch for %s:\ngot:  %x\nwant: %x", tc.name, fc.OTP[:80], wantOTP[:80])
+			if fc.SecReg != wantSecReg {
+				t.Fatalf("SecReg mismatch for %s:\ngot:  %x\nwant: %x", tc.name, fc.SecReg[0][:80], wantSecReg[0][:80])
 			}
 		})
 	}

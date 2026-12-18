@@ -82,6 +82,7 @@ func (oemProfile) SeedExpandedNVRAM(full []byte, _ ImageInfo) error {
 
 func (oemProfile) ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, error) {
 	img := defaultFlashImage(raw)
+	img.SecRegZeroAlias = true
 	if err := provisionOTP(&img, info.OTPAlgo); err != nil {
 		return FlashImage{}, err
 	}

@@ -180,6 +180,8 @@ func TestFlashControllerEmitsTraceFlash(t *testing.T) {
 		wantAddr bool
 	}{
 		{"read_status_fast_path", 0x01, SPICmdReadStatus, 0x123456, false},
+		{"read_status2_fast_path", 0x01, SPICmdReadStatus2, 0x123456, false},
+		{"read_status3_fast_path", 0x01, SPICmdReadStatus3, 0x123456, false},
 		{"read_jedec_id_tconf03", 0x03, SPICmdReadJEDECID, 0x123456, false},
 		{"read_uid_tconf04", 0x04, SPICmdReadUniqueID, 0x123456, false},
 		{"read_data_has_addr", 0x04, SPICmdReadData, 0x001234, true},
@@ -196,5 +198,26 @@ func TestFlashControllerEmitsTraceFlash(t *testing.T) {
 				t.Fatalf("hasAddr=%v, want %v (record=%s)", hasAddr, tc.wantAddr, buf.String())
 			}
 		})
+	}
+
+	// Verify erase-secreg (0x44) includes addr and write-disable (0x04) omits addr.
+	buf.Reset()
+	execFlashCmd(cpu, 0x18, SPICmdWriteDisable, 0x123456, 0)
+	var wrdiEv map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &wrdiEv); err != nil {
+		t.Fatalf("json.Unmarshal(wrdi): %v", err)
+	}
+	if _, hasAddr := wrdiEv["addr"]; wrdiEv["op"] != "write-disable" || hasAddr {
+		t.Fatalf("unexpected write-disable trace: %+v", wrdiEv)
+	}
+
+	buf.Reset()
+	execFlashCmd(cpu, 0x08, SPICmdEraseSecReg, 0x001000, 0)
+	var eraseEv map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &eraseEv); err != nil {
+		t.Fatalf("json.Unmarshal(erase-secreg): %v", err)
+	}
+	if addrVal, hasAddr := eraseEv["addr"].(float64); eraseEv["op"] != "erase-secreg" || !hasAddr || addrVal != 0x1000 {
+		t.Fatalf("unexpected erase-secreg trace: %+v (raw=%s)", eraseEv, buf.String())
 	}
 }
