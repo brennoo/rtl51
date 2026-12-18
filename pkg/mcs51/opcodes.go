@@ -62,12 +62,14 @@ func (c *CPU) Step() uint32 {
 	}
 	if (pcon & pconIdle) != 0 {
 		// DW8051 Idle Mode (PCON.0): CPU core halted until an enabled interrupt clears PCON.0; timers keep running.
-		preFlags := c.pendingIRQMask()
+		enMask := c.dispatchableIRQMask()
+		preFlags := c.pendingIRQMaskFor(enMask)
 		c.Cycles++
-		c.stepTimersAndInterrupts(1, preFlags)
+		c.stepTimersAndInterrupts(1, preFlags, enMask)
 		return uint32(c.Cycles - before)
 	}
-	preFlags := c.pendingIRQMask()
+	enMask := c.dispatchableIRQMask()
+	preFlags := c.pendingIRQMaskFor(enMask)
 	op := c.fetch8()
 	cyc := uint32(dwCycles[op])
 	if cyc == 0 { // MOVX
@@ -284,19 +286,18 @@ func (c *CPU) Step() uint32 {
 			c.SetCY(false)
 		}
 	case 0x83: // MOVC A, @A+PC
-		c.SetA(c.ReadCode(c.PC + uint16(c.A())))
+		c.SetA(c.readCode(c.PC + uint16(c.A())))
 	case 0x84: // DIV AB
 		b := c.B()
+		psw := c.SFR[SFR_PSW-0x80] &^ (PSW_CY | PSW_OV)
 		if b == 0 {
-			c.SetCY(false)
-			c.SetOV(true)
+			psw |= PSW_OV
 		} else {
 			a := c.A()
 			c.SetA(a / b)
 			c.SetB(a % b)
-			c.SetCY(false)
-			c.SetOV(false)
 		}
+		c.SFR[SFR_PSW-0x80] = psw
 	case 0x85: // MOV direct_dst, direct_src (NOTE: src is first byte, dst is second byte!)
 		src := c.fetch8()
 		dst := c.fetch8()
@@ -314,7 +315,7 @@ func (c *CPU) Step() uint32 {
 		bit := c.fetch8()
 		c.WriteBit(bit, c.CY())
 	case 0x93: // MOVC A, @A+DPTR
-		c.SetA(c.ReadCode(c.DPTR() + uint16(c.A())))
+		c.SetA(c.readCode(c.DPTR() + uint16(c.A())))
 	case 0x94: // SUBB A, #imm
 		c.subb(c.fetch8())
 	case 0x95: // SUBB A, direct
@@ -338,8 +339,11 @@ func (c *CPU) Step() uint32 {
 		prod := uint16(c.A()) * uint16(c.B())
 		c.SetA(byte(prod))
 		c.SetB(byte(prod >> 8))
-		c.SetCY(false)
-		c.SetOV(prod > 0xFF)
+		psw := c.SFR[SFR_PSW-0x80] &^ (PSW_CY | PSW_OV)
+		if prod > 0xFF {
+			psw |= PSW_OV
+		}
+		c.SFR[SFR_PSW-0x80] = psw
 	case 0xA5: // Reserved opcode
 	case 0xA6, 0xA7: // MOV @Ri, direct
 		src := c.fetch8()
@@ -477,7 +481,7 @@ func (c *CPU) Step() uint32 {
 	c.stepCycles = 0
 
 	c.Cycles += uint64(cyc)
-	c.stepTimersAndInterrupts(cyc, preFlags)
+	c.stepTimersAndInterrupts(cyc, preFlags, enMask)
 	return uint32(c.Cycles - before) // includes the vectoring LCALL when an interrupt was taken
 }
 
@@ -493,29 +497,47 @@ func (c *CPU) cjne(a, b byte, rel int8) {
 }
 
 func (c *CPU) add(src byte, withCarry bool) {
-	a := c.A()
+	a := c.SFR[SFR_ACC-0x80]
+	psw := c.SFR[SFR_PSW-0x80]
 	var cyIn uint16
-	if withCarry && c.CY() {
+	if withCarry && (psw&PSW_CY) != 0 {
 		cyIn = 1
 	}
 	res16 := uint16(a) + uint16(src) + cyIn
 	res := byte(res16)
-	c.SetCY(res16 > 0xFF)
-	c.SetAC(((a & 0x0F) + (src & 0x0F) + byte(cyIn)) > 0x0F)
-	c.SetOV(((^(a ^ src) & (a ^ res)) & 0x80) != 0)
-	c.SetA(res)
+	psw &^= PSW_CY | PSW_AC | PSW_OV
+	if res16 > 0xFF {
+		psw |= PSW_CY
+	}
+	if ((a & 0x0F) + (src & 0x0F) + byte(cyIn)) > 0x0F {
+		psw |= PSW_AC
+	}
+	if ((^(a ^ src) & (a ^ res)) & 0x80) != 0 {
+		psw |= PSW_OV
+	}
+	c.SFR[SFR_PSW-0x80] = psw
+	c.SFR[SFR_ACC-0x80] = res
 }
 
 func (c *CPU) subb(src byte) {
-	a := c.A()
+	a := c.SFR[SFR_ACC-0x80]
+	psw := c.SFR[SFR_PSW-0x80]
 	var cyIn uint16
-	if c.CY() {
+	if (psw & PSW_CY) != 0 {
 		cyIn = 1
 	}
 	res16 := uint16(a) - uint16(src) - cyIn
 	res := byte(res16)
-	c.SetCY(res16 > 0xFF)
-	c.SetAC((int(a&0x0F) - int(src&0x0F) - int(cyIn)) < 0)
-	c.SetOV((((a ^ src) & (a ^ res)) & 0x80) != 0)
-	c.SetA(res)
+	psw &^= PSW_CY | PSW_AC | PSW_OV
+	if res16 > 0xFF {
+		psw |= PSW_CY
+	}
+	if (int(a&0x0F) - int(src&0x0F) - int(cyIn)) < 0 {
+		psw |= PSW_AC
+	}
+	if (((a ^ src) & (a ^ res)) & 0x80) != 0 {
+		psw |= PSW_OV
+	}
+	c.SFR[SFR_PSW-0x80] = psw
+	c.SFR[SFR_ACC-0x80] = res
 }

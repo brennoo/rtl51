@@ -296,7 +296,9 @@ func TestBootTPLinkSignCheckPass(t *testing.T) {
 		"TL-SG105Ev4_en_1.0.0_[20181120-rel40476]_up.bin",
 	}
 
-	const maxBootCycles = 50_000_000
+	// TP-Link v4 RSA-1024 SignCheck prints "SignCheck Pass." at ~424-465M DW8051 cycles
+	// (observed at 450M-464M on TL-SG108E v4.0 tplink.save.bin); 600M provides ~30% headroom.
+	const maxBootCycles = 600_000_000
 	const batchSteps = 50_000
 
 	for _, relPath := range fixtures {
@@ -317,7 +319,7 @@ func TestBootTPLinkSignCheckPass(t *testing.T) {
 
 			for m.Cycles() < maxBootCycles {
 				m.StepBatch(batchSteps)
-				if strings.Contains(uart.String(), "SignCheck Pass.") {
+				if bytes.Contains(uart.Bytes(), []byte("SignCheck Pass.")) {
 					return
 				}
 			}

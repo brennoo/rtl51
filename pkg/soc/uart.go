@@ -3,6 +3,7 @@ package soc
 import (
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
@@ -16,6 +17,7 @@ type UARTConsole struct {
 	mu         sync.Mutex
 	rxBuf      []byte
 	rxCooldown int
+	rxActive   atomic.Bool
 }
 
 // NewUARTConsole creates a UARTConsole writing transmitted bytes to out.
@@ -38,6 +40,7 @@ func (u *UARTConsole) AttachCPU(cpu *mcs51.CPU) {
 		if (old&0x01) != 0 && (val&0x01) == 0 {
 			u.mu.Lock()
 			u.rxCooldown = uartRXCooldownSteps
+			u.rxActive.Store(true)
 			u.mu.Unlock()
 		}
 		c.SetRawSFR(mcs51.SFR_SCON, val)
@@ -132,18 +135,20 @@ func (u *UARTConsole) Send(data []byte) {
 	}
 	u.mu.Lock()
 	u.rxBuf = append(u.rxBuf, data...)
+	u.rxActive.Store(true)
 	u.mu.Unlock()
 }
 
 // PumpRX delivers at most one queued RX byte into SBUF and sets RI once RI == 0 and any cooldown has elapsed.
 func (u *UARTConsole) PumpRX(cpu *mcs51.CPU) {
-	if cpu == nil || (cpu.RawSFR(mcs51.SFR_SCON)&0x01) != 0 {
-		return // Previous byte still waiting in SBUF (RI == 1)
+	if !u.rxActive.Load() || cpu == nil || (cpu.RawSFR(mcs51.SFR_SCON)&0x01) != 0 {
+		return // No active RX/cooldown or previous byte still waiting in SBUF (RI == 1)
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.rxCooldown > 0 {
 		u.rxCooldown--
+		u.rxActive.Store(u.rxCooldown > 0 || len(u.rxBuf) > 0)
 		return
 	}
 	if len(u.rxBuf) > 0 {
@@ -152,6 +157,7 @@ func (u *UARTConsole) PumpRX(cpu *mcs51.CPU) {
 		cpu.SetRawSFR(mcs51.SFR_SBUF, b)
 		cpu.SetRawSFR(mcs51.SFR_SCON, cpu.RawSFR(mcs51.SFR_SCON)|0x01)
 	}
+	u.rxActive.Store(len(u.rxBuf) > 0)
 }
 
 // Pending reports whether unread host input bytes are waiting in the RX queue.
@@ -166,6 +172,7 @@ func (u *UARTConsole) Reset(cpu *mcs51.CPU) {
 	u.mu.Lock()
 	u.rxBuf = u.rxBuf[:0]
 	u.rxCooldown = 0
+	u.rxActive.Store(false)
 	u.mu.Unlock()
 	if cpu != nil {
 		cpu.StartSerial0TX(0)

@@ -114,3 +114,110 @@ func TestCodeBankerLIFOStack(t *testing.T) {
 		t.Fatalf("StackDepth after Reset = %d, want 0", got)
 	}
 }
+
+func TestCodeBankerDirectWindowsMatchReadCode(t *testing.T) {
+	// 192 KB flash (enclosing 256 KB mask 0x3FFFF) exercises common code, contiguous banks,
+	// truncated tail fallback, wrap-around boundary banks, PSBANK=0, PSBANK>=0x56, and Reset.
+	raw := bytes.Repeat([]byte{0xDD}, 0x30000)
+	raw[0], raw[1] = 0x00, 0x40
+	// Common code routine at 0x0000:
+	//   90 40 00  MOV DPTR, #0x4000
+	//   E4        CLR A
+	//   93        MOVC A, @A+DPTR
+	//   80 FE     SJMP $
+	copy(raw[2:], []byte{0x90, 0x40, 0x00, 0xE4, 0x93, 0x80, 0xFE})
+	// Bank 1 (0x004000..0x00FFFF): MOV A, #0x11; MOVC A, @A+DPTR at 0x4000
+	raw[0x004000] = 0x74 // MOV A, #0x11
+	raw[0x004001] = 0x11
+	raw[0x004002] = 0xE4 // CLR A
+	raw[0x004003] = 0x93 // MOVC A, @A+DPTR
+	raw[0x004004] = 0x80 // SJMP $
+	raw[0x004005] = 0xFE
+	// Bank 2 (0x010000..0x01BFFF): data marker
+	raw[0x010000] = 0xB2
+	// Bank 4 (0x028000..0x033FFF): crosses 192 KB boundary mid-window (contiguous up to 0x02FFFF, 0xFF beyond)
+	raw[0x028000] = 0x74 // MOV A, #0x44
+	raw[0x028001] = 0x44
+	raw[0x02FFFF] = 0x4F
+	// Wrap-around bank 0x0B: start = 0x004000 + 10*0xC000 = 0x07C000 & 0x3FFFF = 0x03C000 -> PC=0xC000 wraps to 0x004000
+	// (Already has raw[0x004000] = 0x74).
+
+	fc := NewFlashController(FlashMedia{Data: raw})
+	banker := NewCodeBanker(fc)
+	cpu := mcs51.NewCPU(banker.ReadCode)
+	banker.AttachCPU(cpu)
+
+	// Common code execution + MOVC from bank 2 (PSBANK=2).
+	cpu.SetRawSFR(mcs51.SFR_PSBANK, 0x02)
+	cpu.Step() // MOV DPTR, #0x4000
+	cpu.Step() // CLR A
+	cpu.Step() // MOVC A, @A+DPTR
+	if cpu.A() != 0xB2 {
+		t.Fatalf("MOVC bank 2 = 0x%02X, want 0xB2", cpu.A())
+	}
+
+	// PSBANK=0 -> MOVC reads 0x00 via fallback.
+	cpu.PC = 0x0003
+	cpu.SetRawSFR(mcs51.SFR_PSBANK, 0x00)
+	cpu.Step() // CLR A
+	cpu.Step() // MOVC A, @A+DPTR
+	if cpu.A() != 0x00 {
+		t.Fatalf("MOVC PSBANK=0 = 0x%02X, want 0x00", cpu.A())
+	}
+
+	// PSBANK >= 0x56 clamps to bank 1 and executes from banked window.
+	cpu.PC = 0x4000
+	cpu.SetRawSFR(mcs51.SFR_PSBANK, 0x56)
+	cpu.Step() // MOV A, #0x11
+	if cpu.A() != 0x11 {
+		t.Fatalf("PSBANK=0x56 MOV A = 0x%02X, want 0x11", cpu.A())
+	}
+	cpu.Step() // CLR A
+	cpu.Step() // MOVC A, @A+DPTR -> reads 0x74 (first byte of bank 1)
+	if cpu.A() != 0x74 {
+		t.Fatalf("PSBANK=0x56 MOVC = 0x%02X, want 0x74", cpu.A())
+	}
+
+	// Truncated bank 4 crosses 192 KB boundary -> falls back cleanly to ReadCode.
+	cpu.PC = 0x4000
+	cpu.SetRawSFR(mcs51.SFR_PSBANK, 0x04)
+	cpu.Step() // MOV A, #0x44
+	if cpu.A() != 0x44 {
+		t.Fatalf("PSBANK=0x04 MOV A = 0x%02X, want 0x44", cpu.A())
+	}
+	cpu.SetDPTR(0xBFFF) // 0x028000 + 0x7FFF = 0x02FFFF -> 0x4F
+	cpu.PC = 0x0003
+	cpu.Step() // CLR A
+	cpu.Step() // MOVC
+	if cpu.A() != 0x4F {
+		t.Fatalf("PSBANK=0x04 MOVC@0xBFFF = 0x%02X, want 0x4F", cpu.A())
+	}
+	cpu.SetDPTR(0xC000) // 0x030000 (unpopulated tail) -> 0xFF
+	cpu.PC = 0x0003
+	cpu.Step() // CLR A
+	cpu.Step() // MOVC
+	if cpu.A() != 0xFF {
+		t.Fatalf("PSBANK=0x04 MOVC@0xC000 = 0x%02X, want 0xFF", cpu.A())
+	}
+
+	// Wrap-around bank 0x0B at PC=0xC000 maps to flash offset 0x004000.
+	cpu.SetRawSFR(mcs51.SFR_PSBANK, 0x0B)
+	cpu.SetDPTR(0xC000)
+	cpu.PC = 0x0003
+	cpu.Step() // CLR A
+	cpu.Step() // MOVC
+	if cpu.A() != 0x74 {
+		t.Fatalf("PSBANK=0x0B MOVC@0xC000 = 0x%02X, want 0x74", cpu.A())
+	}
+
+	// CommonCode Reload/Reset updates visible instructions through the direct window.
+	fc.Data[2+4] = 0x00 // replace something? Let's patch 0x0000 to MOV A, #0x77 (74 77)
+	fc.Data[2] = 0x74
+	fc.Data[3] = 0x77
+	banker.Reset()
+	cpu.PC = 0x0000
+	cpu.Step()
+	if cpu.A() != 0x77 {
+		t.Fatalf("CommonCode after Reset MOV A = 0x%02X, want 0x77", cpu.A())
+	}
+}

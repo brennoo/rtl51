@@ -124,7 +124,10 @@ func (n *NIC) InjectRXFrame(ethFrame []byte, srcPort byte) bool {
 // PumpIRQ asserts External Interrupt 1 (TCON.3 / IE1) while NIC_IMS.RXIS is set
 // and both NIC_IMR.RXIE and IE.EX1 are enabled.
 func (n *NIC) PumpIRQ(cpu *mcs51.CPU) {
-	n.core.PumpIRQ(cpu, (n.asic.Regs[RegNICIMR]&NICIntRXIE) != 0)
+	if (n.asic.Regs[RegNICIMR] & NICIntRXIE) == 0 {
+		return
+	}
+	n.core.PumpIRQ(cpu, true)
 }
 
 // TXResyncs counts TX ring pointer resyncs on bad descriptors or writes behind txSlot.

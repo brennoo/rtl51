@@ -412,7 +412,10 @@ func (n *NICCore) ClearIntStatus(mask uint32) {
 
 // PumpIRQ asserts External Interrupt 1 (TCON.3 / IE1) when rxIEEnabled and RXIS are both set.
 func (n *NICCore) PumpIRQ(cpu *mcs51.CPU, rxIEEnabled bool) {
-	PumpEX1IRQWithTracer(cpu, rxIEEnabled, (n.rxIntSts.Load()&n.cfg.RXIntBit) != 0, n.tracer.Load(), "nic-rx")
+	if !rxIEEnabled || (n.rxIntSts.Load()&n.cfg.RXIntBit) == 0 {
+		return
+	}
+	PumpEX1IRQWithTracer(cpu, true, true, n.tracer.Load(), "nic-rx")
 }
 
 func (n *NICCore) stageNextRXLocked() {

@@ -157,11 +157,11 @@ The DW8051 samples external interrupt inputs once per instruction cycle on the r
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.WriteDirect` setting `irqInhibit`, `CPU.pendingIRQMask`, `CPU.stepTimersAndInterrupts`, `CPU.advanceTimers`, `CPU.checkInterruptsMask`, `CPU.dispatchISR` adding `vectorCycles = 4`), [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`CPU.Step` capturing `preFlags`, clearing `irqInhibit`, `case 0x32` `RETI` setting `irqInhibit`)
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.WriteDirect` setting `irqInhibit`, `CPU.dispatchableIRQMask`, `CPU.pendingIRQMaskFor`, `CPU.stepTimersAndInterrupts`, `CPU.advanceTimers`, `CPU.checkInterruptsMask`, `CPU.dispatchISR` adding `vectorCycles = 4`), [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`CPU.Step` capturing `enMask`/`preFlags`, clearing `irqInhibit`, `case 0x32` `RETI` setting `irqInhibit`)
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestInterruptLatency` (verifies 1-instruction hold-off after `SETB EA` and `RETI`, 5-cycle minimum latency on last-cycle timer overflows, `SETB TF0`, Idle Mode overflow wakeups, cycle-4 vs cycle-5 `MUL AB` overflow detection, 13-cycle `RETI` + `MUL AB` maximum latency, and `CLR TF0` cancellation), `TestNaturalAndEqualPriorityInterruptArbitration` (verifies 1-instruction hold-off on writes to `IP`, `EIE`, and `EIP`)
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestInterruptLatency` (verifies 1-instruction hold-off after `SETB EA` and `RETI`, 5-cycle minimum latency on last-cycle timer overflows, `SETB TF0`, Idle Mode overflow wakeups, cycle-4 vs cycle-5 `MUL AB` overflow detection, 13-cycle `RETI` + `MUL AB` maximum latency, and `CLR TF0` cancellation), `TestNaturalAndEqualPriorityInterruptArbitration` (verifies 1-instruction hold-off on writes to `IP`, `EIE`, and `EIP`), `TestAdvanceTimersSinglePassMatchesSingleCycleReference` (differential sweep against a 1-cycle reference across `clk/12`, `clk/4`, `clk/2`, timer modes, and serial TX), `TestInterruptLatencyClk12PrescalerAndMasking` (verifies `clk/12` phase latency, masked flag isolation, priority preemption, and `PFI` with `EA = 0`)
 
 ### References
 
@@ -169,4 +169,4 @@ The DW8051 samples external interrupt inputs once per instruction cycle on the r
 
 ### Caveats
 
-- `CPU.Step()` captures `preFlags` before opcode execution and splits multi-cycle timer advancement when timer interrupts are enabled (`advanceTimers(cycles - 1)` before `advanceTimers(1)`), modeling the `1`-cycle interrupt detection pipeline overlap alongside the `4`-cycle vector `LCALL` (`5` cycles total). Sub-cycle `C1`–`C4` external pin edge sampling remains modeled at instruction boundaries via `PumpIRQ`/`PumpRX`.
+- `CPU.Step()` captures `enMask` and `preFlags` before opcode execution and computes single-pass `advanceTimers(cycles, trackEarly)` timer overflows (tracking overflows within the first `cycles - 1` cycles whenever timer/serial0 interrupts are enabled in `enMask`), modeling the `1`-cycle interrupt detection pipeline overlap alongside the `4`-cycle vector `LCALL` (`5` cycles total). Sub-cycle `C1`–`C4` external pin edge sampling remains modeled at instruction boundaries via `PumpIRQ`/`PumpRX`.
