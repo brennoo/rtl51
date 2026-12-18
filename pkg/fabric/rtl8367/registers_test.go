@@ -3,6 +3,7 @@ package rtl8367
 import (
 	"bytes"
 	"encoding/binary"
+	"strings"
 	"testing"
 
 	"github.com/brennoo/rtl51/pkg/chip/regmap"
@@ -754,5 +755,119 @@ func TestMirroringSwitchMACAndRTCT(t *testing.T) {
 	fab.Reset()
 	if got := fab.SwitchMAC(); got != baseMAC {
 		t.Fatalf("Fabric.SwitchMAC() after Reset = %x, want %x", got, baseMAC)
+	}
+}
+
+func TestEX0PortLinkInterruptGatingAnd8051Vector(t *testing.T) {
+	var traceBuf bytes.Buffer
+	tr := soc.NewTracer(&traceBuf, soc.TraceIRQ, soc.TraceText)
+	fab, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B), Tracer: tr}, fabric.Callbacks{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a := fab.ASIC
+	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+	fab.AttachCPU(cpu)
+
+	// Attaching ports 1 & 3 sets RegPortLinkUpInd (0x1107) and RegIntrStatus (0x1102) bit 0; W1C clears individually.
+	a.SetPortAttached(1, true)
+	a.SetPortAttached(3, true)
+	if got := a.ReadReg16(RegPortLinkUpInd); got != (1<<1)|(1<<3) {
+		t.Fatalf("after attach RegPortLinkUpInd = 0x%04X, want 0x000A", got)
+	}
+	if got := a.ReadReg16(RegIntrStatus); got != IntrLinkChangeBit {
+		t.Fatalf("after attach RegIntrStatus = 0x%04X, want 0x%04X", got, IntrLinkChangeBit)
+	}
+	a.WriteReg16(RegPortLinkUpInd, 1<<1)
+	if got := a.ReadReg16(RegPortLinkUpInd); got != 1<<3 {
+		t.Fatalf("after W1C bit 1 RegPortLinkUpInd = 0x%04X, want 0x0008", got)
+	}
+	a.SetPortAttached(3, false)
+	if got := a.ReadReg16(RegPortLinkDownInd); got != 1<<3 {
+		t.Fatalf("after detach RegPortLinkDownInd = 0x%04X, want 0x0008", got)
+	}
+
+	// Level-sensitive mode (IT0 = 0): gated by RegIntrCtrl (0x1101) & IntrLinkChangeBit.
+	cpu.SetRawSFR(mcs51.SFR_TCON, 0x20) // TF0=1, IT0=0
+	a.WriteReg16(RegIntrCtrl, IntrLinkChangeBit)
+	fab.PumpIRQ(cpu)
+	if got := cpu.RawSFR(mcs51.SFR_TCON); got != 0x22 {
+		t.Fatalf("level assert TCON = 0x%02X, want 0x22", got)
+	}
+	if !strings.Contains(traceBuf.String(), "assert rtl8367-link") {
+		t.Fatalf("missing EX0 assert trace: %q", traceBuf.String())
+	}
+	// While int0_n is asserted low by PumpEX0IRQ, Timer 0 with GATE0=1 must not count.
+	cpu.SetRawSFR(mcs51.SFR_CKCON, 0x09)
+	cpu.SetRawSFR(mcs51.SFR_TMOD, 0x09) // GATE0=1, Mode 1
+	cpu.SetRawSFR(mcs51.SFR_TCON, 0x12) // TR0=1, IE0=1
+	cpu.StepTimersAndInterrupts(1)
+	if got := cpu.RawSFR(mcs51.SFR_TL0); got != 0 {
+		t.Fatalf("Timer 0 counted while GATE0=1 and int0_n low: TL0=%d", got)
+	}
+
+	// Clearing RegIntrCtrl releases IE0 and releases int0_n high so Timer 0 GATE0 resumes.
+	traceBuf.Reset()
+	a.WriteReg16(RegIntrCtrl, 0)
+	fab.PumpIRQ(cpu)
+	if got := cpu.RawSFR(mcs51.SFR_TCON); got != 0x10 {
+		t.Fatalf("after clearing RegIntrCtrl TCON = 0x%02X, want 0x10", got)
+	}
+	if !strings.Contains(traceBuf.String(), "deassert rtl8367-link") {
+		t.Fatalf("missing EX0 deassert trace: %q", traceBuf.String())
+	}
+	cpu.StepTimersAndInterrupts(1)
+	if got := cpu.RawSFR(mcs51.SFR_TL0); got != 1 {
+		t.Fatalf("Timer 0 did not resume after int0_n deasserted: TL0=%d", got)
+	}
+
+	// Restoring RegIntrCtrl reasserts; W1C on RegIntrStatus clears EX0Pending.
+	a.WriteReg16(RegIntrCtrl, IntrLinkChangeBit)
+	fab.PumpIRQ(cpu)
+	if !a.EX0Pending() || cpu.RawSFR(mcs51.SFR_TCON)&0x02 == 0 {
+		t.Fatalf("restoring RegIntrCtrl did not reassert EX0: pending=%v TCON=0x%02X", a.EX0Pending(), cpu.RawSFR(mcs51.SFR_TCON))
+	}
+	a.WriteReg16(RegIntrStatus, IntrLinkChangeBit)
+	fab.PumpIRQ(cpu)
+	if a.EX0Pending() || cpu.RawSFR(mcs51.SFR_TCON)&0x02 != 0 {
+		t.Fatalf("W1C RegIntrStatus did not deassert EX0: pending=%v TCON=0x%02X", a.EX0Pending(), cpu.RawSFR(mcs51.SFR_TCON))
+	}
+
+	// Edge-sensitive mode (IT0 = 1) end-to-end 8051 ISR vectoring to VecExt0 (0x0003).
+	var a8 asm8051
+	a8.emit(0x02, 0x00, 0x30) // 0x0000: LJMP 0x0030
+	// Pad up to 0x0003 (already at offset 3): EX0 ISR clears 0x1102 and increments XDATA[0x0000].
+	a8.emit(0x90, 0x00, 0x00, 0xE0, 0x04, 0xF0) // MOV DPTR,#0; MOVX A,@DPTR; INC A; MOVX @DPTR,A
+	a8.writeReg16(RegIntrStatus, IntrLinkChangeBit)
+	a8.writeReg16(RegPortLinkUpInd, 0x00FF)
+	a8.emit(0x32) // RETI
+	for len(a8.b) < 0x30 {
+		a8.emit(0x00)
+	}
+	a8.writeReg16(RegIntrCtrl, IntrLinkChangeBit)
+	a8.movDirectImm(mcs51.SFR_TCON, 0x01) // IT0=1
+	a8.movDirectImm(mcs51.SFR_IE, 0x81)   // EA=1, EX0=1
+	a8.halt()
+
+	h := newTestCPUHarness(t, ChipIDRTL8370B, a8.b)
+	h.step(64)
+	if h.CPU.XDATA[0x0000] != 0 {
+		t.Fatalf("spurious EX0 before link transition: XDATA[0]=%d", h.CPU.XDATA[0x0000])
+	}
+	h.Fabric.SetPortAttached(2, true)
+	h.step(64)
+	if got := h.CPU.XDATA[0x0000]; got != 1 {
+		t.Fatalf("after link up XDATA[0] = %d, want 1", got)
+	}
+	if h.ASIC.EX0Pending() {
+		t.Fatal("EX0 ISR did not clear RegIntrStatus")
+	}
+
+	// Reset clears pending EX0 status even with attached ports.
+	h.Fabric.SetPortAttached(4, true)
+	h.Fabric.Reset()
+	if h.ASIC.EX0Pending() || h.ASIC.ReadReg16(RegIntrStatus) != 0 || h.ASIC.ReadReg16(RegPortLinkUpInd) != 0 {
+		t.Fatalf("Reset left pending EX0 state: status=0x%04X up=0x%04X",
+			h.ASIC.ReadReg16(RegIntrStatus), h.ASIC.ReadReg16(RegPortLinkUpInd))
 	}
 }

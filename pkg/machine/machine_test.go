@@ -421,13 +421,18 @@ func TestMachineCPUUnsupportedWiring(t *testing.T) {
 	for _, ev := range snap {
 		got[ev.Subsystem+":"+ev.Key] = ev
 	}
-	for _, key := range []string{"dw8051:spc-fnc", "dw8051:scon1", "dw8051:sbuf1", "dw8051:eicon"} {
+	for _, key := range []string{"dw8051:spc-fnc"} {
 		ev, ok := got[key]
 		if !ok {
 			t.Fatalf("missing CPU unsupported event %q; snapshot=%+v", key, snap)
 		}
 		if !ev.HasCPU || ev.FirstPC < 0x0010 {
 			t.Fatalf("event %q missing CPU context: %+v", key, ev)
+		}
+	}
+	for _, modeled := range []string{"dw8051:scon1", "dw8051:sbuf1", "dw8051:eicon"} {
+		if _, ok := got[modeled]; ok {
+			t.Fatalf("modeled DW8051 feature %q unexpectedly reported unsupported: %+v", modeled, snap)
 		}
 	}
 }

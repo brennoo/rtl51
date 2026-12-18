@@ -75,8 +75,9 @@ func (f *Fabric) SetTracer(t *soc.Tracer) {
 	}
 }
 
-// PumpIRQ asserts EX1 (IE1) when NIC RX interrupts are pending and enabled.
+// PumpIRQ asserts EX0 (IE0) on port link changes and EX1 (IE1) when NIC RX interrupts are pending and enabled.
 func (f *Fabric) PumpIRQ(cpu *mcs51.CPU) {
+	f.ASIC.PumpEX0IRQ(cpu)
 	f.NIC.PumpIRQ(cpu)
 }
 

@@ -38,8 +38,8 @@ Unlike the DS80C320, the DW8051 does **not** implement framing-error detection o
 
 ### Implementation
 
-- Source: [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.AttachCPU`, `UARTConsole.Send`, `UARTConsole.PumpRX`, `UARTConsole.Reset`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`Machine.SendSerial`, `Machine.StepBatch`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_SCON`, `SFR_SBUF`, `CPU.SetSerialTIPending`, `CPU.tryDispatchPriorityLevel`), [`pkg/firmware/image.go`](../../pkg/firmware/image.go) (`ImageInfo.SerialBaud`, `ImageInfo.SerialIRQDrivenTX`)
-- Relevant registers/constants: `SFR_SCON` (`0x98`), `SFR_SBUF` (`0x99`), `VecSerial` (`0x0023`)
+- Source: [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.AttachCPU`, `UARTConsole.Send`, `UARTConsole.PumpRX`, `UARTConsole.Reset`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`Machine.SendSerial`, `Machine.StepBatch`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_SCON`, `SFR_SBUF`, `SFR_SCON1`, `SFR_SBUF1`, `CPU.SetSerialTIPending`, `CPU.ReceiveSerial1`, `CPU.tryDispatchPriorityLevel`), [`pkg/firmware/image.go`](../../pkg/firmware/image.go) (`ImageInfo.SerialBaud`, `ImageInfo.SerialIRQDrivenTX`)
+- Relevant registers/constants: `SFR_SCON` (`0x98`), `SFR_SBUF` (`0x99`), `VecSerial` (`0x0023`), `SFR_SCON1` (`0xC0`), `SFR_SBUF1` (`0xC1`), `VecSerial1` (`0x003B`)
 
 How `UARTConsole` models `Serial Port 0`:
 
@@ -49,10 +49,12 @@ How `UARTConsole` models `Serial Port 0`:
    - When the emulator flag `SerialIRQDrivenTX == true` (set on `ProfileRTLPlayground` to support TX-ISR code paths as tested in `TestUARTConsolePolledAndIRQDrivenTX` and `TestSoCInterruptDrivenUARTTX`, even though the `v0_1_alpha` `RTLPlayground` binaries in `firmwares/` poll TX via `JBC TI, $`), `SCON` writes honor `CLR TI` (`0xC2 0x99`) and `SBUF` writes arm `CPU.SetSerialTIPending(true)` so `tryDispatchPriorityLevel()` dispatches `VecSerial` once per transmitted byte without re-entering infinitely if an RX-only ISR leaves `TI = 1`.
 3. **RX buffering and echo cooldown (`rxCooldown`):** Whereas real DW8051 hardware drops an incoming frame if `RI == 1`, `PumpRX()` holds queued host bytes in `rxBuf` and pops the next byte into `SBUF` (setting `RI` `SCON.0 = 1`) only once firmware clears `RI == 0` (`CLR RI`, `0xC2 0x98`). When firmware clears `RI` (`1 -> 0`), `UARTConsole` imposes a `2,000`-step `rxCooldown` before latching the next queued host byte so echo `putchar` XON/XOFF checks (`JNB RI, ...`) do not prematurely swallow the next input character.
 
+4. **`Serial Port 1` (`SCON1` `0xC0`, `SBUF1` `0xC1`, `ES1` `0x003B`):** Modeled directly in `pkg/mcs51` (`WriteDirect(SFR_SBUF1, ...)` asserts `TI_1 = SCON1.1`, `CPU.ReceiveSerial1(b)` delivers RX bytes when `REN_1 = SCON1.4` is set and `RI_1 = SCON1.0` is clear, and `IE.6`/`IP.6` dispatch `VecSerial1` without auto-clearing `RI_1`/`TI_1`). No host `UARTConsole` stream is attached to Port 1 because switch firmwares only use Port 0.
+
 ### Tests
 
 - Existing:
-  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestInterruptLatency` (persistent `RI` re-entry after `RETI + 1`), `TestSerialTXInterruptOneShot`
+  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestInterruptLatency` (persistent `RI` re-entry after `RETI + 1`), `TestSerialTXInterruptOneShot`, `TestSerialPort1AndES1Interrupt`
   - [`pkg/soc/uart_test.go`](../../pkg/soc/uart_test.go): `TestUARTConsolePolledAndIRQDrivenTX`, `TestUARTConsoleRXCooldownAndReset`
   - [`pkg/machine/machine_rtl837x_test.go`](../../pkg/machine/machine_rtl837x_test.go): `TestSoCInterruptDrivenUARTTX`, plus non-`-short` boot tests `TestBootSWTG118ASV2` and `TestBootRTLPlayground`
 - Needed: None.

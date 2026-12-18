@@ -17,13 +17,13 @@ This matrix is generated from the authoritative descriptors in [`pkg/chip`](../p
 
 | Category | Feature | RTL8372 / RTL8373 | RTL8367C / RTL8370B |
 | :--- | :--- | :--- | :--- |
-| Core | DW8051 4-clock CPU, timers 0-2, extended IRQ | **supported** — 4-clock core, dual DPTR, CKCON, Timers 0-2 (incl. T0 Mode 3), Idle mode, INT0-5 | **supported** — 4-clock core, dual DPTR, CKCON, Timers 0-2 (incl. T0 Mode 3), Idle mode, INT0-5 |
+| Core | DW8051 4-clock CPU, timers 0-2, extended IRQ | **supported** — 4-clock core, dual DPTR, CKCON, Timers 0-2 (incl. T0 Mode 3, GATE, C/T, T2EX), Idle/Stop modes, all 13 IRQs (PFI, ES1, WDTI, INT0-5) | **supported** — 4-clock core, dual DPTR, CKCON, Timers 0-2 (incl. T0 Mode 3, GATE, C/T, T2EX), Idle/Stop modes, all 13 IRQs (PFI, ES1, WDTI, INT0-5) |
 | Core | PSBANK (0x96) + SFR_BANK_RET (0xBB) code banking | **supported** — 16 KB common + 85 banks (4 MB max) via PSBANK + SFR_BANK_RET | **supported** — 16 KB common + banked code via PSBANK + SFR_BANK_RET |
 | Peripherals | SPI NOR flash controller (0x03/0x0B/0xBB, 0x48/0x4B/0x5A/0x9F) | **supported** — In-memory copy-on-write NOR, 0x4B UID, 0x48 SecReg, 0x5A SFDP, 0x9F JEDEC ID | **supported** — In-memory copy-on-write NOR, 0x4B UID, 0x48 SecReg, 0x5A SFDP, 0x9F JEDEC ID |
 | Peripherals | UART0 serial console (SCON/SBUF) | **supported** — UART0 polling and IRQ-driven TX/RX | **supported** — UART0 polling console (SCON/SBUF) |
 | Peripherals | Indirect switchcore SFR register bus (0xA0..0xA7) | **supported** — 32-bit switchcore + SDS (0x93/0x94) + SMI (0xC2..0xC5) | **supported** — 16-bit split-staged switchcore SFR bus (0xA0..0xA7) |
 | Peripherals | Dynamic DW8051 clock divider register | **supported** — Reg 0x6040[5:4] clock divider (125 / 62.5 / 31.25 / 20.8 MHz) | **supported** — RegDW8051Rdy (0x1336) strap divider |
-| Peripherals | Switchcore port/link interrupt (EX0 / int0_n) | **supported** — Reg 0x5F84/0x5F34/0x5F30 EX0 (int0_n) link-change IRQ (level & edge) | **unsupported** — Switchcore port/link IRQ unmodeled |
+| Peripherals | Switchcore port/link interrupt (EX0 / int0_n) | **supported** — Reg 0x5F84/0x5F34/0x5F30 EX0 (int0_n) link-change IRQ (level & edge) | **supported** — Reg 0x1101/0x1102/0x1106/0x1107 EX0 (int0_n) link-change IRQ (level & edge) |
 | NIC | CPU NIC DMA rings (0xB3..0xB7), 0x8899 v4 tags, TX csum offload, EX1 | **supported** — 0x2800 RX / 0x1000 TX rings, 0x8899 v4 tags, checksum offload, EX1 | **supported** — 0x1800 RX / 0x1000 TX rings, BE length desc, 0x8899 v4 tags, csum offload, EX1 |
 | PHY | Internal/external PHY & SerDes register access | **supported** — Clause 45 copper PHY + SerDes indirect/direct pages | **supported** — Direct (0x2000..0x2FFF) & indirect (0x1D15, 0x1F00..0x1F04) GPHY OCP, BMCR/BMSR/ANAR/GBCR, pause, patch_ready, RTCT (0xA422/0xA436/0xA438) |
 | Control | Chip / DW8051 / switchcore / NIC software reset | **supported** — RegReset chip reset (bit 0) and NIC reset (bit 2) | **supported** — RegChipReset (0x1322) chip, switchcore, and DW8051 resets |

@@ -1,6 +1,6 @@
 # DW8051 Interrupt Controller
 
-This note documents the Synopsys DW8051 standard (6-source) and extended (13-source) interrupt units, priority arbitration, flag semantics, interrupt latency, and how [`pkg/mcs51`](../../pkg/mcs51) and [`pkg/fabric/rtl837x`](../../pkg/fabric/rtl837x) model them.
+This note documents the Synopsys DW8051 standard (6-source) and extended (13-source) interrupt units, priority arbitration, flag semantics, interrupt latency, and how [`pkg/mcs51`](../../pkg/mcs51), [`pkg/fabric/rtl837x`](../../pkg/fabric/rtl837x), and [`pkg/fabric/rtl8367`](../../pkg/fabric/rtl8367) model them.
 
 ---
 
@@ -45,18 +45,19 @@ Control SFR addresses and bit-addressability:
 - **Confirmed (`EX0` gating & `INT2`/`INT3` wakeup priority):**
   - `EX0` (`int0_n`, `0x0003`): Silicon probing (`IT0 = 0`) confirms switchcore `Reg 0x5F84` (`0x42`) and 10-port mask `Reg 0x5F34` (`0x03FF`) directly gate `int0_n` (`TCON.1` `IE0` clears immediately when either register is zeroed and reasserts when restored). Enabled (`SETB EX0`) **only** by unmanaged images (`SWTG118AS-v1.0-unmanaged@0x1F3F: d2 a8`, `SWTG024AS-v2-RTL8372N`); managed full-dump bootloaders reuse `0x0003` for code (so managed runtimes and `RTLPlayground` explicitly `CLR EX0`). Modeled via [`pkg/fabric/rtl837x/registers.go`](../../pkg/fabric/rtl837x/registers.go) (`ASIC.PumpEX0IRQ`) and [`pkg/soc/irq.go`](../../pkg/soc/irq.go) (`PumpEX0IRQ`).
   - `INT2` (`0x0043`, low priority) and `INT3` (`0x004B`, high priority via `SETB PX3`) are enabled in unmanaged images and `RTLPlayground`: `INT2` clears `EXIF.4`, executes `ORL PCON, #0x01` (Idle Mode), and adds `10` to `IRAM[0x1E]` (`'Z'` in `RTLPlayground`), while `INT3` clears `EXIF.5` and adds `20` to `IRAM[0x1E]` (`'W'` in `RTLPlayground`). Silicon probing **Confirms** that inside a low-priority ISR, `PCON.IDL` (`PCON.0 = 1`) **ignores** pending enabled low-priority interrupts and **only wakes when a high-priority interrupt fires** (`TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`), explaining why `INT3` requires `PX3 = 1` (pause/congestion sleep & wake purpose **Inferred** from twin threshold blocks at `Reg 0x5F88`–`0x5FC8`). Unmodeled in `pkg/fabric/rtl837x`.
-- **Strong evidence / Inferred unused:** `ET1` (`0x001B`), `ET2` (`0x002B`, Timer 2 runs only as a baud generator where `TF2` never sets), `INT4` (`0x0053`), `INT5` (`0x005B`), `Serial Port 1` (`ES1`, `0x003B`), `pfi` (`0x0033`), and `wdti` (`0x0063`) never contain an `LJMP` in any of the 16 images—their vector slots hold ordinary code, constant tables, or `RETI` stubs (`pfi`/`wdti`/`ES1`/`EICON` are not modeled in `pkg/mcs51`; `ET1`, `ET2`, and `INT2`–`INT5` are modeled).
+- **Strong evidence / Inferred unused:** `ET1` (`0x001B`), `ET2` (`0x002B`, Timer 2 runs only as a baud generator where `TF2` never sets), `INT4` (`0x0053`), `INT5` (`0x005B`), `Serial Port 1` (`ES1`, `0x003B`), `pfi` (`0x0033`), and `wdti` (`0x0063`) never contain an `LJMP` in any of the 16 RTL837x images—their vector slots hold ordinary code, constant tables, or `RETI` stubs. All 13 DW8051 interrupt sources (`PFI`, `ES1`, `WDTI`, `ET1`, `ET2`, and `INT0`–`INT5`) are modeled in [`pkg/mcs51`](../../pkg/mcs51), and RTL8367 switchcore link-change `EX0` (`0x1101`/`0x1102`/`0x1106`/`0x1107`) is modeled in [`pkg/fabric/rtl8367`](../../pkg/fabric/rtl8367).
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.checkInterrupts`, `CPU.tryDispatchPriorityLevel`, `CPU.dispatchISR`), [`pkg/fabric/rtl837x/nic.go`](../../pkg/fabric/rtl837x/nic.go) (`NIC.PumpIRQ`), [`pkg/firmware/container.go`](../../pkg/firmware/container.go) (`AssembleFullFlash` synthesizing `LJMP 0x10xx` vector-forwarding stubs across `VecReset`, `VecExt0`..`VecTimer2`, and `VecExt2`..`VecExt5` when expanding standalone update images to full-flash layout)
-- Relevant constants: `VecReset` (`0x0000`), `VecExt0` (`0x0003`), `VecTimer0` (`0x000B`), `VecExt1` (`0x0013`), `VecTimer1` (`0x001B`), `VecSerial` (`0x0023`), `VecTimer2` (`0x002B`), `VecExt2` (`0x0043`), `VecExt3` (`0x004B`), `VecExt4` (`0x0053`), `VecExt5` (`0x005B`), `extInterrupts = 4`, `exifFlagShift = 4`, `extVectorStep = 8`
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.checkInterrupts`, `CPU.checkInterruptsMask`, `CPU.tryDispatchPriorityLevel`, `CPU.dispatchISR`, `CPU.SetPFI`, `CPU.TriggerWDTI`, `CPU.ReceiveSerial1`), [`pkg/fabric/rtl837x/nic.go`](../../pkg/fabric/rtl837x/nic.go) (`NIC.PumpIRQ`), [`pkg/fabric/rtl8367/registers.go`](../../pkg/fabric/rtl8367/registers.go) (`ASIC.PumpEX0IRQ`), [`pkg/firmware/container.go`](../../pkg/firmware/container.go) (`AssembleFullFlash` synthesizing `LJMP 0x10xx` vector-forwarding stubs across `VecReset`, `VecExt0`..`VecTimer2`, and `VecExt2`..`VecExt5` when expanding standalone update images to full-flash layout)
+- Relevant constants: `VecReset` (`0x0000`), `VecExt0` (`0x0003`), `VecTimer0` (`0x000B`), `VecExt1` (`0x0013`), `VecTimer1` (`0x001B`), `VecSerial` (`0x0023`), `VecTimer2` (`0x002B`), `VecPFI` (`0x0033`), `VecSerial1` (`0x003B`), `VecExt2` (`0x0043`), `VecExt3` (`0x004B`), `VecExt4` (`0x0053`), `VecExt5` (`0x005B`), `VecWDTI` (`0x0063`), `extInterrupts = 4`, `exifFlagShift = 4`, `extVectorStep = 8`
 
 ### Tests
 
 - Existing:
-  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestTimer1AndInterruptPriorityPreemption`, `TestInterruptLatency`, `TestExternalInterrupts`, `TestIdleModePCONWakesOnInterrupt`, `TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`, `TestSerialTXInterruptOneShot`, `TestNaturalAndEqualPriorityInterruptArbitration`
+  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestTimer1AndInterruptPriorityPreemption`, `TestInterruptLatency`, `TestExternalInterrupts`, `TestIdleModePCONWakesOnInterrupt`, `TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`, `TestSerialTXInterruptOneShot`, `TestNaturalAndEqualPriorityInterruptArbitration`, `TestPFIPriorityTierAndNesting`, `TestSerialPort1AndES1Interrupt`, `TestWDTIInterruptAndPriority`
   - [`pkg/fabric/rtl837x/nic_test.go`](../../pkg/fabric/rtl837x/nic_test.go): `TestNICRXInterruptFlow`
+  - [`pkg/fabric/rtl8367/registers_test.go`](../../pkg/fabric/rtl8367/registers_test.go): `TestEX0PortLinkInterruptGatingAnd8051Vector`
   - [`pkg/machine/machine_test.go`](../../pkg/machine/machine_test.go): `TestExpandedUpdateForwardsAllModeledInterruptVectors`
 
 ### References
@@ -66,8 +67,7 @@ Control SFR addresses and bit-addressability:
 
 ### Caveats
 
-- `PFI` (`0x0033`), `WDTI` (`0x0063`), `ES1` (`0x003B`), and `EICON` (`0xD8`) are not modeled in `pkg/mcs51`.
-- See external-pin and UART TX one-shot caveats in the sections below.
+- See external-pin and UART0 TX one-shot caveats in the sections below.
 
 ---
 
@@ -87,16 +87,16 @@ Executing `RETI` (`0x32`) pops the 16-bit return `PC` from the internal RAM stac
 
 ### Applicability to RTL837x
 
-- **Inferred from `DW8051_core` specification:** Standard 2-level (`IP`/`EIP` High vs. Low) preemption applies across all modeled RTL837x interrupt sources; unmanaged firmware and `RTLPlayground` configure `EIP.1 = 1` (`PX3 = 1`) alongside low-priority `EX2` (though `INT2`/`INT3` are never asserted in `rtl51`).
+- **Inferred from `DW8051_core` specification:** Three hardware priority levels (`PFI` > `IP`/`EIP` High > Low) apply across all 13 DW8051 interrupt sources; unmanaged firmware and `RTLPlayground` configure `EIP.1 = 1` (`PX3 = 1`) alongside low-priority `EX2` (though `INT2`/`INT3` are never asserted in `rtl51`).
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.irqActiveMask`, `CPU.checkInterrupts`, `CPU.tryDispatchPriorityLevel`, `CPU.dispatchISR`), [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`case 0x32` `RETI`)
-- Relevant state: `irqActiveMask` (`bit 0` = low-priority ISR active, `bit 1` = high-priority ISR active)
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.irqActiveMask`, `CPU.checkInterrupts`, `CPU.checkInterruptsMask`, `CPU.tryDispatchPriorityLevel`, `CPU.dispatchISR`), [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`case 0x32` `RETI`)
+- Relevant state: `irqActiveMask` (`irqPrioLow = 0x01`, `irqPrioHigh = 0x02`, `irqPrioHighest = 0x04` for `PFI`)
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimer1AndInterruptPriorityPreemption` (Timer 1 High preempting Timer 0 Low), `TestExternalInterrupts` (`INT2` High via `EIP.0` preempting Timer 0 Low), `TestNaturalAndEqualPriorityInterruptArbitration` (verifies higher-natural-priority equal-level sources wait until `RETI`)
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimer1AndInterruptPriorityPreemption` (Timer 1 High preempting Timer 0 Low), `TestExternalInterrupts` (`INT2` High via `EIP.0` preempting Timer 0 Low), `TestNaturalAndEqualPriorityInterruptArbitration` (verifies all 13 natural priorities and equal-level wait until `RETI`), `TestPFIPriorityTierAndNesting` (verifies `PFI` ignoring `EA`, 3-level preemption/unwind, and Idle Mode wakeup)
 
 ### References
 
@@ -104,7 +104,7 @@ Executing `RETI` (`0x32`) pops the 16-bit return `PC` from the internal RAM stac
 
 ### Caveats
 
-- `pfi` third priority tier is not modeled (unused on RTL837x).
+- None for 3-tier arbitration.
 
 ---
 
@@ -147,7 +147,7 @@ The DW8051 samples external interrupt inputs once per instruction cycle on the r
 
 ### Hardware behavior
 
-- **Instruction completion and 1-instruction hold-off:** The DW8051 always finishes the instruction in progress before servicing an interrupt. If that instruction is **`RETI`** or **any write to `IE`, `IP`, `EIE`, or `EIP`**, the core executes **one additional program instruction** before vectoring to any pending interrupt. This guarantees `RETI` cannot re-enter an ISR before advancing the interrupted task by at least one instruction (enabling hardware single-stepping); as a derived consequence, instruction pairs beginning with an `IE`/`IP` write execute their following instruction before any newly unmasked interrupt can vector.
+- **Instruction completion and 1-instruction hold-off:** The DW8051 always finishes the instruction in progress before servicing an interrupt. If that instruction is **`RETI`** or **any write to `IE`, `IP`, `EIE`, `EIP`, or `EICON`**, the core executes **one additional program instruction** before vectoring to any pending interrupt. This guarantees `RETI` cannot re-enter an ISR before advancing the interrupted task by at least one instruction (enabling hardware single-stepping); as a derived consequence, instruction pairs beginning with an `IE`/`IP`/`EICON` write execute their following instruction before any newly unmasked interrupt can vector.
 - **Hardware vectoring (`LCALL`) and response latency:** Servicing an accepted interrupt pushes `PC` onto the stack and loads the target vector via an internal **`4`-instruction-cycle (`16 clk`) `LCALL`**.
   - **Minimum response time:** **`5` instruction cycles (`20 clk`)** — `1` cycle to sample/detect the interrupt plus `4` cycles for the hardware `LCALL`.
   - **Maximum response time:** **`13` instruction cycles (`52 clk`)** — stated by the databook for an interrupt arriving at the start of `RETI` followed by `MUL AB` or `DIV AB`: `1` (detect) `+ 3` (remaining `RETI` cycles) `+ 5` (`MUL`/`DIV`) `+ 4` (vector `LCALL`) `= 13` instruction cycles (assuming `MOVX` stretch `<= 3`; by the same formula, a 9-cycle `MOVX` with `stretch = 7` after `RETI` derives `1 + 3 + 9 + 4 = 17` instruction cycles).

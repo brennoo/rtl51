@@ -93,10 +93,18 @@ func (a *ASIC) refreshPortStatus(port uint8) {
 	if (a.attachedMask>>port)&1 == 0 || !res.AdminEnabled || !res.LinkOK {
 		a.Regs[RegPort0Status+uint16(port)] = 0
 		a.bmsrLinkLatchedLow |= 1 << port
-		if prevUp && a.Regs[RegLUTCfg]&LUTCfgLinkDownAgeoutBit != 0 {
-			a.FlushL2(fabric.FlushFilter{PortMask: 1 << port})
+		if prevUp {
+			a.Regs[RegPortLinkDownInd] |= 1 << port
+			a.Regs[RegIntrStatus] |= IntrLinkChangeBit
+			if a.Regs[RegLUTCfg]&LUTCfgLinkDownAgeoutBit != 0 {
+				a.FlushL2(fabric.FlushFilter{PortMask: 1 << port})
+			}
 		}
 		return
+	}
+	if !prevUp {
+		a.Regs[RegPortLinkUpInd] |= 1 << port
+		a.Regs[RegIntrStatus] |= IntrLinkChangeBit
 	}
 
 	var status uint16

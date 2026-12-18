@@ -8,7 +8,7 @@ var specRTL837x = Spec{
 	ReferenceDoc: "reference/rtl837x-core-configuration.md",
 	models:       []ModelSpec{ModelRTL8372, ModelRTL8373},
 	Caps: CapTable{m: map[FeatureID]FeatureSupport{
-		FeatureDW8051Core:    {Status: StatusSupported, Notes: "4-clock core, dual DPTR, CKCON, Timers 0-2 (incl. T0 Mode 3), Idle mode, INT0-5"},
+		FeatureDW8051Core:    {Status: StatusSupported, Notes: "4-clock core, dual DPTR, CKCON, Timers 0-2 (incl. T0 Mode 3, GATE, C/T, T2EX), Idle/Stop modes, all 13 IRQs (PFI, ES1, WDTI, INT0-5)"},
 		FeatureCodeBanking:   {Status: StatusSupported, Notes: "16 KB common + 85 banks (4 MB max) via PSBANK + SFR_BANK_RET"},
 		FeatureSPIFlash:      {Status: StatusSupported, Notes: "In-memory copy-on-write NOR, 0x4B UID, 0x48 SecReg, 0x5A SFDP, 0x9F JEDEC ID"},
 		FeatureUART:          {Status: StatusSupported, Notes: "UART0 polling and IRQ-driven TX/RX"},

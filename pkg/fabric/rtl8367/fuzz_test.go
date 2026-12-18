@@ -130,7 +130,8 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 		regs := []uint16{
 			RegTableAccessCtrl, RegTableAccessAddr, RegTableWriteData0, RegTableWriteData0 + 1, RegTableWriteData0 + 2,
 			RegL2FlushCtrl0, RegL2FlushCtrl1, RegL2FlushCtrl2, RegL2FlushCtrl3,
-			RegMIBAddress, RegMIBCtrl0, RegIndrectAccessCtrl, RegIndrectAccessAddr,
+			RegMIBAddress, RegMIBCtrl0, RegIntrCtrl, RegIntrStatus, RegPortLinkDownInd, RegPortLinkUpInd,
+			RegIndrectAccessCtrl, RegIndrectAccessAddr,
 			RegDW8051Rdy, 0x09DA, 0x0302, 0x0900, 0x1410, 0x000F, 0x038C,
 		}
 		for i := 0; i+4 <= len(ops); i += 4 {

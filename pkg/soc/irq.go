@@ -28,6 +28,7 @@ func PumpEX0IRQ(cpu *mcs51.CPU, pending bool, prevPending *bool, tracer *Tracer,
 	if cpu == nil {
 		return
 	}
+	cpu.SetINT0Pin(!pending)
 	wasPending := false
 	if prevPending != nil {
 		wasPending = *prevPending

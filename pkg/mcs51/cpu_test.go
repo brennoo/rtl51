@@ -1448,28 +1448,31 @@ func TestSFRResetDefaultsAndHardwiredBits(t *testing.T) {
 			t.Fatalf("%s -> ReadDirect = 0x%02X, want 0x%02X", c.name, got, c.want)
 		}
 	}
-	if calls != 2 { // SPC_FNC=0xFF and EICON=0xFF
-		t.Fatalf("OnUnsupported calls = %d, want 2", calls)
+	if calls != 1 { // SPC_FNC=0xFF only
+		t.Fatalf("OnUnsupported calls = %d, want 1", calls)
 	}
 }
 
 func TestNaturalAndEqualPriorityInterruptArbitration(t *testing.T) {
 	// 1. Natural priority order when all equal-priority sources are pending simultaneously:
-	// EX0 > ET0 > EX1 > ET1 > ES0 > ET2 > INT2 > INT3 > INT4 > INT5.
+	// PFI (highest) > EX0 > ET0 > EX1 > ET1 > ES0 > ET2 > ES1 > INT2 > INT3 > INT4 > INT5 > WDTI.
 	order := []struct {
 		vec   uint16
 		clear func(c *CPU)
 	}{
+		{VecPFI, func(c *CPU) { c.WriteDirect(SFR_EICON, c.ReadDirect(SFR_EICON)&^eiconEPFI) }},
 		{VecExt0, func(c *CPU) { c.WriteDirect(SFR_IE, c.ReadDirect(SFR_IE)&^0x01) }},
 		{VecTimer0, func(c *CPU) { c.WriteDirect(SFR_IE, c.ReadDirect(SFR_IE)&^0x02) }},
 		{VecExt1, func(c *CPU) { c.WriteDirect(SFR_IE, c.ReadDirect(SFR_IE)&^0x04) }},
 		{VecTimer1, func(c *CPU) { c.WriteDirect(SFR_IE, c.ReadDirect(SFR_IE)&^0x08) }},
 		{VecSerial, func(c *CPU) { c.WriteDirect(SFR_SCON, 0); c.WriteDirect(SFR_IE, c.ReadDirect(SFR_IE)&^0x10) }},
 		{VecTimer2, func(c *CPU) { c.WriteDirect(SFR_T2CON, 0); c.WriteDirect(SFR_IE, c.ReadDirect(SFR_IE)&^0x20) }},
+		{VecSerial1, func(c *CPU) { c.WriteDirect(SFR_SCON1, 0); c.WriteDirect(SFR_IE, c.ReadDirect(SFR_IE)&^0x40) }},
 		{VecExt2, func(c *CPU) { c.WriteDirect(SFR_EXIF, c.ReadDirect(SFR_EXIF)&^0x10) }},
 		{VecExt2 + 8, func(c *CPU) { c.WriteDirect(SFR_EXIF, c.ReadDirect(SFR_EXIF)&^0x20) }},
 		{VecExt2 + 16, func(c *CPU) { c.WriteDirect(SFR_EXIF, c.ReadDirect(SFR_EXIF)&^0x40) }},
 		{VecExt2 + 24, func(c *CPU) { c.WriteDirect(SFR_EXIF, c.ReadDirect(SFR_EXIF)&^0x80) }},
+		{VecWDTI, func(c *CPU) { c.WriteDirect(SFR_EICON, c.ReadDirect(SFR_EICON)&^eiconWDTI) }},
 	}
 
 	rom := make([]byte, 0x200)
@@ -1480,9 +1483,11 @@ func TestNaturalAndEqualPriorityInterruptArbitration(t *testing.T) {
 	cpu.SetRawSFR(SFR_TCON, 0xAA) // IE0, TF0, IE1, TF1 all set
 	cpu.SetRawSFR(SFR_SCON, 0x01) // RI set
 	cpu.SetRawSFR(SFR_T2CON, 0x80)
+	cpu.SetRawSFR(SFR_SCON1, 0x01) // RI_1 set
 	cpu.WriteDirect(SFR_EXIF, 0xF0)
-	cpu.WriteDirect(SFR_EIE, 0x0F)
-	cpu.WriteDirect(SFR_IE, 0xBF) // EA + ET2 + ES0 + ET1 + EX1 + ET0 + EX0
+	cpu.WriteDirect(SFR_EICON, eiconEPFI|eiconPFI|eiconWDTI)
+	cpu.WriteDirect(SFR_EIE, 0x1F) // EWDI + EX5..EX2
+	cpu.WriteDirect(SFR_IE, 0xFF)  // EA + ES1 + ET2 + ES0 + ET1 + EX1 + ET0 + EX0
 
 	for i, step := range order {
 		cpu.irqActiveMask = 0
@@ -1615,22 +1620,22 @@ func TestCPUOnUnsupported(t *testing.T) {
 		events = append(events, key+":"+detail)
 	}
 
-	// Quiet writes: PCON (Idle/Stop/SMOD0), SPC_FNC=0, SCON1=0, EICON=0x00/0x40.
+	// Quiet writes: PCON (Idle/Stop/SMOD0), SPC_FNC=0, SCON1=0/0x80, SBUF1=0x55, EICON=0x00/0x40/0x08.
 	cpu.WriteDirect(SFR_PCON, 0x81)
 	cpu.WriteDirect(SFR_PCON, 0x02)
 	cpu.WriteDirect(SFR_SPC_FNC, 0x00)
 	cpu.WriteDirect(SFR_SCON1, 0x00)
-	cpu.WriteDirect(SFR_EICON, 0x00)
-	cpu.WriteDirect(SFR_EICON, 0x40)
-	if len(events) != 0 {
-		t.Fatalf("benign writes emitted unsupported events: %v", events)
-	}
-
-	// Positive writes across all 4 remaining unmodeled triggers.
-	cpu.WriteDirect(SFR_SPC_FNC, 0x01)
 	cpu.WriteDirect(SFR_SCON1, 0x80)
 	cpu.WriteDirect(SFR_SBUF1, 0x55)
-	cpu.WriteDirect(SFR_EICON, 0x08) // WDTI
+	cpu.WriteDirect(SFR_EICON, 0x00)
+	cpu.WriteDirect(SFR_EICON, 0x40)
+	cpu.WriteDirect(SFR_EICON, 0x08)
+	if len(events) != 0 {
+		t.Fatalf("modeled writes emitted unsupported events: %v", events)
+	}
+
+	// Positive write for remaining unmodeled SPC_FNC.0 (WRS).
+	cpu.WriteDirect(SFR_SPC_FNC, 0x01)
 
 	// Reset preserves OnUnsupported callback.
 	cpu.Reset()
@@ -1638,9 +1643,6 @@ func TestCPUOnUnsupported(t *testing.T) {
 
 	want := []string{
 		"spc-fnc:SPC_FNC=0x01",
-		"scon1:SCON1=0x80",
-		"sbuf1:SBUF1=0x55",
-		"eicon:EICON=0x08",
 		"spc-fnc:SPC_FNC=0x01",
 	}
 	if len(events) != len(want) {
@@ -1809,5 +1811,457 @@ func TestInstructionLenMatchesStepFetches(t *testing.T) {
 		if got := InstructionLen(byte(op)); got != fetches {
 			t.Fatalf("opcode 0x%02X: InstructionLen = %d, Step fetched %d instruction byte(s)", op, got, fetches)
 		}
+	}
+}
+
+func TestPFIPriorityTierAndNesting(t *testing.T) {
+	// Main: 0x0000 -> LJMP 0x0080 (0x0080: SJMP $)
+	// Low EX0 (0x0003): INC 0x30; SJMP $ (loops until preempted by High ET0)
+	// High ET0 (0x000B): INC 0x31; NOP; RETI
+	// Highest PFI (0x0033): INC 0x32; ANL EICON, #~0x10; RETI
+	rom := make([]byte, 0x100)
+	copy(rom[0x0000:], []byte{0x02, 0x00, 0x80})
+	copy(rom[0x0080:], []byte{0x80, 0xFE})
+	copy(rom[VecExt0:], []byte{0x05, 0x30, 0x00, 0x32}) // INC 0x30; NOP; RETI
+	copy(rom[VecTimer0:], []byte{0x05, 0x31, 0x00, 0x32})
+	copy(rom[VecPFI:], []byte{0x05, 0x32, 0x53, SFR_EICON, ^eiconPFI, 0x32})
+
+	cpu := newFlatCPU(rom)
+	cpu.Step() // LJMP 0x0080
+
+	// 1. PFI ignores EA=0 and vectors when EPFI=1 and PFI=1.
+	cpu.WriteDirect(SFR_IE, 0x00) // EA=0
+	cpu.WriteDirect(SFR_EICON, eiconEPFI)
+	cpu.SetPFI(true)
+	cpu.Step() // SJMP $ -> vectors to VecPFI despite EA=0
+	if cpu.PC != VecPFI {
+		t.Fatalf("PFI with EA=0: PC = 0x%04X, want 0x%04X", cpu.PC, VecPFI)
+	}
+	cpu.SetPFI(false) // release pin before ISR clears PFI flag
+	cpu.Step()        // INC 0x32
+	cpu.Step()        // ANL EICON, #~0x10
+	cpu.Step()        // RETI -> 0x0080
+	if cpu.IRAM[0x32] != 1 || cpu.PC != 0x0080 || cpu.irqActiveMask != 0 {
+		t.Fatalf("after PFI RETI: [0x32]=%d PC=0x%04X active=0x%02X", cpu.IRAM[0x32], cpu.PC, cpu.irqActiveMask)
+	}
+
+	// 2. 3-level nesting: Low EX0 -> preempted by High ET0 -> preempted by Highest PFI -> RETI unwinds all 3.
+	cpu.WriteDirect(SFR_IP, 0x02) // PT0=1 (High), PX0=0 (Low)
+	cpu.WriteDirect(SFR_IE, 0x83) // EA=1, ET0=1, EX0=1
+	cpu.SetRawSFR(SFR_TCON, 0x02) // IE0=1
+	cpu.Step()                    // SJMP $ -> vectors to VecExt0 (Low)
+	if cpu.PC != VecExt0 || cpu.irqActiveMask != irqPrioLow {
+		t.Fatalf("entered Low EX0: PC=0x%04X active=0x%02X", cpu.PC, cpu.irqActiveMask)
+	}
+	cpu.SetRawSFR(SFR_TCON, 0x20) // TF0=1 -> preempts Low EX0
+	cpu.Step()                    // INC 0x30 -> vectors to VecTimer0 (High)
+	if cpu.PC != VecTimer0 || cpu.irqActiveMask != (irqPrioLow|irqPrioHigh) {
+		t.Fatalf("preempted into High ET0: PC=0x%04X active=0x%02X", cpu.PC, cpu.irqActiveMask)
+	}
+	cpu.SetPFI(true)
+	cpu.Step() // INC 0x31 -> preempts High ET0 into VecPFI (Highest)
+	if cpu.PC != VecPFI || cpu.irqActiveMask != (irqPrioLow|irqPrioHigh|irqPrioHighest) {
+		t.Fatalf("preempted into PFI: PC=0x%04X active=0x%02X", cpu.PC, cpu.irqActiveMask)
+	}
+	// While PFI is active, re-asserting PFI must not self-preempt.
+	cpu.Step() // INC 0x32
+	if cpu.PC != VecPFI+2 {
+		t.Fatalf("PFI self-preempted: PC=0x%04X", cpu.PC)
+	}
+	cpu.SetPFI(false)
+	cpu.Step() // ANL EICON, #~0x10
+	cpu.Step() // RETI -> returns to VecTimer0+2 (High)
+	if cpu.PC != VecTimer0+2 || cpu.irqActiveMask != (irqPrioLow|irqPrioHigh) {
+		t.Fatalf("RETI from PFI: PC=0x%04X active=0x%02X", cpu.PC, cpu.irqActiveMask)
+	}
+	cpu.Step() // NOP in ET0
+	cpu.Step() // RETI -> returns to VecExt0+2 (Low)
+	if cpu.PC != VecExt0+2 || cpu.irqActiveMask != irqPrioLow {
+		t.Fatalf("RETI from High ET0: PC=0x%04X active=0x%02X", cpu.PC, cpu.irqActiveMask)
+	}
+	cpu.Step() // NOP in EX0
+	cpu.Step() // RETI -> returns to main (0x0080)
+	if cpu.PC != 0x0080 || cpu.irqActiveMask != 0 || cpu.IRAM[0x30] != 1 || cpu.IRAM[0x31] != 1 || cpu.IRAM[0x32] != 2 {
+		t.Fatalf("final unwind: PC=0x%04X active=0x%02X counts=[%d,%d,%d]",
+			cpu.PC, cpu.irqActiveMask, cpu.IRAM[0x30], cpu.IRAM[0x31], cpu.IRAM[0x32])
+	}
+
+	// 3. PFI level persistence: while SetPFI(true) remains asserted, clearing EICON.4 re-asserts it after RETI + 1.
+	cpu.SetPFI(true)
+	cpu.Step() // vectors to VecPFI
+	cpu.Step() // INC 0x32
+	cpu.Step() // ANL EICON -> cleared, but pfiPin re-asserts it
+	cpu.Step() // RETI -> 0x0080 (with 1-instr hold-off)
+	if cpu.PC != 0x0080 || (cpu.ReadDirect(SFR_EICON)&eiconPFI) == 0 {
+		t.Fatalf("held pfiPin did not re-latch EICON.4: PC=0x%04X EICON=0x%02X", cpu.PC, cpu.ReadDirect(SFR_EICON))
+	}
+	cpu.SetPFI(false)
+	cpu.Step() // executes 1 instruction at 0x0080, then re-enters VecPFI once before pin dropped
+	if cpu.PC != VecPFI {
+		t.Fatalf("expected re-entry on held PFI after RETI+1, got PC=0x%04X", cpu.PC)
+	}
+	for range 3 {
+		cpu.Step()
+	}
+
+	// 4. PFI wakes Idle Mode even with EA=0 and inside a High-priority ISR, and honors EICON write hold-off.
+	romIdle := make([]byte, 0x100)
+	copy(romIdle[0x0000:], []byte{
+		0x43, SFR_PCON, 0x01, // ORL PCON, #0x01
+		0x05, 0x33, // INC 0x33
+		0x75, SFR_EICON, eiconEPFI | eiconPFI, // MOV EICON, #0x30 (must hold off 1 instruction)
+		0x00,       // NOP (executes before VecPFI)
+		0x80, 0xFE, // SJMP $
+	})
+	copy(romIdle[VecPFI:], []byte{0x05, 0x34, 0x53, SFR_EICON, ^eiconPFI, 0x32})
+	cIdle := newFlatCPU(romIdle)
+	cIdle.WriteDirect(SFR_IE, 0x00) // EA=0
+	cIdle.WriteDirect(SFR_EICON, eiconEPFI)
+	cIdle.irqActiveMask = irqPrioHigh // simulate inside High-priority ISR
+	cIdle.Step()                      // ORL PCON, #0x01
+	cIdle.SetPFI(true)
+	cIdle.Step() // wakes Idle Mode -> VecPFI
+	if cIdle.PC != VecPFI || cIdle.ReadDirect(SFR_PCON)&pconIdle != 0 {
+		t.Fatalf("PFI did not wake Idle Mode with EA=0 inside High ISR: PC=0x%04X PCON=0x%02X",
+			cIdle.PC, cIdle.ReadDirect(SFR_PCON))
+	}
+	cIdle.SetPFI(false)
+	for range 3 {
+		cIdle.Step()
+	}
+	cIdle.irqActiveMask = 0
+	cIdle.Step() // INC 0x33 -> PC=0x0005
+	cIdle.Step() // MOV EICON, #0x30 -> PC=0x0008 (hold-off!)
+	if cIdle.PC != 0x0008 {
+		t.Fatalf("EICON write vectored without 1-instruction hold-off: PC=0x%04X", cIdle.PC)
+	}
+	cIdle.Step() // NOP -> vectors to VecPFI
+	if cIdle.PC != VecPFI {
+		t.Fatalf("after EICON hold-off PC=0x%04X, want VecPFI", cIdle.PC)
+	}
+
+	// 5. PFI does NOT wake Stop Mode (PCON.1).
+	cStop := newFlatCPU(romIdle)
+	cStop.WriteDirect(SFR_EICON, eiconEPFI)
+	cStop.WriteDirect(SFR_PCON, pconStop)
+	cStop.SetPFI(true)
+	cStop.Step()
+	if cStop.PC != 0x0000 || cStop.ReadDirect(SFR_PCON)&pconStop == 0 || cStop.ReadDirect(SFR_EICON)&eiconPFI != 0 {
+		t.Fatalf("PFI woke or latched in Stop Mode: PC=0x%04X PCON=0x%02X EICON=0x%02X",
+			cStop.PC, cStop.ReadDirect(SFR_PCON), cStop.ReadDirect(SFR_EICON))
+	}
+}
+
+func TestSerialPort1AndES1Interrupt(t *testing.T) {
+	// Reproduces RTL8372 silicon Mode-2 probe (MOV SCON1,#0x80; MOV SBUF1,#0x55 -> SCON1=0x82)
+	// plus ES1 (0x003B) TX/RX interrupt dispatch, IE.6/IP.6 control, and ReceiveSerial1 overrun rules.
+	rom := make([]byte, 0x100)
+	copy(rom[0x0000:], []byte{
+		0x75, SFR_SCON1, 0x80, // MOV SCON1, #0x80 (Mode 2)
+		0x75, SFR_SBUF1, 0x55, // MOV SBUF1, #0x55 -> sets TI_1 (0x82)
+		0x80, 0xFE, // SJMP $
+	})
+	copy(rom[VecSerial1:], []byte{
+		0x05, 0x30, // INC 0x30
+		0x53, SFR_SCON1, 0xFC, // ANL SCON1, #0xFC (clear RI_1 and TI_1)
+		0x32, // RETI
+	})
+	// Low Timer 0 ISR at 0x000B: NOP; RETI
+	copy(rom[VecTimer0:], []byte{0x00, 0x32})
+
+	cpu := newFlatCPU(rom)
+	cpu.Step() // MOV SCON1, #0x80
+	cpu.Step() // MOV SBUF1, #0x55
+	if got := cpu.ReadDirect(SFR_SCON1); got != 0x82 {
+		t.Fatalf("SCON1 after Mode-2 SBUF1 write = 0x%02X, want 0x82", got)
+	}
+
+	// Enable EA=1, ES1=1 (IE.6), PS1=1 (IP.6) -> enters VecSerial1 on TI_1, even preempting Low ET0.
+	cpu.WriteDirect(SFR_IP, 0x40)
+	cpu.WriteDirect(SFR_IE, 0xC2) // EA + ES1 + ET0
+	cpu.irqActiveMask = irqPrioLow
+	cpu.Step() // SJMP $ -> preempted into VecSerial1
+	if cpu.PC != VecSerial1 {
+		t.Fatalf("ES1 high-prio TI_1: PC = 0x%04X, want 0x%04X", cpu.PC, VecSerial1)
+	}
+	cpu.Step() // INC 0x30
+	// Before ANL SCON1, TI_1 is still set (not auto-cleared by hardware).
+	if cpu.ReadDirect(SFR_SCON1)&sconTI == 0 {
+		t.Fatal("TI_1 was unexpectedly auto-cleared on ES1 ISR entry")
+	}
+	cpu.Step() // ANL SCON1, #0xFC
+	cpu.Step() // RETI -> returns to 0x0006
+	if cpu.IRAM[0x30] != 1 || cpu.PC != 0x0006 {
+		t.Fatalf("after ES1 RETI: [0x30]=%d PC=0x%04X", cpu.IRAM[0x30], cpu.PC)
+	}
+	cpu.irqActiveMask = 0
+
+	// ReceiveSerial1 requires REN_1 (SCON1.4) and drops overrun when RI_1 == 1.
+	if cpu.ReceiveSerial1(0xA1) {
+		t.Fatal("ReceiveSerial1 accepted byte while REN_1=0")
+	}
+	cpu.WriteDirect(SFR_SCON1, 0x50) // Mode 1 + REN_1=1
+	if !cpu.ReceiveSerial1(0xA5) {
+		t.Fatal("ReceiveSerial1 rejected byte with REN_1=1 and RI_1=0")
+	}
+	if cpu.ReceiveSerial1(0xB6) {
+		t.Fatal("ReceiveSerial1 overwrote SBUF1 while RI_1=1")
+	}
+	if got := cpu.ReadDirect(SFR_SBUF1); got != 0xA5 {
+		t.Fatalf("SBUF1 = 0x%02X, want 0xA5", got)
+	}
+	cpu.Step() // vectors to VecSerial1 on RI_1
+	if cpu.PC != VecSerial1 {
+		t.Fatalf("ES1 on RI_1: PC = 0x%04X, want 0x%04X", cpu.PC, VecSerial1)
+	}
+
+	// Custom SFRWriteHook on SFR_SBUF1 still triggers TI_1 (SCON1.1) post-write side effect.
+	var hookedTX byte
+	cpu.WriteDirect(SFR_SCON1, 0x80)
+	cpu.SetSFRHooks(SFR_SBUF1, nil, func(c *CPU, a, v byte) {
+		hookedTX = v
+		c.SetRawSFR(a, v)
+	})
+	cpu.WriteDirect(SFR_SBUF1, 0x3C)
+	if hookedTX != 0x3C || cpu.ReadDirect(SFR_SCON1) != 0x82 {
+		t.Fatalf("hooked SBUF1 write: hookedTX=0x%02X SCON1=0x%02X, want 0x3C, 0x82", hookedTX, cpu.ReadDirect(SFR_SCON1))
+	}
+}
+
+func TestWDTIInterruptAndPriority(t *testing.T) {
+	rom := make([]byte, 0x100)
+	copy(rom[0x0000:], []byte{0x80, 0xFE}) // SJMP $
+	copy(rom[VecExt5:], []byte{0x05, 0x30, 0x53, SFR_EXIF, 0x7F, 0x32})
+	copy(rom[VecWDTI:], []byte{0x05, 0x31, 0x53, SFR_EICON, ^eiconWDTI, 0x32})
+
+	cpu := newFlatCPU(rom)
+	cpu.WriteDirect(SFR_IE, 0x80)  // EA=1
+	cpu.WriteDirect(SFR_EIE, 0x18) // EWDI=1 (bit 4) + EX5=1 (bit 3)
+
+	// Equal low priority: INT5 beats WDTI in natural priority order.
+	cpu.WriteDirect(SFR_EXIF, 0x88) // IE5=1
+	cpu.TriggerWDTI()
+	if cpu.ReadDirect(SFR_EICON)&eiconWDTI == 0 {
+		t.Fatal("TriggerWDTI did not set EICON.3")
+	}
+	cpu.Step() // SJMP $ -> VecExt5 first
+	if cpu.PC != VecExt5 {
+		t.Fatalf("equal priority INT5 vs WDTI: PC = 0x%04X, want VecExt5", cpu.PC)
+	}
+	for range 3 {
+		cpu.Step()
+	}
+	cpu.Step() // SJMP $ -> now VecWDTI
+	if cpu.PC != VecWDTI {
+		t.Fatalf("pending WDTI after INT5: PC = 0x%04X, want VecWDTI", cpu.PC)
+	}
+	cpu.Step() // INC 0x31 (EICON.3 must remain set until SW clears it)
+	if cpu.ReadDirect(SFR_EICON)&eiconWDTI == 0 {
+		t.Fatal("EICON.3 was unexpectedly auto-cleared on WDTI entry")
+	}
+	cpu.Step() // ANL EICON
+	cpu.Step() // RETI
+
+	// High priority PWDI (EIP.4) preempts Low INT5.
+	cpu.WriteDirect(SFR_EIP, 0x10)
+	cpu.WriteDirect(SFR_EXIF, 0x88)
+	cpu.Step() // enters Low VecExt5
+	if cpu.PC != VecExt5 {
+		t.Fatalf("expected VecExt5, got 0x%04X", cpu.PC)
+	}
+	cpu.TriggerWDTI()
+	cpu.Step() // preempts into VecWDTI
+	if cpu.PC != VecWDTI {
+		t.Fatalf("high-prio PWDI did not preempt Low INT5: PC = 0x%04X", cpu.PC)
+	}
+}
+
+func TestExternalTimerCounterPinsAndGate(t *testing.T) {
+	// 1. PulseT0 in Modes 0, 1, 2, and Mode 3 (TL0 only; TH0 unaffected) + VecTimer0 overflow.
+	rom := make([]byte, 0x100)
+	copy(rom[0x0000:], []byte{0x80, 0xFE})
+	copy(rom[VecTimer0:], []byte{0x05, 0x30, 0x32})
+
+	cpu := newFlatCPU(rom)
+	// Mode 0 (13-bit): C/T0=1, TR0=1.
+	cpu.WriteDirect(SFR_TMOD, 0x04)
+	cpu.WriteDirect(SFR_TCON, 0x10)
+	cpu.WriteDirect(SFR_TH0, 0xFF)
+	cpu.WriteDirect(SFR_TL0, 0x1F)
+	cpu.PulseT0()
+	if cpu.ReadDirect(SFR_TH0) != 0x00 || cpu.ReadDirect(SFR_TL0)&0x1F != 0 || cpu.ReadDirect(SFR_TCON)&(1<<5) == 0 {
+		t.Fatalf("PulseT0 mode 0 rollover: TH0=0x%02X TL0=0x%02X TCON=0x%02X",
+			cpu.ReadDirect(SFR_TH0), cpu.ReadDirect(SFR_TL0), cpu.ReadDirect(SFR_TCON))
+	}
+
+	// Mode 1 (16-bit) + VecTimer0 trigger.
+	cpu.WriteDirect(SFR_TMOD, 0x05)
+	cpu.WriteDirect(SFR_TCON, 0x10)
+	cpu.WriteDirect(SFR_TH0, 0xFF)
+	cpu.WriteDirect(SFR_TL0, 0xFF)
+	cpu.WriteDirect(SFR_IE, 0x82) // EA + ET0
+	cpu.PulseT0()
+	cpu.Step() // SJMP $ -> VecTimer0
+	if cpu.PC != VecTimer0 {
+		t.Fatalf("PulseT0 mode 1 overflow did not vector to VecTimer0: PC=0x%04X", cpu.PC)
+	}
+	cpu.Step() // INC 0x30
+	cpu.Step() // RETI
+
+	// Mode 2 (8-bit auto-reload).
+	cpu.WriteDirect(SFR_IE, 0x00)
+	cpu.WriteDirect(SFR_TMOD, 0x06)
+	cpu.WriteDirect(SFR_TH0, 0xA5)
+	cpu.WriteDirect(SFR_TL0, 0xFF)
+	cpu.PulseT0()
+	if cpu.ReadDirect(SFR_TL0) != 0xA5 || cpu.ReadDirect(SFR_TCON)&(1<<5) == 0 {
+		t.Fatalf("PulseT0 mode 2 reload: TL0=0x%02X TCON=0x%02X", cpu.ReadDirect(SFR_TL0), cpu.ReadDirect(SFR_TCON))
+	}
+
+	// Mode 3 (split): PulseT0 increments TL0 only, leaving TH0 untouched; ignored when C/T0=0 or TR0=0 or Stop.
+	cpu.WriteDirect(SFR_TMOD, 0x07) // Mode 3, C/T0=1
+	cpu.WriteDirect(SFR_TL0, 0xFE)
+	cpu.WriteDirect(SFR_TH0, 0x42)
+	cpu.WriteDirect(SFR_TCON, 0x10) // TR0=1
+	cpu.PulseT0()
+	if cpu.ReadDirect(SFR_TL0) != 0xFF || cpu.ReadDirect(SFR_TH0) != 0x42 {
+		t.Fatalf("PulseT0 mode 3: TL0=0x%02X TH0=0x%02X, want 0xFF, 0x42", cpu.ReadDirect(SFR_TL0), cpu.ReadDirect(SFR_TH0))
+	}
+	cpu.WriteDirect(SFR_TCON, 0x00) // TR0=0 -> ignored
+	cpu.PulseT0()
+	cpu.WriteDirect(SFR_TCON, 0x10)
+	cpu.WriteDirect(SFR_TMOD, 0x03) // C/T0=0 -> ignored
+	cpu.PulseT0()
+	cpu.WriteDirect(SFR_TMOD, 0x07)
+	cpu.WriteDirect(SFR_PCON, pconStop) // Stop mode -> ignored
+	cpu.PulseT0()
+	if cpu.ReadDirect(SFR_TL0) != 0xFF {
+		t.Fatalf("PulseT0 incremented while disabled/Stop: TL0=0x%02X", cpu.ReadDirect(SFR_TL0))
+	}
+
+	// 2. PulseT1 in Modes 0/1/2, halted in Mode 3, and Timer 0 Mode 3 coexistence (no TF1).
+	cpu.Reset()
+	cpu.WriteDirect(SFR_TMOD, 0x60) // T1 Mode 2, C/T1=1
+	cpu.WriteDirect(SFR_TH1, 0xCC)
+	cpu.WriteDirect(SFR_TL1, 0xFF)
+	cpu.WriteDirect(SFR_TCON, 0x40) // TR1=1
+	cpu.PulseT1()
+	if cpu.ReadDirect(SFR_TL1) != 0xCC || cpu.ReadDirect(SFR_TCON)&(1<<7) == 0 {
+		t.Fatalf("PulseT1 mode 2: TL1=0x%02X TCON=0x%02X", cpu.ReadDirect(SFR_TL1), cpu.ReadDirect(SFR_TCON))
+	}
+	cpu.WriteDirect(SFR_TMOD, 0x70) // T1 Mode 3 -> halted
+	cpu.PulseT1()
+	if cpu.ReadDirect(SFR_TL1) != 0xCC {
+		t.Fatalf("PulseT1 incremented in Mode 3: TL1=0x%02X", cpu.ReadDirect(SFR_TL1))
+	}
+	cpu.WriteDirect(SFR_TMOD, 0x53) // T0 Mode 3, T1 Mode 1 C/T1=1
+	cpu.WriteDirect(SFR_TCON, 0x00) // TR1=0
+	cpu.WriteDirect(SFR_TH1, 0xFF)
+	cpu.WriteDirect(SFR_TL1, 0xFF)
+	cpu.PulseT1()
+	if cpu.ReadDirect(SFR_TH1) != 0 || cpu.ReadDirect(SFR_TL1) != 0 || cpu.ReadDirect(SFR_TCON)&(1<<7) != 0 {
+		t.Fatalf("PulseT1 T0-Mode3 coexistence: TH1=0x%02X TL1=0x%02X TCON=0x%02X",
+			cpu.ReadDirect(SFR_TH1), cpu.ReadDirect(SFR_TL1), cpu.ReadDirect(SFR_TCON))
+	}
+
+	// 3. GATE0 and GATE1 with SetINT0Pin / SetINT1Pin in both internal timer and external counter modes.
+	cpu.Reset()
+	cpu.WriteDirect(SFR_CKCON, 0x19) // T0M=1, T1M=1
+	cpu.WriteDirect(SFR_TMOD, 0x99)  // T1: GATE1=1 Mode 1; T0: GATE0=1 Mode 1
+	cpu.WriteDirect(SFR_TCON, 0x50)  // TR0=1, TR1=1
+	cpu.SetINT0Pin(false)
+	cpu.SetINT1Pin(false)
+	cpu.Step() // 1 cycle -> both gated off
+	if cpu.ReadDirect(SFR_TL0) != 0 || cpu.ReadDirect(SFR_TL1) != 0 {
+		t.Fatalf("GATE=1 did not block counting while pins low: TL0=%d TL1=%d", cpu.ReadDirect(SFR_TL0), cpu.ReadDirect(SFR_TL1))
+	}
+	cpu.SetINT0Pin(true)
+	cpu.SetINT1Pin(true)
+	cpu.Step() // SJMP $ = 3 cycles -> both count +3
+	if cpu.ReadDirect(SFR_TL0) != 3 || cpu.ReadDirect(SFR_TL1) != 3 {
+		t.Fatalf("GATE=1 did not resume counting when pins high: TL0=%d TL1=%d", cpu.ReadDirect(SFR_TL0), cpu.ReadDirect(SFR_TL1))
+	}
+	// External counter mode with GATE=1.
+	cpu.WriteDirect(SFR_TMOD, 0xDD) // GATE1|C/T1|Mode1, GATE0|C/T0|Mode1
+	cpu.SetINT0Pin(false)
+	cpu.SetINT1Pin(false)
+	cpu.PulseT0()
+	cpu.PulseT1()
+	if cpu.ReadDirect(SFR_TL0) != 3 || cpu.ReadDirect(SFR_TL1) != 3 {
+		t.Fatalf("GATE=1 did not block PulseT0/T1 while pins low: TL0=%d TL1=%d", cpu.ReadDirect(SFR_TL0), cpu.ReadDirect(SFR_TL1))
+	}
+	cpu.SetINT0Pin(true)
+	cpu.SetINT1Pin(true)
+	cpu.PulseT0()
+	cpu.PulseT1()
+	if cpu.ReadDirect(SFR_TL0) != 4 || cpu.ReadDirect(SFR_TL1) != 4 {
+		t.Fatalf("GATE=1 did not allow PulseT0/T1 when pins high: TL0=%d TL1=%d", cpu.ReadDirect(SFR_TL0), cpu.ReadDirect(SFR_TL1))
+	}
+
+	// 4. PulseT2 + TriggerT2EX + VecTimer2 non-auto-clearing TF2/EXF2.
+	rom2 := make([]byte, 0x100)
+	copy(rom2[0x0000:], []byte{0x80, 0xFE})
+	copy(rom2[VecTimer2:], []byte{0x05, 0x35, 0x32}) // INC 0x35; RETI (intentionally leaves TF2/EXF2 set)
+	c2 := newFlatCPU(rom2)
+
+	// Auto-reload counter mode with C/T2=1, TR2=1.
+	c2.WriteDirect(SFR_RCAP2H, 0x12)
+	c2.WriteDirect(SFR_RCAP2L, 0x34)
+	c2.WriteDirect(SFR_TH2, 0xFF)
+	c2.WriteDirect(SFR_TL2, 0xFF)
+	c2.WriteDirect(SFR_T2CON, 0x06) // TR2 | C/T2
+	c2.PulseT2()
+	if c2.ReadDirect(SFR_TH2) != 0x12 || c2.ReadDirect(SFR_TL2) != 0x34 || c2.ReadDirect(SFR_T2CON)&t2conTF2 == 0 {
+		t.Fatalf("PulseT2 auto-reload: TH2:TL2=%02X%02X T2CON=%02X", c2.ReadDirect(SFR_TH2), c2.ReadDirect(SFR_TL2), c2.ReadDirect(SFR_T2CON))
+	}
+	// TriggerT2EX ignored when EXEN2=0.
+	c2.WriteDirect(SFR_T2CON, 0x04) // TR2=1, EXEN2=0
+	c2.WriteDirect(SFR_TH2, 0xAA)
+	c2.WriteDirect(SFR_TL2, 0xBB)
+	c2.TriggerT2EX()
+	if c2.ReadDirect(SFR_T2CON)&t2conEXF2 != 0 || c2.ReadDirect(SFR_TH2) != 0xAA {
+		t.Fatalf("TriggerT2EX acted with EXEN2=0: T2CON=%02X TH2=%02X", c2.ReadDirect(SFR_T2CON), c2.ReadDirect(SFR_TH2))
+	}
+	// EXEN2=1, CP/RL2=1 (Capture): TH2:TL2 -> RCAP2H:RCAP2L + EXF2.
+	c2.WriteDirect(SFR_T2CON, 0x0D) // EXEN2 | TR2 | CP/RL2
+	c2.TriggerT2EX()
+	if c2.ReadDirect(SFR_RCAP2H) != 0xAA || c2.ReadDirect(SFR_RCAP2L) != 0xBB || c2.ReadDirect(SFR_T2CON)&t2conEXF2 == 0 {
+		t.Fatalf("TriggerT2EX capture: RCAP2=%02X%02X T2CON=%02X", c2.ReadDirect(SFR_RCAP2H), c2.ReadDirect(SFR_RCAP2L), c2.ReadDirect(SFR_T2CON))
+	}
+	// EXEN2=1, CP/RL2=0 (Auto-reload): RCAP2 -> TH2:TL2 + EXF2.
+	c2.WriteDirect(SFR_RCAP2H, 0x55)
+	c2.WriteDirect(SFR_RCAP2L, 0x66)
+	c2.WriteDirect(SFR_T2CON, 0x0C) // EXEN2 | TR2
+	c2.TriggerT2EX()
+	if c2.ReadDirect(SFR_TH2) != 0x55 || c2.ReadDirect(SFR_TL2) != 0x66 || c2.ReadDirect(SFR_T2CON)&t2conEXF2 == 0 {
+		t.Fatalf("TriggerT2EX reload: TH2:TL2=%02X%02X T2CON=%02X", c2.ReadDirect(SFR_TH2), c2.ReadDirect(SFR_TL2), c2.ReadDirect(SFR_T2CON))
+	}
+	// Baud-rate generator mode (RCLK|TCLK): PulseT2 never sets TF2, TriggerT2EX sets EXF2 without reload/capture.
+	c2.WriteDirect(SFR_RCAP2H, 0x99)
+	c2.WriteDirect(SFR_RCAP2L, 0x88)
+	c2.WriteDirect(SFR_TH2, 0xFF)
+	c2.WriteDirect(SFR_TL2, 0xFF)
+	c2.WriteDirect(SFR_T2CON, 0x3E) // RCLK | TCLK | EXEN2 | TR2 | C/T2
+	c2.PulseT2()
+	if c2.ReadDirect(SFR_TH2) != 0x99 || c2.ReadDirect(SFR_TL2) != 0x88 || c2.ReadDirect(SFR_T2CON)&t2conTF2 != 0 {
+		t.Fatalf("PulseT2 baud-gen: TH2:TL2=%02X%02X T2CON=%02X", c2.ReadDirect(SFR_TH2), c2.ReadDirect(SFR_TL2), c2.ReadDirect(SFR_T2CON))
+	}
+	c2.WriteDirect(SFR_TH2, 0x11)
+	c2.WriteDirect(SFR_TL2, 0x22)
+	c2.TriggerT2EX()
+	if c2.ReadDirect(SFR_TH2) != 0x11 || c2.ReadDirect(SFR_TL2) != 0x22 || c2.ReadDirect(SFR_T2CON)&t2conEXF2 == 0 {
+		t.Fatalf("TriggerT2EX baud-gen: TH2:TL2=%02X%02X T2CON=%02X", c2.ReadDirect(SFR_TH2), c2.ReadDirect(SFR_TL2), c2.ReadDirect(SFR_T2CON))
+	}
+	// VecTimer2 vectors on EXF2 and does NOT auto-clear EXF2 or TF2 on ISR entry.
+	c2.WriteDirect(SFR_IE, 0xA0) // EA + ET2
+	c2.Step()                    // SJMP $ -> VecTimer2
+	if c2.PC != VecTimer2 || c2.ReadDirect(SFR_T2CON)&t2conEXF2 == 0 {
+		t.Fatalf("VecTimer2 EXF2: PC=0x%04X T2CON=0x%02X", c2.PC, c2.ReadDirect(SFR_T2CON))
+	}
+	c2.Step() // INC 0x35
+	c2.Step() // RETI -> 0x0000
+	c2.Step() // 1 instruction after RETI -> re-enters VecTimer2 because EXF2 is still set
+	if c2.PC != VecTimer2 {
+		t.Fatalf("VecTimer2 did not re-enter with EXF2 still set: PC=0x%04X", c2.PC)
 	}
 }

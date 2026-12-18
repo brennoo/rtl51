@@ -147,6 +147,7 @@ func FuzzTimersAndInterrupts(f *testing.F) {
 				cpu.WriteDirect(addr, arg)
 			case 2:
 				cpu.WriteDirect(SFR_IE, 0)
+				cpu.WriteDirect(SFR_EICON, cpu.ReadDirect(SFR_EICON)&^eiconEPFI)
 				cpu.WriteDirect(SFR_PCON, 0x01)
 				cpu.Step()
 				if cpu.ReadDirect(SFR_PCON)&0x01 == 0 {

@@ -57,6 +57,11 @@ const (
 	RTL8367RegMIBCounter3            uint16 = 0x1003
 	RTL8367RegMIBAddress             uint16 = 0x1004
 	RTL8367RegMIBCtrl0               uint16 = 0x1005
+	RTL8367RegIntrPolarity           uint16 = 0x1100
+	RTL8367RegIntrCtrl               uint16 = 0x1101
+	RTL8367RegIntrStatus             uint16 = 0x1102
+	RTL8367RegPortLinkDownInd        uint16 = 0x1106
+	RTL8367RegPortLinkUpInd          uint16 = 0x1107
 	RTL8367RegSWC0                   uint16 = 0x1200
 	RTL8367RegSwitchMAC0             uint16 = 0x1209
 	RTL8367RegSwitchMAC1             uint16 = 0x120A
@@ -213,6 +218,7 @@ const (
 	RTL8367RLDPTxMaskDefault uint16 = 0x07FF
 
 	RTL8367MIBCtrl0GlobalResetBit uint16 = 1 << 1
+	RTL8367IntrLinkChangeBit      uint16 = 1 << 0
 
 	RTL8367ChipResetBit   uint16 = 1 << 0
 	RTL8367SwitchResetBit uint16 = 1 << 1

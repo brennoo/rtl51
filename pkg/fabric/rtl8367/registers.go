@@ -89,6 +89,11 @@ const (
 	RegMIBCounter3            = regmap.RTL8367RegMIBCounter3
 	RegMIBAddress             = regmap.RTL8367RegMIBAddress
 	RegMIBCtrl0               = regmap.RTL8367RegMIBCtrl0
+	RegIntrPolarity           = regmap.RTL8367RegIntrPolarity
+	RegIntrCtrl               = regmap.RTL8367RegIntrCtrl
+	RegIntrStatus             = regmap.RTL8367RegIntrStatus
+	RegPortLinkDownInd        = regmap.RTL8367RegPortLinkDownInd
+	RegPortLinkUpInd          = regmap.RTL8367RegPortLinkUpInd
 	RegCPUCtrl                = regmap.RTL8367RegCPUCtrl
 	CPUCtrlTagRXByteCountBit  = regmap.RTL8367CPUCtrlTagRXByteCountBit // 0=72-byte min RX padding, 1=64-byte min RX padding
 	RegChipID                 = regmap.RTL8367RegChipID
@@ -223,6 +228,7 @@ const (
 // RegMIBCtrl0 (0x1005) control/status bits and per-port MIB SRAM word offsets (stride 0x7C).
 const (
 	MIBCtrl0GlobalResetBit = regmap.RTL8367MIBCtrl0GlobalResetBit
+	IntrLinkChangeBit      = regmap.RTL8367IntrLinkChangeBit
 
 	mibMaxPorts   = 11
 	maxFrontPorts = 8
@@ -353,9 +359,10 @@ type ASIC struct {
 	bmsrLinkLatchedLow uint8
 	cyclesPerSecond    atomic.Uint64
 
-	cpu         *mcs51.CPU
-	tracer      atomic.Pointer[soc.Tracer]
-	unsupported soc.UnsupportedReporter
+	cpu            *mcs51.CPU
+	ex0PrevPending bool
+	tracer         atomic.Pointer[soc.Tracer]
+	unsupported    soc.UnsupportedReporter
 
 	OnRegRead     func(reg uint16) (uint16, bool)
 	OnRegWrite    func(reg uint16, val uint16)
@@ -452,6 +459,10 @@ func (a *ASIC) Reset() {
 	a.portAdminDisabled = 0
 	a.initDefaults()
 	a.refreshAllFrontPorts()
+	a.Regs[RegIntrStatus] = 0
+	a.Regs[RegPortLinkDownInd] = 0
+	a.Regs[RegPortLinkUpInd] = 0
+	a.ex0PrevPending = false
 }
 
 func (a *ASIC) initDefaults() {
@@ -587,6 +598,8 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 	case reg == RegMIBCtrl0:
 		a.Regs[RegMIBCtrl0] = 0
 		a.resetMIBs(val)
+	case reg == RegIntrStatus || reg == RegPortLinkDownInd || reg == RegPortLinkUpInd:
+		a.Regs[reg] &^= val
 	case reg == RegTableAccessCtrl:
 		a.Regs[RegTableAccessCtrl] = val
 		a.execTableAccess(val)
@@ -801,4 +814,14 @@ func (a *ASIC) ReadMIB64(port uint8, wordOff int) uint64 {
 		v |= uint64(a.ReadReg16(RegMIBCounter0+uint16(i))) << (16 * i)
 	}
 	return v
+}
+
+// EX0Pending reports whether an enabled RTL8367 switchcore interrupt is asserting int0_n.
+func (a *ASIC) EX0Pending() bool {
+	return (a.Regs[RegIntrStatus] & a.Regs[RegIntrCtrl]) != 0
+}
+
+// PumpEX0IRQ drives cpu's EX0 (TCON.1 / IE0) from EX0Pending and emits TraceIRQ events on transitions.
+func (a *ASIC) PumpEX0IRQ(cpu *mcs51.CPU) {
+	soc.PumpEX0IRQ(cpu, a.EX0Pending(), &a.ex0PrevPending, a.tracer.Load(), "rtl8367-link")
 }
