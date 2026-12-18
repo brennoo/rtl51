@@ -247,7 +247,8 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 		return nil
 	}
 
-	if proto := fabric.ClassifyIGMPMLD(&f); proto != fabric.IGMPProtoNone {
+	proto := fabric.ClassifyIGMPMLD(&f)
+	if proto != fabric.IGMPProtoNone {
 		switch s.asic.IGMPAction(srcPort, proto) {
 		case fabric.IGMPActionTrap:
 			out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
@@ -314,6 +315,10 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 			out = append(out, s.flood(srcPort, mcFlood, &f, vid, untag, vlanEn, false)...)
 			s.emitFloodExplain(srcPort, false, &f, vid, "", mcFlood, out)
 			return out
+		}
+		if proto == fabric.IGMPProtoNone && !s.asic.IPMCAllowed(srcPort, &f, da) {
+			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "ipmc-port-disabled", "", 0, nil)
+			return nil
 		}
 		switch s.asic.UnknownMCBehavior(srcPort, da, f.Etype) {
 		case UnknMCDrop, UnknMCDropExcludeRMA:

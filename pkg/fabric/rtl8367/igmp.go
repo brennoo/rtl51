@@ -1,6 +1,7 @@
 package rtl8367
 
 import (
+	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
 )
 
@@ -79,4 +80,40 @@ func (a *ASIC) FloodMask(da [6]byte) uint16 {
 	default:
 		return a.Regs[RegUnknUCFloodMask] & PortIsolationDefault
 	}
+}
+
+// IPMCAllowed models RTL8367S IGMP_PORTn_CONTROL bit 10 (0x0400) gating of non-bypassed
+// IPv4/IPv6 multicast data frames, honoring IGMP_MLD_CFG3 (0x1C15) bypass bits.
+func (a *ASIC) IPMCAllowed(port uint8, f *fabric.Frame, da [6]byte) bool {
+	if a.chipID != ChipIDRTL8367C || port >= mibMaxPorts {
+		return true
+	}
+	if a.Regs[IGMPPortCtrlReg(port)]&regmap.RTL8367IGMPPortCtrlIPMCEnBit != 0 {
+		return true
+	}
+	cfg3 := a.Regs[RegIGMPMLDCfg3]
+	if f.Etype == 0x0800 && fabric.IsIPv4MulticastMAC(da[:]) && len(f.Body) >= 22 {
+		l3 := f.Body[2:]
+		if l3[0]>>4 == 4 {
+			d0, d1, d2, d3 := l3[16], l3[17], l3[18], l3[19]
+			if d0 == 224 && d1 == 0 && d2 == 0 && cfg3&0x0004 != 0 {
+				return true
+			}
+			if d0 == 224 && d1 == 0 && d2 == 1 && cfg3&0x0008 != 0 {
+				return true
+			}
+			if d0 == 239 && d1 == 255 && d2 == 255 && d3 == 250 && cfg3&0x0010 != 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if f.Etype == 0x86DD && da[0] == 0x33 && da[1] == 0x33 && len(f.Body) >= 42 {
+		l3 := f.Body[2:]
+		if l3[0]>>4 == 6 && l3[24] == 0xFF && l3[25] == 0x02 && cfg3&0x0020 != 0 {
+			return true
+		}
+		return false
+	}
+	return true
 }
