@@ -284,7 +284,7 @@ func TestPcapSinkRecordsPortsAndCPUTag(t *testing.T) {
 	if err := sink.Close(); err != nil {
 		t.Fatalf("sink.Close: %v", err)
 	}
-	sink.Record(4, soc.PcapInbound, makeTestEth(bcast, macA, 0x0806))
+	sink.Record(4, soc.PcapInbound, 0, makeTestEth(bcast, macA, 0x0806))
 
 	raw := buf.Bytes()
 	if len(raw) < 28 || binary.LittleEndian.Uint32(raw[0:4]) != 0x0A0D0D0A {
@@ -293,8 +293,10 @@ func TestPcapSinkRecordsPortsAndCPUTag(t *testing.T) {
 	type epb struct {
 		pkt []byte
 		dir soc.PcapDirection
+		ts  uint64
 	}
 	var idbs int
+	var allTS []uint64
 	epbByIf := make(map[uint32][]epb)
 	for off := 0; off+8 <= len(raw); {
 		btype := binary.LittleEndian.Uint32(raw[off : off+4])
@@ -307,15 +309,25 @@ func TestPcapSinkRecordsPortsAndCPUTag(t *testing.T) {
 			idbs++
 		case 0x00000006:
 			ifID := binary.LittleEndian.Uint32(raw[off+8 : off+12])
+			ts := uint64(binary.LittleEndian.Uint32(raw[off+12:off+16]))<<32 | uint64(binary.LittleEndian.Uint32(raw[off+16:off+20]))
+			allTS = append(allTS, ts)
 			capLen := int(binary.LittleEndian.Uint32(raw[off+20 : off+24]))
 			opt := off + 28 + (capLen+3)&^3
 			if binary.LittleEndian.Uint16(raw[opt:]) != 2 || binary.LittleEndian.Uint16(raw[opt+2:]) != 4 {
 				t.Fatalf("EPB at %d missing epb_flags option", off)
 			}
 			dir := soc.PcapDirection(binary.LittleEndian.Uint32(raw[opt+4:]))
-			epbByIf[ifID] = append(epbByIf[ifID], epb{bytes.Clone(raw[off+28 : off+28+capLen]), dir})
+			epbByIf[ifID] = append(epbByIf[ifID], epb{bytes.Clone(raw[off+28 : off+28+capLen]), dir, ts})
 		}
 		off += blen
+	}
+	for i, ts := range allTS {
+		if ts >= 1_000_000 {
+			t.Fatalf("EPB[%d] timestamp = %d us, expected emulated microseconds (< 1s)", i, ts)
+		}
+		if i > 0 && ts < allTS[i-1] {
+			t.Fatalf("EPB[%d] timestamp %d < previous %d", i, ts, allTS[i-1])
+		}
 	}
 	if idbs != int(m.NumChipPorts()) {
 		t.Fatalf("IDB count = %d, want %d", idbs, m.NumChipPorts())

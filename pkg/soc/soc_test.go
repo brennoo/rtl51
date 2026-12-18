@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/brennoo/rtl51/pkg/board"
 )
@@ -145,9 +149,9 @@ func TestNewPcapSinkGenericTopology(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewPcapSink: %v", err)
 		}
-		sink.Record(0, PcapInbound, make([]byte, 60))
-		sink.Record(9, PcapOutbound, make([]byte, 60))
-		sink.Record(10, PcapInbound, make([]byte, 60)) // out of range, ignored
+		sink.Record(0, PcapInbound, 100, make([]byte, 60))
+		sink.Record(9, PcapOutbound, 200, make([]byte, 60))
+		sink.Record(10, PcapInbound, 300, make([]byte, 60)) // out of range, ignored
 		if err := sink.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
@@ -164,7 +168,7 @@ func TestNewPcapSinkGenericTopology(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewPcapSink: %v", err)
 		}
-		sink.Record(10, PcapInbound, make([]byte, 60))
+		sink.Record(10, PcapInbound, 400, make([]byte, 60))
 		if err := sink.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
@@ -185,6 +189,142 @@ func TestNewPcapSinkGenericTopology(t *testing.T) {
 		}
 		if epbCount != 1 {
 			t.Fatalf("EPB count = %d, want 1", epbCount)
+		}
+	})
+}
+
+func extractEPBTimestamps(t *testing.T, raw []byte) []uint64 {
+	t.Helper()
+	var out []uint64
+	for off := 0; off+8 <= len(raw); {
+		btype := binary.LittleEndian.Uint32(raw[off:])
+		blen := int(binary.LittleEndian.Uint32(raw[off+4:]))
+		if blen < 12 || off+blen > len(raw) || binary.LittleEndian.Uint32(raw[off+blen-4:]) != uint32(blen) {
+			t.Fatalf("invalid pcap block len %d at %d", blen, off)
+		}
+		if btype == 6 {
+			hi := binary.LittleEndian.Uint32(raw[off+12:])
+			lo := binary.LittleEndian.Uint32(raw[off+16:])
+			out = append(out, uint64(hi)<<32|uint64(lo))
+		}
+		off += blen
+	}
+	return out
+}
+
+func TestPcapSinkEmulatedTimestampsAndMonotonicity(t *testing.T) {
+	var buf bytes.Buffer
+	b := board.Profile{Name: "8GT", FrontToChip: []uint8{0, 1, 2, 3, 4, 5, 6, 7}}
+	sink, err := NewPcapSink(&buf, nil, b, 10, 9)
+	if err != nil {
+		t.Fatalf("NewPcapSink: %v", err)
+	}
+
+	pkt := make([]byte, 60)
+	sink.Record(0, PcapInbound, 0, pkt)
+	sink.Record(0, PcapInbound, 250_000, pkt)
+	sink.Record(0, PcapOutbound, 100_000, pkt) // backwards: must clamp to 250_000
+	sink.Record(9, PcapInbound, 5_000_000_123, pkt)
+
+	if err := sink.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	got := extractEPBTimestamps(t, buf.Bytes())
+	want := []uint64{0, 250_000, 250_000, 5_000_000_123}
+	if len(got) != len(want) {
+		t.Fatalf("EPB count = %d (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("EPB[%d] timestamp = %d, want %d", i, got[i], want[i])
+		}
+	}
+}
+
+type livePcapWriter struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	notify chan struct{}
+}
+
+func (w *livePcapWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	select {
+	case w.notify <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+func (w *livePcapWriter) snapshot() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return bytes.Clone(w.buf.Bytes())
+}
+
+func TestPcapSinkFlushesLiveBeforeClose(t *testing.T) {
+	b := board.Profile{Name: "8GT", FrontToChip: []uint8{0, 1, 2, 3, 4, 5, 6, 7}}
+
+	t.Run("writer_flushed_immediately", func(t *testing.T) {
+		lw := &livePcapWriter{notify: make(chan struct{}, 16)}
+		sink, err := NewPcapSink(lw, nil, b, 10, 9)
+		if err != nil {
+			t.Fatalf("NewPcapSink: %v", err)
+		}
+		defer func() { _ = sink.Close() }()
+
+		waitEPBs := func(want int) []uint64 {
+			deadline := time.After(2 * time.Second)
+			for {
+				if ts := extractEPBTimestamps(t, lw.snapshot()); len(ts) >= want {
+					return ts
+				}
+				select {
+				case <-lw.notify:
+				case <-deadline:
+					t.Fatalf("timed out waiting for %d live-flushed EPBs before Close", want)
+				}
+			}
+		}
+
+		sink.Record(0, PcapInbound, 42, make([]byte, 60))
+		ts1 := waitEPBs(1)
+		if len(ts1) != 1 || ts1[0] != 42 {
+			t.Fatalf("live EPB timestamps after first Record = %v, want [42]", ts1)
+		}
+
+		sink.Record(1, PcapOutbound, 84, make([]byte, 60))
+		ts2 := waitEPBs(2)
+		if len(ts2) != 2 || ts2[1] != 84 {
+			t.Fatalf("live EPB timestamps after second Record = %v, want [42 84]", ts2)
+		}
+	})
+
+	t.Run("file_visible_on_disk_before_close", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "live.pcapng")
+		sink, err := OpenPcap(path, b, 10, 9)
+		if err != nil {
+			t.Fatalf("OpenPcap: %v", err)
+		}
+		defer func() { _ = sink.Close() }()
+
+		sink.Record(2, PcapInbound, 1234, make([]byte, 60))
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			raw, err := os.ReadFile(path)
+			if err == nil {
+				if ts := extractEPBTimestamps(t, raw); len(ts) == 1 && ts[0] == 1234 {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for live-flushed EPB in OpenPcap file before Close")
+			}
+			time.Sleep(time.Millisecond)
 		}
 	})
 }

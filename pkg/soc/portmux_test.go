@@ -88,12 +88,16 @@ func TestPortMuxCPUMACAndPcap(t *testing.T) {
 		t.Fatalf("NewPcapSink: %v", err)
 	}
 	mux.SetPcap(sink)
+	var emuMicros uint64
+	mux.SetPcapClock(func() uint64 { return emuMicros })
+	att3 := mux.Attach(3)
 
 	slowSrc := [6]byte{0x02, 0, 0, 0, 0, 0x01}
 	arpSrc := [6]byte{0x02, 0, 0, 0, 0, 0x02}
 	v4Src := [6]byte{0x02, 0, 0, 0, 0, 0x03}
 	dst := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 
+	emuMicros = 100
 	if _, ok := mux.ObserveCPUTX(testEthFrame(dst, slowSrc, -1, 0x8809), CPUTag{Flags: 0x0020, PortMask: 1}, true); ok {
 		t.Fatal("slow-protocol frame updated CPUMAC")
 	}
@@ -101,6 +105,7 @@ func TestPortMuxCPUMACAndPcap(t *testing.T) {
 		t.Fatal("CPUMAC set after slow-protocol frame")
 	}
 
+	emuMicros = 200
 	if mac, ok := mux.ObserveCPUTX(testEthFrame(dst, arpSrc, -1, 0x0806), CPUTag{}, false); !ok || mac != arpSrc {
 		t.Fatalf("ARP ObserveCPUTX = (%X, %v), want (%X, true)", mac, ok, arpSrc)
 	}
@@ -108,12 +113,15 @@ func TestPortMuxCPUMACAndPcap(t *testing.T) {
 		t.Fatalf("CPUMAC = (%X, %v), want (%X, true)", mac, ok, arpSrc)
 	}
 
+	emuMicros = 300
 	if mac, ok := mux.ObserveCPUTX(testEthFrame(dst, v4Src, 10, 0x0800), CPUTag{Allow: true, PortMask: 2}, true); !ok || mac != v4Src {
 		t.Fatalf("VLAN IPv4 ObserveCPUTX = (%X, %v), want (%X, true)", mac, ok, v4Src)
 	}
+	emuMicros = 400
 	mux.RecordCPURX(testEthFrame(dst, slowSrc, -1, 0x0806), 2)
 	mux.EnqueueIngress(1, testEthFrame(dst, slowSrc, -1, 0x0806))
 	var drained int
+	emuMicros = 500
 	mux.DrainIngress(func(port uint8, frame []byte) {
 		if port == 1 {
 			drained++
@@ -122,10 +130,24 @@ func TestPortMuxCPUMACAndPcap(t *testing.T) {
 	if drained != 1 || mux.IngressPending() {
 		t.Fatalf("DrainIngress drained=%d pending=%v", drained, mux.IngressPending())
 	}
+	emuMicros = 600
+	if sent, drop := mux.DeliverPort(3, testEthFrame(dst, slowSrc, -1, 0x0806)); !sent || drop {
+		t.Fatalf("DeliverPort(3) = (%v, %v), want (true, false)", sent, drop)
+	}
+	if len(att3.RX) != 1 {
+		t.Fatalf("att3.RX len = %d, want 1", len(att3.RX))
+	}
 	if err := sink.Close(); err != nil {
 		t.Fatalf("sink.Close: %v", err)
 	}
-	if pcapBuf.Len() == 0 {
-		t.Fatal("expected pcapng output")
+	gotTS := extractEPBTimestamps(t, pcapBuf.Bytes())
+	wantTS := []uint64{100, 200, 300, 400, 500, 600}
+	if len(gotTS) != len(wantTS) {
+		t.Fatalf("EPB timestamps = %v, want %v", gotTS, wantTS)
+	}
+	for i := range wantTS {
+		if gotTS[i] != wantTS[i] {
+			t.Fatalf("EPB[%d] timestamp = %d, want %d", i, gotTS[i], wantTS[i])
+		}
 	}
 }

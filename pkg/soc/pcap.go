@@ -8,12 +8,14 @@ import (
 	"io"
 	"os"
 	"sync"
-	"time"
 
 	"github.com/brennoo/rtl51/pkg/board"
 )
 
-const maxPcapQueueDepth = 1024
+const (
+	maxPcapQueueDepth = 1024
+	maxPcapFlushBatch = 64
+)
 
 // PcapDirection is the epb_flags direction of a captured frame, relative to the switch fabric.
 type PcapDirection uint32
@@ -24,10 +26,10 @@ const (
 )
 
 type pcapRecord struct {
-	port  uint8
-	dir   PcapDirection
-	ts    time.Time
-	frame []byte
+	port     uint8
+	dir      PcapDirection
+	tsMicros uint64
+	frame    []byte
 }
 
 // PcapSink writes captured switch frames to a pcapng stream with one interface per chip port.
@@ -89,8 +91,9 @@ func NewPcapSink(w io.Writer, closer io.Closer, b board.Profile, numChipPorts, c
 }
 
 // Record queues a frame on chip port p for the pcapng writer without blocking the caller.
+// tsMicros supplies the emulated-time timestamp in microseconds (clamped monotonically in the writer).
 // It is a no-op after Close.
-func (p *PcapSink) Record(port uint8, dir PcapDirection, frame []byte) {
+func (p *PcapSink) Record(port uint8, dir PcapDirection, tsMicros uint64, frame []byte) {
 	if p == nil || port >= p.numChipPorts || len(frame) == 0 {
 		return
 	}
@@ -100,7 +103,7 @@ func (p *PcapSink) Record(port uint8, dir PcapDirection, frame []byte) {
 		return
 	}
 	select {
-	case p.ch <- pcapRecord{port: port, dir: dir, ts: time.Now(), frame: bytes.Clone(frame)}:
+	case p.ch <- pcapRecord{port: port, dir: dir, tsMicros: tsMicros, frame: bytes.Clone(frame)}:
 	default: // queue full: drop
 	}
 }
@@ -122,8 +125,29 @@ func (p *PcapSink) Close() error {
 
 func (p *PcapSink) loop() {
 	defer close(p.done)
+	var lastTS uint64
+	writeOne := func(rec pcapRecord) {
+		ts := max(rec.tsMicros, lastTS)
+		lastTS = ts
+		if err := writeEPB(p.w, uint32(rec.port), rec.dir, ts, rec.frame); err != nil && p.err == nil {
+			p.err = err
+		}
+	}
 	for rec := range p.ch {
-		if err := writeEPB(p.w, uint32(rec.port), rec.dir, rec.ts, rec.frame); err != nil && p.err == nil {
+		writeOne(rec)
+	drain:
+		for range maxPcapFlushBatch - 1 {
+			select {
+			case next, ok := <-p.ch:
+				if !ok {
+					break drain
+				}
+				writeOne(next)
+			default:
+				break drain
+			}
+		}
+		if err := p.w.Flush(); err != nil && p.err == nil {
 			p.err = err
 		}
 	}
@@ -167,17 +191,16 @@ func writeIDB(w io.Writer, name string) error {
 	return err
 }
 
-func writeEPB(w io.Writer, ifID uint32, dir PcapDirection, ts time.Time, pkt []byte) error {
+func writeEPB(w io.Writer, ifID uint32, dir PcapDirection, tsMicros uint64, pkt []byte) error {
 	pktLen := len(pkt)
 	padLen := (pktLen + 3) &^ 3
 	total := uint32(28 + padLen + 12 + 4) // header + data + epb_flags(8) + endofopt(4) + trailer
 	var hdr [28]byte
-	us := uint64(ts.UnixMicro())
 	binary.LittleEndian.PutUint32(hdr[0:4], 0x00000006)
 	binary.LittleEndian.PutUint32(hdr[4:8], total)
 	binary.LittleEndian.PutUint32(hdr[8:12], ifID)
-	binary.LittleEndian.PutUint32(hdr[12:16], uint32(us>>32))
-	binary.LittleEndian.PutUint32(hdr[16:20], uint32(us))
+	binary.LittleEndian.PutUint32(hdr[12:16], uint32(tsMicros>>32))
+	binary.LittleEndian.PutUint32(hdr[16:20], uint32(tsMicros))
 	binary.LittleEndian.PutUint32(hdr[20:24], uint32(pktLen))
 	binary.LittleEndian.PutUint32(hdr[24:28], uint32(pktLen))
 	if _, err := w.Write(hdr[:]); err != nil {

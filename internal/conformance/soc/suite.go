@@ -226,6 +226,7 @@ func Run(t *testing.T, target Target) {
 				t.Fatal("pcap missing SHB")
 			}
 			var idbs, epbs int
+			var prevTS uint64
 			for off := 0; off+8 <= len(raw); {
 				btype := binary.LittleEndian.Uint32(raw[off:])
 				blen := int(binary.LittleEndian.Uint32(raw[off+4:]))
@@ -236,6 +237,14 @@ func Run(t *testing.T, target Target) {
 				case 1:
 					idbs++
 				case 6:
+					ts := uint64(binary.LittleEndian.Uint32(raw[off+12:]))<<32 | uint64(binary.LittleEndian.Uint32(raw[off+16:]))
+					if ts >= 1_000_000_000 {
+						t.Fatalf("EPB %d timestamp = %d us, expected emulated time (< 1000s)", epbs, ts)
+					}
+					if epbs > 0 && ts < prevTS {
+						t.Fatalf("EPB %d timestamp %d < previous %d", epbs, ts, prevTS)
+					}
+					prevTS = ts
 					epbs++
 				}
 				off += blen

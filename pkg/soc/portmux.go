@@ -16,6 +16,7 @@ type PortMux struct {
 	ingressDrops []uint64
 	egressDrops  []uint64
 	pcap         *PcapSink
+	pcapClock    func() uint64
 	cpuMAC       atomic.Uint64 // 1<<48 | MAC of the last CPU-sent ARP/IPv4 frame; 0 until then
 }
 
@@ -67,6 +68,17 @@ func (m *PortMux) SetPcap(p *PcapSink) { m.pcap = p }
 
 // Pcap returns the active pcapng capture sink, if any.
 func (m *PortMux) Pcap() *PcapSink { return m.pcap }
+
+// SetPcapClock registers a callback returning the current emulated-time timestamp in microseconds.
+// Callers must ensure the callback is safe to invoke under the same synchronization as mutating PortMux calls.
+func (m *PortMux) SetPcapClock(fn func() uint64) { m.pcapClock = fn }
+
+func (m *PortMux) pcapMicros() uint64 {
+	if m.pcapClock == nil {
+		return 0
+	}
+	return m.pcapClock()
+}
 
 // IngressDrops returns the number of ingress frames dropped on port due to a full queue.
 func (m *PortMux) IngressDrops(port uint8) uint64 {
@@ -126,7 +138,9 @@ func (m *PortMux) EnqueueIngress(port uint8, frame []byte) (accepted, dropped bo
 func (m *PortMux) DrainIngress(fn func(port uint8, frame []byte)) {
 	for p := range m.ingress {
 		for _, f := range m.ingress[p] {
-			m.pcap.Record(uint8(p), PcapInbound, f)
+			if m.pcap != nil {
+				m.pcap.Record(uint8(p), PcapInbound, m.pcapMicros(), f)
+			}
 			if fn != nil {
 				fn(uint8(p), f)
 			}
@@ -153,14 +167,15 @@ func (m *PortMux) ObserveCPUTX(eth []byte, tag CPUTag, hasTag bool) (mac [6]byte
 		learned = true
 	}
 	if m.pcap != nil {
+		ts := m.pcapMicros()
 		if hasTag {
 			pw := tag.PortMask
 			if tag.Allow {
 				pw |= 0x8000
 			}
-			m.pcap.Record(m.cpuPort, PcapInbound, FormatCPUTaggedFrame(eth, tag.Flags, pw))
+			m.pcap.Record(m.cpuPort, PcapInbound, ts, FormatCPUTaggedFrame(eth, tag.Flags, pw))
 		} else {
-			m.pcap.Record(m.cpuPort, PcapInbound, eth)
+			m.pcap.Record(m.cpuPort, PcapInbound, ts, eth)
 		}
 	}
 	return mac, learned
@@ -169,7 +184,7 @@ func (m *PortMux) ObserveCPUTX(eth []byte, tag CPUTag, hasTag bool) (mac [6]byte
 // RecordCPURX logs a switch-to-CPU frame to pcap with its synthesized 0x8899 source port tag.
 func (m *PortMux) RecordCPURX(frame []byte, srcPort uint8) {
 	if m.pcap != nil {
-		m.pcap.Record(m.cpuPort, PcapOutbound, FormatCPUTaggedFrame(frame, 0, uint16(srcPort)))
+		m.pcap.Record(m.cpuPort, PcapOutbound, m.pcapMicros(), FormatCPUTaggedFrame(frame, 0, uint16(srcPort)))
 	}
 }
 
@@ -181,7 +196,9 @@ func (m *PortMux) DeliverPort(port uint8, frame []byte) (sent, dropped bool) {
 	}
 	select {
 	case att.RX <- frame:
-		m.pcap.Record(port, PcapOutbound, frame)
+		if m.pcap != nil {
+			m.pcap.Record(port, PcapOutbound, m.pcapMicros(), frame)
+		}
 		return true, false
 	default:
 		att.RXDrops.Add(1)

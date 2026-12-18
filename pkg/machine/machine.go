@@ -38,6 +38,9 @@ type Machine struct {
 	resetCount        atomic.Uint64
 	secCycleAccum     uint64
 	secRate           uint64
+	emuTimeUs         uint64 // monotonic emulated microseconds accumulated up to emuTimeCycle
+	emuTimeRem        uint64 // fractional microsecond remainder in [0, secRate)
+	emuTimeCycle      uint64 // CPU.Cycles snapshot at last emulated-time checkpoint
 	strictUnsupported bool
 }
 
@@ -127,6 +130,7 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 	m.Fabric = fab
 	m.Board = prof
 	m.Ports = soc.NewPortMux(topo.NumChipPorts, topo.CPUPort)
+	m.Ports.SetPcapClock(m.emulatedMicrosLocked)
 	m.secRate = fab.CyclesPerSecond()
 
 	banker.AttachCPU(cpu)
@@ -154,6 +158,8 @@ func (m *Machine) softReset() {
 		prePC = m.CPU.PC
 		preBank = m.CPU.RawSFR(mcs51.SFR_PSBANK)
 	}
+	m.advanceEmulatedTimeLocked(m.CPU.Cycles)
+	oldRate := m.secRate
 	m.Banker.Reset()
 	m.Flash.Reset()
 	m.Fabric.Reset()
@@ -166,6 +172,7 @@ func (m *Machine) softReset() {
 	m.lastResetCycle = m.CPU.Cycles
 	m.secCycleAccum = 0
 	m.secRate = m.Fabric.CyclesPerSecond()
+	m.rescaleEmulatedTimeRemLocked(oldRate, m.secRate)
 	n := m.resetCount.Add(1)
 	if traceReset {
 		m.Tracer.Emit(soc.TraceReset, soc.TraceEvent{
@@ -210,9 +217,13 @@ func (m *Machine) StepBatch(n int) {
 		}
 		if cps := m.Fabric.CyclesPerSecond(); cps > 0 {
 			if cps != m.secRate {
-				if m.secRate > 0 && m.secCycleAccum > 0 {
-					hi, lo := bits.Mul64(m.secCycleAccum, cps)
-					m.secCycleAccum, _ = bits.Div64(hi, lo, m.secRate)
+				if m.secRate > 0 {
+					m.advanceEmulatedTimeLocked(m.CPU.Cycles - dt)
+					m.rescaleEmulatedTimeRemLocked(m.secRate, cps)
+					if m.secCycleAccum > 0 {
+						hi, lo := bits.Mul64(m.secCycleAccum, cps)
+						m.secCycleAccum, _ = bits.Div64(hi, lo, m.secRate)
+					}
 				}
 				m.secRate = cps
 			}
@@ -247,6 +258,50 @@ func (m *Machine) CyclesPerSecond() uint64 {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
 	return m.Fabric.CyclesPerSecond()
+}
+
+// EmulatedMicros returns the monotonic emulated time elapsed since power-on in microseconds.
+func (m *Machine) EmulatedMicros() uint64 {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.emulatedMicrosLocked()
+}
+
+func (m *Machine) advanceEmulatedTimeLocked(targetCycle uint64) {
+	rate := m.secRate
+	if rate == 0 && m.Fabric != nil {
+		rate = m.Fabric.CyclesPerSecond()
+		m.secRate = rate
+	}
+	if rate == 0 || targetCycle <= m.emuTimeCycle {
+		return
+	}
+	delta := targetCycle - m.emuTimeCycle
+	secs := delta / rate
+	remCycles := delta % rate
+	hi, lo := bits.Mul64(remCycles, 1_000_000)
+	lo, carry := bits.Add64(lo, m.emuTimeRem, 0)
+	hi += carry
+	us, rem := bits.Div64(hi, lo, rate)
+	m.emuTimeUs += secs*1_000_000 + us
+	m.emuTimeRem = rem
+	m.emuTimeCycle = targetCycle
+}
+
+func (m *Machine) rescaleEmulatedTimeRemLocked(oldRate, newRate uint64) {
+	if oldRate > 0 && newRate > 0 && oldRate != newRate && m.emuTimeRem > 0 {
+		hi, lo := bits.Mul64(m.emuTimeRem, newRate)
+		m.emuTimeRem, _ = bits.Div64(hi, lo, oldRate)
+	} else if newRate == 0 {
+		m.emuTimeRem = 0
+	}
+}
+
+func (m *Machine) emulatedMicrosLocked() uint64 {
+	if m.CPU != nil {
+		m.advanceEmulatedTimeLocked(m.CPU.Cycles)
+	}
+	return m.emuTimeUs
 }
 
 // ResetCount returns the number of chip/DW8051 soft resets executed since New.
@@ -368,6 +423,7 @@ func (m *Machine) CPUMAC() ([6]byte, bool) {
 func (m *Machine) SetPcap(p *soc.PcapSink) {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
+	m.Ports.SetPcapClock(m.emulatedMicrosLocked)
 	m.Ports.SetPcap(p)
 }
 
