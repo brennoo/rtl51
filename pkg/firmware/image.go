@@ -82,7 +82,6 @@ type ImageInfo struct {
 	OTPAlgo            OTPAlgo
 	ExpectedChipID     uint32
 	SerialBaud         int
-	SerialIRQDrivenTX  bool // true when firmware uses TI-driven VecSerial TX interrupts (e.g. RTLPlayground)
 	SerialPassword     string
 	MAC                net.HardwareAddr
 	MACOffset          int // flash byte offset of MAC (0 if image has no flash MAC slot)

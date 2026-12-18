@@ -55,7 +55,7 @@ Control SFR addresses and bit-addressability:
 ### Tests
 
 - Existing:
-  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestTimer1AndInterruptPriorityPreemption`, `TestInterruptLatency`, `TestExternalInterrupts`, `TestIdleModePCONWakesOnInterrupt`, `TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`, `TestSerialTXInterruptOneShot`, `TestNaturalAndEqualPriorityInterruptArbitration`, `TestPFIPriorityTierAndNesting`, `TestSerialPort1AndES1Interrupt`, `TestWDTIInterruptAndPriority`
+  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestTimer1AndInterruptPriorityPreemption`, `TestInterruptLatency`, `TestExternalInterrupts`, `TestIdleModePCONWakesOnInterrupt`, `TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`, `TestSerialTXInterruptLevelTriggered`, `TestNaturalAndEqualPriorityInterruptArbitration`, `TestPFIPriorityTierAndNesting`, `TestSerialPort1AndES1Interrupt`, `TestWDTIInterruptAndPriority`
   - [`pkg/fabric/rtl837x/nic_test.go`](../../pkg/fabric/rtl837x/nic_test.go): `TestNICRXInterruptFlow`
   - [`pkg/fabric/rtl8367/registers_test.go`](../../pkg/fabric/rtl8367/registers_test.go): `TestEX0PortLinkInterruptGatingAnd8051Vector`
   - [`pkg/machine/machine_test.go`](../../pkg/machine/machine_test.go): `TestExpandedUpdateForwardsAllModeledInterruptVectors`
@@ -67,7 +67,7 @@ Control SFR addresses and bit-addressability:
 
 ### Caveats
 
-- See external-pin and UART0 TX one-shot caveats in the sections below.
+- See the external-pin caveat in the section below.
 
 ---
 
@@ -129,7 +129,7 @@ The DW8051 samples external interrupt inputs once per instruction cycle on the r
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestExternalInterrupts`, `TestSerialTXInterruptOneShot`; [`pkg/fabric/rtl837x/nic_test.go`](../../pkg/fabric/rtl837x/nic_test.go) — `TestNICRXInterruptFlow`
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestExternalInterrupts`, `TestSerialTXInterruptLevelTriggered`; [`pkg/fabric/rtl837x/nic_test.go`](../../pkg/fabric/rtl837x/nic_test.go) — `TestNICRXInterruptFlow`
 - Needed: None beyond existing `IT0`/`IT1` and `NIC` level-reassertion coverage.
 
 ### References
@@ -139,7 +139,6 @@ The DW8051 samples external interrupt inputs once per instruction cycle on the r
 ### Caveats
 
 - **Unmodeled `int1_n` pin / `EX0` line workaround:** `pkg/mcs51` does not model dedicated `int0_n`/`int1_n` input wires. Instead, callers (and software tests) write `TCON.1` (`IE0`) / `TCON.3` (`IE1`), and `tryDispatchPriorityLevel()` clears `IE0`/`IE1` on vectoring. For RTL837x `EX0`, [`pkg/soc/irq.go`](../../pkg/soc/irq.go) (`PumpEX0IRQ`) drives `IE0` from `ASIC.EX0Pending()` in both level-sensitive (`IT0 = 0`, asserting/deasserting `IE0`) and falling-edge (`IT0 = 1`, latching `false -> true` transitions) modes before each `CPU.Step()`; for the NIC (`EX1`), `NIC.PumpIRQ()` re-asserts `IE1` as long as `RegNICIntSts != 0`, reproducing level-held peripheral behavior until the ISR writes-1-to-clear `RegNICIntSts`.
-- **One-shot UART `TI` interrupt workaround (`serialTIPending`):** In real DW8051 hardware, `SCON0.1` (`TI_0`) is level-latched into the serial interrupt OR-gate (`TI_0 | RI_0`), so leaving `TI = 1` with `EA = 1` and `ES0 = 1` continuously requests vector `0x0023`. Because `SoC.attachUARTSFRs()`'s `SCON` write hook (`val | 0x02`, seeded by `SoC.resetSCON()`) and `SBUF` write hook keep `TI = 1` permanently for polling-TX firmware (`SerialIRQDrivenTX == false`) that enables `ES0 = 1` for RX without clearing `TI`, `CPU` gates `TI`-driven `VecSerial` dispatch on a one-shot latch `CPU.serialTIPending` (armed on `SBUF` writes only when the emulator flag `ImageInfo.SerialIRQDrivenTX` is `true`; note that even the `v0_1_alpha` `RTLPlayground` images in `firmwares/` actually poll TX via `JBC TI, $` and check only `RI` in their serial ISR). This is an intentional emulator compatibility mechanism, not hardware DW8051 behavior.
 
 ---
 

@@ -180,7 +180,7 @@ func TestDynamicClockFractionalAccumulator(t *testing.T) {
 		CPU:     cpu,
 		Flash:   fc,
 		Banker:  banker,
-		UART:    soc.NewUARTConsole(nil, false),
+		UART:    soc.NewUARTConsole(nil),
 		Ports:   soc.NewPortMux(4, 3),
 		Fabric:  fake,
 		secRate: fake.CyclesPerSecond(),

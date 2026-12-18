@@ -195,4 +195,4 @@ Neither `por_n` nor `rst_in_n` clears external or internal RAM (`IRAM` contents 
 ### Caveats
 
 - Reset pin pulse-width sampling (`2 clk` vs. `8 clk`) is not modeled; `CPU.Reset()` and `SoC.softReset()` take effect synchronously.
-- On the RTL837x SoC wrapper, `SoC.softReset()` clears `CPU.XDATA` (`64 KB`) in addition to calling `CPU.Reset()`, and `SoC.resetSCON()` initializes `SCON` to `0x52` (`SM1 = 1`, `REN = 1`, `TI = 1`) rather than `0x00` so polling UART `putchar` routines (`JNB TI, $` / `JBC TI, $`) can transmit immediately without waiting for shift-register timing.
+- On the switch SoC wrapper (`Machine.softReset()`), `CPU.IRAM` and `CPU.XDATA` (`64 KB`) are cleared in addition to calling `CPU.Reset()` and `UARTConsole.Reset()` (leaving `SCON = 0x00`).

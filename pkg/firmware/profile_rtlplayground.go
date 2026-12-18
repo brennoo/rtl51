@@ -37,7 +37,6 @@ func (rtlPlaygroundProfile) PopulateInfo(data []byte, info *ImageInfo) {
 	}
 	info.OTPAlgo = otpAlgo
 	info.SerialBaud = 115200
-	info.SerialIRQDrivenTX = true
 	info.IP = detectRTLPlaygroundIP(data)
 	if name, chipID, portMap, macOff, ok := parseRTLPlaygroundMachine(data); ok {
 		info.BoardName = name
