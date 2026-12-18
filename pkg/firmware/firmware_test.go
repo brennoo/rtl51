@@ -878,9 +878,6 @@ func TestInspectRTLPlaygroundMachineAndConfig(t *testing.T) {
 		if info.MACOffset != customMACOff || !bytes.Equal(info.MAC, wantMAC) {
 			t.Fatalf("MACOffset=0x%X MAC=%v, want 0x%X / %v", info.MACOffset, info.MAC, customMACOff, wantMAC)
 		}
-		if !info.SerialIRQDrivenTX {
-			t.Fatal("SerialIRQDrivenTX = false, want true for RTLPlayground")
-		}
 
 		// mac_flash_offset == 0 must NOT silently fall back to vendor ConfigMACOffset, even on a 2MB dump.
 		dump2M := bytes.Repeat([]byte{0xFF}, 0x200000)

@@ -82,7 +82,7 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 	}
 
 	banker := soc.NewCodeBanker(flashCtrl)
-	uart := soc.NewUARTConsole(opts.SerialOut, info.SerialIRQDrivenTX)
+	uart := soc.NewUARTConsole(opts.SerialOut)
 	cpu := mcs51.NewCPU(banker.ReadCode)
 	if opts.Unsupported != nil {
 		cpu.OnUnsupported = func(key, detail string) {

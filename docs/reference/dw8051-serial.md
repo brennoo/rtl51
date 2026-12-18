@@ -25,7 +25,7 @@ Unlike the DS80C320, the DW8051 does **not** implement framing-error detection o
 - **`SM2_0` (`SCON0.5`):** In Mode 0, selects `clk/4` (`1`) vs. `clk/12` (`0`). In Mode 1, `SM2_0 = 1` suppresses `RI_0` unless a valid high stop bit is sampled. In Modes 2/3, `SM2_0 = 1` enables multiprocessor filtering (`RI_0` asserts only when the received 9th bit is `1`).
 - **`REN_0` (`SCON0.4`):** Receive enable (`1` = enable reception).
 - **`TB8_0` / `RB8_0` (`SCON0.3` / `SCON0.2`):** Transmit 9th bit (Modes 2/3) and received 9th bit (Modes 2/3) or received stop bit (Mode 1).
-- **`TI_0` (`SCON0.1`):** Transmit interrupt flag. Asserted at the end of the 8th bit (Mode 0) or around stop-bit output (Modes 1–3; note minor sub-bit `clk` edge wording differences between `Tables 3-8/3-9`, `pp. 3-21, 3-24`, and the Mode 1/2 prose). **Must be cleared by software.**
+- **`TI_0` (`SCON0.1`):** Transmit interrupt flag. Asserted at the end of the 8th bit in Mode 0. In Mode 1, explicitly asserted `2` `clk` cycles after the stop bit is transmitted (`10` bit periods $+ 2$ `clk`; databook p. 3-27). In Modes 2 and 3, databook text states `TI_0` is set "when the stop bit is placed on the txd0 pin" (`pp. 3-18, 3-30, 3-32`), leaving an ambiguity between asserting at the start of the stop bit (`10` bit periods) vs. at the completion of the stop bit (`11` bit periods). **Must be cleared by software.**
 - **`RI_0` (`SCON0.0`):** Receive interrupt flag. Asserted after sampling the 8th bit (Mode 0) or around the middle of the stop bit (Modes 1–3, provided `RI_0 == 0` and the `SM2_0` condition passes; otherwise the incoming frame is dropped without overwriting `SBUF0` or asserting `RI_0`). **Must be cleared by software.**
 
 ### Applicability to RTL837x
@@ -35,18 +35,17 @@ Unlike the DS80C320, the DW8051 does **not** implement framing-error detection o
   - Vendor unmanaged images (`SWTG118AS-v1.0-unmanaged`, `SWTG024AS-v2-RTL8372N`) switch `Reg 0x6040[5:4] = 3` (`20,800,000 Hz` literal) and initialize `9,600` baud (`RCAP2 = 0xFFBD`, ~`9,701` Bd at `20.8 MHz`), with no `0x0023` ISR.
   - `RTLPlayground` (`v0_1_alpha` images in `firmwares/`) runs at `115,200` baud (`RCAP2 = 0xFFDF`) with **interrupt-driven RX** (`0x017B` ISR tests **`RI` only** and pushes `SBUF` into a 128-byte `XDATA` ring) and **polled TX** (`putchar` at `0x01B0` polls with `JBC TI, $`).
   - Neither `SCON1` (`0xC0`) nor `SBUF1` (`0xC1`) nor `ES1` (`IE.6`) is referenced by any inspected image.
+- **Unverified on silicon (Mode 2/3 `TI` cycle edge):** While Mode 2 operation and `TI_1` assertion on Port 1 have been confirmed on RTL8372 (`SCON1 = 0x82`), exact cycle-level timing of `TI` assertion in Modes 2 and 3 (10-bit start-of-stop-bit vs. 11-bit end-of-stop-bit) has not been measured on physical silicon. All 16 inspected switch firmwares strictly configure Mode 1 on Port 0, so Mode 2/3 timing does not affect real-world firmware execution.
 
 ### Implementation
 
-- Source: [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.AttachCPU`, `UARTConsole.Send`, `UARTConsole.PumpRX`, `UARTConsole.Reset`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`Machine.SendSerial`, `Machine.StepBatch`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_SCON`, `SFR_SBUF`, `SFR_SCON1`, `SFR_SBUF1`, `CPU.SetSerialTIPending`, `CPU.ReceiveSerial1`, `CPU.tryDispatchPriorityLevel`), [`pkg/firmware/image.go`](../../pkg/firmware/image.go) (`ImageInfo.SerialBaud`, `ImageInfo.SerialIRQDrivenTX`)
+- Source: [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.AttachCPU`, `txFrameCycles`, `UARTConsole.Send`, `UARTConsole.PumpRX`, `UARTConsole.Reset`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`Machine.SendSerial`, `Machine.StepBatch`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_SCON`, `SFR_SBUF`, `SFR_SCON1`, `SFR_SBUF1`, `CPU.StartSerial0TX`, `CPU.ReceiveSerial1`, `CPU.tryDispatchPriorityLevel`), [`pkg/firmware/image.go`](../../pkg/firmware/image.go) (`ImageInfo.SerialBaud`)
 - Relevant registers/constants: `SFR_SCON` (`0x98`), `SFR_SBUF` (`0x99`), `VecSerial` (`0x0023`), `SFR_SCON1` (`0xC0`), `SFR_SBUF1` (`0xC1`), `VecSerial1` (`0x003B`)
 
 How `UARTConsole` models `Serial Port 0`:
 
-1. **Instant TX:** Writing `SBUF` (`0x99`) synchronously writes the byte to `UARTConsole.Out` and sets `TI` (`SCON.1 = 1`).
-2. **Polling vs. IRQ-driven TX:**
-   - For polling-TX firmwares (`SerialIRQDrivenTX == false`), `SCON` writes preserve `TI = 1` (`val | 0x02`) and `serialTIPending` stays `false`, so `JNB TI, $` never blocks and `ES0 = 1` never triggers spurious TX interrupts.
-   - When the emulator flag `SerialIRQDrivenTX == true` (set on `ProfileRTLPlayground` to support TX-ISR code paths as tested in `TestUARTConsolePolledAndIRQDrivenTX` and `TestSoCInterruptDrivenUARTTX`, even though the `v0_1_alpha` `RTLPlayground` binaries in `firmwares/` poll TX via `JBC TI, $`), `SCON` writes honor `CLR TI` (`0xC2 0x99`) and `SBUF` writes arm `CPU.SetSerialTIPending(true)` so `tryDispatchPriorityLevel()` dispatches `VecSerial` once per transmitted byte without re-entering infinitely if an RX-only ISR leaves `TI = 1`.
+1. **Cycle-timed TX & separate RX holding register:** Writing `SBUF` (`0x99`) streams the byte to `UARTConsole.Out` without clobbering the RX holding byte in `CPU.SFR[SFR_SBUF-0x80]`, then calls `txFrameCycles(cpu)` and `cpu.StartSerial0TX(cycles)` so `TI` (`SCON.1 = 1`) asserts after the programmed baud frame completes (`8` or `24` cycles in Mode 0, `88` or `176` cycles in Mode 2, `10 * bitCycles` in Mode 1, `11 * bitCycles` in Mode 3; if the baud timer is initially stopped when `SBUF` is written, the countdown is armed and paused until firmware starts the timer).
+2. **Level-triggered `TI` and `SCON` writes:** `SFR_SCON` writes store `val` verbatim without forcing `TI = 1`, and `CPU.pendingIRQMask()` / `CPU.tryDispatchPriorityLevel()` OR `SCON.0` (`RI`) and `SCON.1` (`TI`) directly into `VecSerial` (`0x0023`), matching hardware level-triggered semantics (and verified across managed/unmanaged/TP-Link polled TX `SCON = 0x50` + `SETB TI` init sequences such as `SWTG118AS-v2.0.bin@0x042e5`, `SWTG118AS-v1.0-unmanaged.bin@0x01ed1`, `rtlplayground_v0_1_alpha_5_8c_1s.bin@0x1f4f`, and `tplink.save.bin@0x1c0d5`).
 3. **RX buffering and echo cooldown (`rxCooldown`):** Whereas real DW8051 hardware drops an incoming frame if `RI == 1`, `PumpRX()` holds queued host bytes in `rxBuf` and pops the next byte into `SBUF` (setting `RI` `SCON.0 = 1`) only once firmware clears `RI == 0` (`CLR RI`, `0xC2 0x98`). When firmware clears `RI` (`1 -> 0`), `UARTConsole` imposes a `2,000`-step `rxCooldown` before latching the next queued host byte so echo `putchar` XON/XOFF checks (`JNB RI, ...`) do not prematurely swallow the next input character.
 
 4. **`Serial Port 1` (`SCON1` `0xC0`, `SBUF1` `0xC1`, `ES1` `0x003B`):** Modeled directly in `pkg/mcs51` (`WriteDirect(SFR_SBUF1, ...)` asserts `TI_1 = SCON1.1`, `CPU.ReceiveSerial1(b)` delivers RX bytes when `REN_1 = SCON1.4` is set and `RI_1 = SCON1.0` is clear, and `IE.6`/`IP.6` dispatch `VecSerial1` without auto-clearing `RI_1`/`TI_1`). No host `UARTConsole` stream is attached to Port 1 because switch firmwares only use Port 0.
@@ -54,8 +53,8 @@ How `UARTConsole` models `Serial Port 0`:
 ### Tests
 
 - Existing:
-  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestInterruptLatency` (persistent `RI` re-entry after `RETI + 1`), `TestSerialTXInterruptOneShot`, `TestSerialPort1AndES1Interrupt`
-  - [`pkg/soc/uart_test.go`](../../pkg/soc/uart_test.go): `TestUARTConsolePolledAndIRQDrivenTX`, `TestUARTConsoleRXCooldownAndReset`
+  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestInterruptLatency` (persistent `RI` re-entry after `RETI + 1`), `TestSerialTXInterruptLevelTriggered`, `TestSerialTXGatedByBaudRateGenerator`, `TestSerialPort1AndES1Interrupt`
+  - [`pkg/soc/uart_test.go`](../../pkg/soc/uart_test.go): `TestUARTConsolePolledAndIRQDrivenTX`, `TestUARTConsoleTXTimingModes`, `TestUARTConsoleRXCooldownAndReset`, `TestUARTConsoleTXPreservedWhenTimerInitiallyStopped`
   - [`pkg/machine/machine_rtl837x_test.go`](../../pkg/machine/machine_rtl837x_test.go): `TestSoCInterruptDrivenUARTTX`, plus non-`-short` boot tests `TestBootSWTG118ASV2` and `TestBootRTLPlayground`
 - Needed: None.
 
@@ -66,9 +65,11 @@ How `UARTConsole` models `Serial Port 0`:
 
 ### Caveats
 
-- **`SCON` reset value (`0x52` vs. `0x00`):** `UARTConsole.AttachCPU` and `UARTConsole.Reset` initialize `SCON` to `0x52` (`SM1 = 1`, `REN = 1`, `TI = 1`) rather than the DW8051 hardware reset value `0x00` so polling `putchar` routines never deadlock before UART init.
 - **Lossless host RX buffering:** `PumpRX()` retains unread host bytes in `rxBuf` while `RI == 1` instead of dropping overrun frames as hardware does.
-- **Unmodeled bit-level framing:** Bit-level serial shift timing, baud-rate clock dividers into `SBUF`, Mode 0 synchronous shifting, and 9th-bit (`TB8`/`RB8`/`SM2`) framing are not simulated; `rtl51` transfers host console bytes directly via `SBUF`/`SCON` hooks independent of the programmed baud divisor.
+- **Byte-stream host output:** `UARTConsole.Out` receives each transmitted byte on `SBUF` write while `TI` (and `VecSerial` TX interrupts) are cycle-delayed until the programmed frame shift duration finishes; Mode 0 synchronous clock edges and 9th-bit (`TB8`/`RB8`/`SM2`) framing remain unmodeled.
+- **Mode 2/3 `TI` assertion boundary:** `txFrameCycles()` models Modes 2 and 3 as full 11-bit frame durations (`88`/`176` cycles in Mode 2; `11 * bitCycles` in Mode 3) matching Mode 1's post-stop-bit completion behavior, rather than 10-bit start-of-stop-bit timing ("when the stop bit is placed on the pin").
+- **Sub-cycle Mode 1 `+2 clk` latency:** The databook specifies that Mode 1 asserts `TI` 2 `clk` cycles after the stop bit finishes shifting. Since DW8051 machine cycles are 4 `clk` periods, this 2-clock pipeline delay is $0.5$ instruction cycles, which quantizes to $0$ in the integer cycle timebase (`txFrameCycles()` returns $10 \times \text{bitCycles}$). Software cannot observe sub-cycle timing because instructions execute on 4-clock cycle boundaries and polling loops (`JNB TI, $`) take 4 instruction cycles (16 `clk`).
+- **One-time frame duration snapshot:** `txFrameCycles()` calculates the full frame duration in CPU instruction cycles at the instant `SBUF` is written regardless of whether the baud timer is currently running. While `advanceTimers()` dynamically pauses the countdown whenever the selected baud timer is stopped (`TR1 = 0` or `TR2 = 0`) or inhibited by pin gating (`GATE1 = 1` with `int1_n` low), mid-frame changes to reload registers (`TH1`, `RCAP2`) or prescalers (`CKCON.T1M`, `PCON.SMOD0`) do not dynamically rescale the remaining frame cycles. No inspected firmware modifies baud timers mid-transmission.
 
 ---
 
@@ -123,12 +124,12 @@ All four baud-rate equations below are directly specified by the Synopsys databo
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.advanceTimers`, Timer 2 baud-generator path), [`pkg/fabric/rtl837x/fabric.go`](../../pkg/fabric/rtl837x/fabric.go) (`SystemClockHz`)
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.advanceTimers`, Timer 2 baud-generator path, `CPU.StartSerial0TX`), [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`txFrameCycles`), [`pkg/fabric/rtl837x/fabric.go`](../../pkg/fabric/rtl837x/fabric.go) (`SystemClockHz`)
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimerClocksFollowCKCON` (verifies Timer 2 `clk/2` reload without `TF2`)
-- Needed: None (UART I/O itself is unthrottled by baud rate).
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimerClocksFollowCKCON` (verifies Timer 2 `clk/2` reload without `TF2`), `TestSerialTXGatedByBaudRateGenerator` (verifies GATE1 pin gating, TR1, and TR2 dynamically pause and resume serial TX countdown); [`pkg/soc/uart_test.go`](../../pkg/soc/uart_test.go) — `TestUARTConsoleTXTimingModes` (verifies Mode 0/1/2/3 TX frame durations against Timer 1, Timer 2, `SMOD0`, `CKCON.T1M`, and `SM2`), `TestUARTConsoleTXPreservedWhenTimerInitiallyStopped` (verifies TX countdown arming and completion when TR1 or TR2 is started subsequent to writing SBUF)
+- Needed: None.
 
 ### References
 
@@ -136,4 +137,4 @@ All four baud-rate equations below are directly specified by the Synopsys databo
 
 ### Caveats
 
-- Changing `TH1` or `RCAP2H:RCAP2L` at runtime affects timer register values and overflow timing in `pkg/mcs51`, but does not alter console character throughput or framing on `UARTConsole.Out` / `SoC.SendSerial`.
+- **One-time baud configuration sampling:** `txFrameCycles()` in `pkg/soc/uart.go` samples `TH1`, `RCAP2H:RCAP2L`, `PCON.7` (`SMOD0`), and `CKCON.4` (`T1M`) at `SBUF` write time to compute the active TX frame duration without requiring `TR1 = 1` or `TR2 = 1` up front. Initial or mid-frame timer halts (`TR1 = 0` / `TR2 = 0`) or pin gating (`GATE1 = 1` with `int1_n` low) dynamically freeze and resume `serial0TXRemaining` in `advanceTimers()`, but changes to reload rates or divisors do not dynamically rescale remaining cycles. Host RX byte injection (`PumpRX`) remains unthrottled aside from `rxCooldown`.

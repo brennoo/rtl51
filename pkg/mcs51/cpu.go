@@ -108,9 +108,12 @@ const (
 	tmodGate0    byte = 1 << 3 // TMOD GATE0 gates Timer 0 on int0_n high
 	tmodCounter1 byte = 1 << 6 // TMOD C/T1 selects the external input
 	tmodGate1    byte = 1 << 7 // TMOD GATE1 gates Timer 1 on int1_n high
-	t2conCounter byte = 1 << 1 // T2CON C/T2 selects the external input
 	t2conCapture byte = 1 << 0 // T2CON CP/RL2: capture mode unless overridden by RCLK or TCLK
+	t2conCounter byte = 1 << 1 // T2CON C/T2 selects the external input
+	t2conTR2     byte = 1 << 2 // T2CON TR2: Timer 2 run control
 	t2conEXEN2   byte = 1 << 3 // T2CON EXEN2: enable t2ex capture/reload and EXF2
+	t2conTCLK    byte = 1 << 4 // T2CON TCLK: Timer 2 transmit clock enable
+	t2conRCLK    byte = 1 << 5 // T2CON RCLK: Timer 2 receive clock enable
 	t2conBaudGen byte = 0x30   // T2CON RCLK | TCLK: Timer 2 is a baud-rate generator
 	t2conEXF2    byte = 1 << 6 // T2CON EXF2: Timer 2 external flag
 	t2conTF2     byte = 1 << 7 // T2CON TF2: Timer 2 overflow flag
@@ -173,11 +176,11 @@ type CPU struct {
 	sfrWriteHooks [128]SFRWriteHook
 
 	// Interrupt service priority tracking (bit 0 = low, bit 1 = high, bit 2 = highest/PFI)
-	irqActiveMask byte
-	irqInhibit    bool   // one instruction runs after RETI or an IE/IP/EIE/EIP/EICON write before vectoring
-	clk12         uint32 // phase of the clk/12 timer prescaler, in instruction cycles (0..2)
-	// serialTIPending latches a one-shot UART TX interrupt when SBUF is written.
-	serialTIPending bool
+	irqActiveMask      byte
+	irqInhibit         bool   // one instruction runs after RETI or an IE/IP/EIE/EIP/EICON write before vectoring
+	clk12              uint32 // phase of the clk/12 timer prescaler, in instruction cycles (0..2)
+	serial0TXRemaining uint64 // instruction cycles remaining in Serial Port 0 TX shift register; 0 = idle
+	stepCycles         uint32 // cycle length of currently executing opcode in Step()
 
 	// External pin state inputs (idle high when false for active-low int0_n/int1_n).
 	int0Low bool
@@ -198,7 +201,7 @@ func NewCPU(codeReader CodeBankReader) *CPU {
 func (c *CPU) Reset() {
 	c.PC = VecReset
 	c.irqActiveMask, c.irqInhibit, c.clk12 = 0, false, 0
-	c.serialTIPending = false
+	c.serial0TXRemaining, c.stepCycles = 0, 0
 	c.int0Low, c.int1Low, c.pfiPin = false, false, false
 	c.SFR = sfrSetMask
 	c.SFR[SFR_SP-0x80] = 0x07
@@ -230,9 +233,14 @@ func (c *CPU) SetRawSFR(addr, val byte) {
 	c.SFR[addr-0x80] = val
 }
 
-// SetSerialTIPending sets or clears the latched one-shot UART TX interrupt flag.
-func (c *CPU) SetSerialTIPending(v bool) {
-	c.serialTIPending = v
+// StartSerial0TX arms or cancels the Serial Port 0 transmit shift-register countdown in instruction cycles.
+// When the countdown expires during timer advancement, SCON.1 (TI) is asserted.
+func (c *CPU) StartSerial0TX(cycles uint64) {
+	if cycles == 0 {
+		c.serial0TXRemaining = 0
+		return
+	}
+	c.serial0TXRemaining = cycles + uint64(c.stepCycles)
 }
 
 // SetINT0Pin drives the external int0_n pin level (high == deasserted) used for Timer 0 GATE0.
@@ -319,7 +327,7 @@ func (c *CPU) PulseT2() {
 		return
 	}
 	t2con := c.SFR[SFR_T2CON-0x80]
-	if (t2con&(1<<2)) == 0 || (t2con&t2conCounter) == 0 {
+	if (t2con&t2conTR2) == 0 || (t2con&t2conCounter) == 0 {
 		return
 	}
 	c.clockTimer2(1, (t2con&t2conBaudGen) != 0)
@@ -601,7 +609,7 @@ func (c *CPU) stepTimersAndInterrupts(cycles uint32, preFlags uint16) {
 		return
 	}
 	var earlyFlags uint16
-	if cycles > 1 && c.SFR[SFR_IE-0x80]&0x2A != 0 {
+	if cycles > 1 && c.SFR[SFR_IE-0x80]&0x3A != 0 {
 		earlyFlags = c.advanceTimers(cycles - 1)
 		c.advanceTimers(1)
 	} else {
@@ -632,8 +640,7 @@ func (c *CPU) pendingIRQMask() uint16 {
 	if tcon&(1<<7) != 0 {
 		mask |= irqBitTimer1
 	}
-	scon := c.SFR[SFR_SCON-0x80]
-	if scon&sconRI != 0 || (c.serialTIPending && scon&sconTI != 0) {
+	if c.SFR[SFR_SCON-0x80]&(sconRI|sconTI) != 0 {
 		mask |= irqBitSerial
 	}
 	if c.SFR[SFR_T2CON-0x80]&(t2conTF2|t2conEXF2) != 0 {
@@ -697,8 +704,29 @@ func (c *CPU) advanceTimers(cycles uint32) uint16 {
 	if baudGen {
 		ticks = 2 * cycles
 	}
-	if t2con&(1<<2) != 0 && t2con&t2conCounter == 0 {
+	t2Runs := t2con&t2conTR2 != 0 && t2con&t2conCounter == 0
+	if t2Runs {
 		ovf |= c.clockTimer2(ticks, baudGen)
+	}
+	if c.serial0TXRemaining > 0 {
+		txClockRuns := true
+		sconMode := c.SFR[SFR_SCON-0x80] >> 6
+		if sconMode == 1 || sconMode == 3 {
+			if t2con&t2conTCLK != 0 { // TCLK = 1: Timer 2 baud generator
+				txClockRuns = t2Runs
+			} else { // TCLK = 0: Timer 1 baud generator
+				txClockRuns = t1Runs
+			}
+		}
+		if txClockRuns {
+			if uint64(cycles) >= c.serial0TXRemaining {
+				c.serial0TXRemaining = 0
+				c.SFR[SFR_SCON-0x80] |= sconTI
+				ovf |= irqBitSerial
+			} else {
+				c.serial0TXRemaining -= uint64(cycles)
+			}
+		}
 	}
 	return ovf
 }
@@ -903,18 +931,10 @@ func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, detected uint16, highP
 		c.dispatchISR(VecTimer1, prioBit)
 		return true
 	}
-	// 5: ES0 (IE.4, SCON.0 RI; plus one-shot SCON.1 TI only when explicitly latched via SetSerialTIPending,
-	// preserving polling-only TX for HRUI/vendor firmwares that never latch serialTIPending).
-	if (mask&(1<<4)) != 0 && (detected&irqBitSerial) != 0 {
-		if (scon & sconRI) != 0 {
-			c.dispatchISR(VecSerial, prioBit)
-			return true
-		}
-		if c.serialTIPending && (scon&sconTI) != 0 {
-			c.serialTIPending = false
-			c.dispatchISR(VecSerial, prioBit)
-			return true
-		}
+	// 5: ES0 (IE.4, SCON.0 RI or SCON.1 TI); software clears RI/TI.
+	if (mask&(1<<4)) != 0 && (detected&irqBitSerial) != 0 && (scon&(sconRI|sconTI)) != 0 {
+		c.dispatchISR(VecSerial, prioBit)
+		return true
 	}
 	// 6: ET2 (IE.5, T2CON.7 TF2 or T2CON.6 EXF2)
 	if (mask&(1<<5)) != 0 && (detected&irqBitTimer2) != 0 && (t2con&(t2conTF2|t2conEXF2)) != 0 {

@@ -176,7 +176,7 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			if m.CPU.PC != 0 {
 				t.Fatalf("CPU.PC = 0x%04X after chip reset, want 0x0000", m.CPU.PC)
 			}
-			if m.CPU.RawSFR(mcs51.SFR_PSBANK) != 1 || m.CPU.SP() != 0x07 || m.CPU.RawSFR(mcs51.SFR_SCON) != 0x52 {
+			if m.CPU.RawSFR(mcs51.SFR_PSBANK) != 1 || m.CPU.SP() != 0x07 || m.CPU.RawSFR(mcs51.SFR_SCON) != 0x00 {
 				t.Fatalf("CPU SFRs after reset: PSBANK=%d SP=0x%02X SCON=0x%02X",
 					m.CPU.RawSFR(mcs51.SFR_PSBANK), m.CPU.SP(), m.CPU.RawSFR(mcs51.SFR_SCON))
 			}

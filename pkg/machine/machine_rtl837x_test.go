@@ -256,10 +256,11 @@ func TestSoCInterruptDrivenUARTTX(t *testing.T) {
 		0x32,
 	})
 	copy(code[0x0030:], []byte{
+		0x75, mcs51.SFR_T2CON, 0x34,
+		0x75, mcs51.SFR_RCAP2H, 0xFF,
+		0x75, mcs51.SFR_RCAP2L, 0xFF,
 		0x75, mcs51.SFR_SCON, 0x50,
-		0xD2, 0x00,
 		0x75, mcs51.SFR_IE, 0x90,
-		0x30, 0x00, 0xFD,
 		0xC2, 0x00,
 		0x75, mcs51.SFR_SBUF, 'O',
 		0x30, 0x00, 0xFD,
@@ -274,15 +275,14 @@ func TestSoCInterruptDrivenUARTTX(t *testing.T) {
 	copy(raw[2:], code[:])
 	var out bytes.Buffer
 	m, err := New(raw, firmware.ImageInfo{
-		Kind:              firmware.ImageKindFullRTLPlayground,
-		ChipFamily:        chip.FamilyRTL837x,
-		ExpectedChipID:    chip.IDRTL8373,
-		SerialIRQDrivenTX: true,
+		Kind:           firmware.ImageKindFullRTLPlayground,
+		ChipFamily:     chip.FamilyRTL837x,
+		ExpectedChipID: chip.IDRTL8373,
 	}, Options{SerialOut: &out})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	m.StepBatch(200)
+	m.StepBatch(400)
 	if got := out.String(); got != "OK" {
 		t.Fatalf("serial output = %q, want %q (PC=0x%04X SCON=0x%02X)", got, "OK", m.CPU.PC, m.CPU.RawSFR(mcs51.SFR_SCON))
 	}
@@ -294,9 +294,14 @@ func TestSoCInterruptDrivenUARTTX(t *testing.T) {
 		0x32,
 	})
 	copy(vendorCode[0x0030:], []byte{
-		0x75, mcs51.SFR_IE, 0x90,
-		0xC2, 0x99,
+		0x75, mcs51.SFR_T2CON, 0x34,
+		0x75, mcs51.SFR_RCAP2H, 0xFF,
+		0x75, mcs51.SFR_RCAP2L, 0xFF,
+		0x75, mcs51.SFR_SCON, 0x50,
+		0x75, mcs51.SFR_IE, 0x80, // EA=1, ES0=0 (polled TX)
+		0xC2, 0x99, // CLR TI
 		0x75, mcs51.SFR_SBUF, 'V',
+		0x30, 0x99, 0xFD, // JNB TI, $
 		0x80, 0xFE,
 	})
 	vendorRaw := bytes.Repeat([]byte{0xFF}, 0x80000)
@@ -311,7 +316,7 @@ func TestSoCInterruptDrivenUARTTX(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New(vendor): %v", err)
 	}
-	vendorM.StepBatch(100)
+	vendorM.StepBatch(200)
 	if got := vendorOut.String(); got != "V" {
 		t.Fatalf("vendor serial output = %q, want %q", got, "V")
 	}
@@ -319,7 +324,7 @@ func TestSoCInterruptDrivenUARTTX(t *testing.T) {
 		t.Fatalf("vendor TX triggered VecSerial %d times, want 0", vendorM.CPU.IRAM[0x30])
 	}
 	if vendorM.CPU.RawSFR(mcs51.SFR_SCON)&0x02 == 0 {
-		t.Fatal("vendor SCON.1 (TI) was cleared, want polling invariant preserved")
+		t.Fatal("vendor SCON.1 (TI) was not set after TX frame completion")
 	}
 }
 

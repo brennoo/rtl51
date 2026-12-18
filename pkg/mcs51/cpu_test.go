@@ -900,9 +900,10 @@ func TestIdleModePCONWakesOnInterrupt(t *testing.T) {
 	}
 }
 
-func TestSerialTXInterruptOneShot(t *testing.T) {
+func TestSerialTXInterruptLevelTriggered(t *testing.T) {
+	// 1. Level-triggered TI re-entry after RETI + 1-instruction hold-off when ISR leaves TI=1.
 	// 0x0000: SJMP 0x0030
-	// 0x0023 (VecSerial): INC 0x30; RETI (intentionally leaves TI=1 like v0_1_alpha / polling firmware)
+	// 0x0023 (VecSerial): INC 0x30; RETI (leaves TI=1)
 	// 0x0030: INC 0x31; SJMP 0x0030
 	var rom [64]byte
 	rom[0x0000] = 0x80
@@ -911,19 +912,241 @@ func TestSerialTXInterruptOneShot(t *testing.T) {
 	copy(rom[0x0030:], []byte{0x05, 0x31, 0x80, 0xFC})
 
 	cpu := newFlatCPU(rom[:])
-	cpu.SetRawSFR(SFR_IE, 0x90)   // EA=1, ES=1
+	cpu.SetRawSFR(SFR_IE, 0x90)   // EA=1, ES0=1
 	cpu.SetRawSFR(SFR_SCON, 0x52) // TI=1, RI=0
-	cpu.SetSerialTIPending(true)
 
-	for range 20 {
+	for range 12 {
 		cpu.Step()
 	}
-	if cpu.IRAM[0x30] != 1 {
-		t.Fatalf("serial ISR count = %d, want 1 (one-shot TI dispatch)", cpu.IRAM[0x30])
+	if cpu.IRAM[0x30] < 2 || cpu.IRAM[0x31] < 2 {
+		t.Fatalf("level-triggered TI did not re-enter with RETI+1 hold-off: ISR=%d main=%d", cpu.IRAM[0x30], cpu.IRAM[0x31])
 	}
-	if cpu.IRAM[0x31] == 0 {
-		t.Fatal("main loop did not execute after one-shot TI ISR")
+
+	// 2. When the ISR clears TI, VecSerial fires once and the main loop runs uninterrupted.
+	var clearROM [64]byte
+	clearROM[0x0000] = 0x80
+	clearROM[0x0001] = 0x2E
+	copy(clearROM[VecSerial:], []byte{0xC2, 0x99, 0x05, 0x30, 0x32}) // CLR TI; INC 0x30; RETI
+	copy(clearROM[0x0030:], []byte{0x05, 0x31, 0x80, 0xFC})
+
+	clearCPU := newFlatCPU(clearROM[:])
+	clearCPU.SetRawSFR(SFR_IE, 0x90)
+	clearCPU.SetRawSFR(SFR_SCON, 0x52)
+	for range 12 {
+		clearCPU.Step()
 	}
+	if clearCPU.IRAM[0x30] != 1 {
+		t.Fatalf("serial ISR count after CLR TI = %d, want 1", clearCPU.IRAM[0x30])
+	}
+	if clearCPU.IRAM[0x31] == 0 {
+		t.Fatal("main loop did not execute after CLR TI ISR")
+	}
+
+	// 3. StartSerial0TX timing: exact cycle countdown, 5-cycle latency, Idle wakeup, Stop halt, and Reset cancel.
+	t.Run("countdown_and_latency", func(t *testing.T) {
+		c := newIRQTestCPU(0xA4, 0x00) // MUL AB (5 cycles), NOP (1 cycle)
+		c.SetRawSFR(SFR_IE, 0x90)      // EA=1, ES0=1
+		c.SetRawSFR(SFR_SCON, 0x50)    // TI=0
+		c.SetRawSFR(SFR_TCON, 0x40)    // TR1=1 for Mode 1 baud generation
+		c.StartSerial0TX(4)            // expires on cycle 4 of 5 (detected for immediate 4-cycle LCALL)
+		if dt := c.Step(); dt != 5+vectorCycles || c.PC != VecSerial || c.RawSFR(SFR_SCON)&sconTI == 0 {
+			t.Fatalf("early TX completion: dt=%d PC=0x%04X SCON=0x%02X; want dt=9 PC=0x%04X TI=1",
+				dt, c.PC, c.RawSFR(SFR_SCON), VecSerial)
+		}
+
+		c2 := newIRQTestCPU(0xA4, 0x00) // MUL AB (5 cycles), NOP (1 cycle)
+		c2.SetRawSFR(SFR_IE, 0x90)
+		c2.SetRawSFR(SFR_SCON, 0x50)
+		c2.SetRawSFR(SFR_TCON, 0x40) // TR1=1
+		c2.StartSerial0TX(5)         // expires on cycle 5 of 5 -> sampled on next instruction
+		if dt := c2.Step(); dt != 5 || c2.PC != 0x81 || c2.RawSFR(SFR_SCON)&sconTI == 0 {
+			t.Fatalf("last-cycle TX completion: dt=%d PC=0x%04X SCON=0x%02X; want dt=5 PC=0x0081 TI=1",
+				dt, c2.PC, c2.RawSFR(SFR_SCON))
+		}
+		if dt := c2.Step(); dt != 1+vectorCycles || c2.PC != VecSerial {
+			t.Fatalf("post-MUL NOP after last-cycle TX: dt=%d PC=0x%04X; want dt=5 PC=0x%04X", dt, c2.PC, VecSerial)
+		}
+	})
+
+	t.Run("idle_stop_and_reset", func(t *testing.T) {
+		c := newIRQTestCPU(0x43, SFR_PCON, pconIdle, 0x00) // ORL PCON, #0x01; NOP
+		c.SetRawSFR(SFR_IE, 0x90)
+		c.SetRawSFR(SFR_SCON, 0x50)
+		c.SetRawSFR(SFR_TCON, 0x40) // TR1=1 for Mode 1 baud generation
+		c.Step()                    // enters Idle Mode
+		c.StartSerial0TX(3)
+		for range 2 {
+			c.Step()
+			if c.RawSFR(SFR_SCON)&sconTI != 0 || c.RawSFR(SFR_PCON)&pconIdle == 0 {
+				t.Fatalf("TX woke Idle Mode prematurely: SCON=0x%02X PCON=0x%02X", c.RawSFR(SFR_SCON), c.RawSFR(SFR_PCON))
+			}
+		}
+		c.Step() // 3rd Idle cycle completes TX -> TI=1; sampled on next Idle cycle
+		if c.RawSFR(SFR_SCON)&sconTI == 0 || c.RawSFR(SFR_PCON)&pconIdle == 0 {
+			t.Fatalf("expected TI=1 and still in Idle for 1-cycle detect: SCON=0x%02X PCON=0x%02X", c.RawSFR(SFR_SCON), c.RawSFR(SFR_PCON))
+		}
+		c.Step() // detects TI=1 -> wakes Idle and vectors
+		if c.PC != VecSerial || c.RawSFR(SFR_SCON)&sconTI == 0 || c.RawSFR(SFR_PCON)&pconIdle != 0 {
+			t.Fatalf("TX did not wake Idle Mode: PC=0x%04X SCON=0x%02X PCON=0x%02X", c.PC, c.RawSFR(SFR_SCON), c.RawSFR(SFR_PCON))
+		}
+
+		// Stop Mode halts TX countdown; Reset clears any pending countdown.
+		c.Reset()
+		c.SetRawSFR(SFR_SCON, 0x50)
+		c.SetRawSFR(SFR_TCON, 0x40)
+		c.SetRawSFR(SFR_PCON, pconStop)
+		c.StartSerial0TX(2)
+		for range 5 {
+			c.Step()
+		}
+		if c.RawSFR(SFR_SCON)&sconTI != 0 {
+			t.Fatalf("TX countdown advanced in Stop Mode: SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+		c.Reset()
+		c.SetRawSFR(SFR_SCON, 0x50)
+		c.SetRawSFR(SFR_TCON, 0x40)
+		for range 5 {
+			c.Step()
+		}
+		if c.RawSFR(SFR_SCON)&sconTI != 0 {
+			t.Fatalf("TX countdown survived CPU.Reset(): SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+	})
+}
+
+func TestSerialTXGatedByBaudRateGenerator(t *testing.T) {
+	t.Run("timer1_gate1_pin", func(t *testing.T) {
+		c := newFlatCPU(nil)
+		c.SetRawSFR(SFR_SCON, 0x50) // Mode 1
+		c.SetRawSFR(SFR_TMOD, 0x90) // Timer 1 Mode 1 (16-bit), GATE1=1
+		c.SetRawSFR(SFR_TCON, 0x40) // TR1=1
+		c.SetINT1Pin(false)         // INT1 held low -> Timer 1 gated off
+
+		c.StartSerial0TX(4)
+		for range 10 {
+			c.Step()
+		}
+		if c.RawSFR(SFR_SCON)&sconTI != 0 {
+			t.Fatalf("TX completed while Timer 1 gated by INT1 pin: SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+
+		c.SetINT1Pin(true) // Release INT1 pin -> Timer 1 runs
+		for range 3 {
+			c.Step()
+		}
+		if c.RawSFR(SFR_SCON)&sconTI != 0 {
+			t.Fatalf("TX completed prematurely before 4 active cycles: SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+		c.Step()
+		if c.RawSFR(SFR_SCON)&sconTI == 0 {
+			t.Fatalf("TX did not complete after 4 active cycles: SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+	})
+
+	t.Run("timer1_tr1_pause_resume", func(t *testing.T) {
+		c := newFlatCPU(nil)
+		c.SetRawSFR(SFR_SCON, 0x50) // Mode 1
+		c.SetRawSFR(SFR_TMOD, 0x20) // Timer 1 Mode 2 (8-bit auto-reload), GATE1=0
+		c.SetRawSFR(SFR_TCON, 0x40) // TR1=1
+
+		c.StartSerial0TX(10)
+		for range 5 {
+			c.Step()
+		}
+		if c.RawSFR(SFR_SCON)&sconTI != 0 {
+			t.Fatalf("TX completed early: SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+
+		c.SetRawSFR(SFR_TCON, 0x00) // TR1=0 -> Timer 1 stopped
+		for range 10 {
+			c.Step()
+		}
+		if c.RawSFR(SFR_SCON)&sconTI != 0 {
+			t.Fatalf("TX completed while TR1=0: SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+
+		c.SetRawSFR(SFR_TCON, 0x40) // TR1=1 -> Timer 1 resumed
+		for range 4 {
+			c.Step()
+		}
+		if c.RawSFR(SFR_SCON)&sconTI != 0 {
+			t.Fatalf("TX completed before 10 active cycles: SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+		c.Step()
+		if c.RawSFR(SFR_SCON)&sconTI == 0 {
+			t.Fatalf("TX did not complete after 10 active cycles: SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+	})
+
+	t.Run("timer2_tr2_pause_resume", func(t *testing.T) {
+		c := newFlatCPU(nil)
+		c.SetRawSFR(SFR_SCON, 0x50)  // Mode 1
+		c.SetRawSFR(SFR_T2CON, 0x34) // TCLK=1, RCLK=1, TR2=1
+
+		c.StartSerial0TX(10)
+		for range 5 {
+			c.Step()
+		}
+		if c.RawSFR(SFR_SCON)&sconTI != 0 {
+			t.Fatalf("TX completed early: SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+
+		c.SetRawSFR(SFR_T2CON, 0x30) // TR2=0 -> Timer 2 stopped
+		for range 10 {
+			c.Step()
+		}
+		if c.RawSFR(SFR_SCON)&sconTI != 0 {
+			t.Fatalf("TX completed while TR2=0: SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+
+		c.SetRawSFR(SFR_T2CON, 0x34) // TR2=1 -> Timer 2 resumed
+		for range 4 {
+			c.Step()
+		}
+		if c.RawSFR(SFR_SCON)&sconTI != 0 {
+			t.Fatalf("TX completed before 10 active cycles: SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+		c.Step()
+		if c.RawSFR(SFR_SCON)&sconTI == 0 {
+			t.Fatalf("TX did not complete after 10 active cycles: SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+	})
+
+	t.Run("mode0_and_mode2_unaffected_by_timers", func(t *testing.T) {
+		// Mode 0: synchronous shift register, fixed clk/4 (TR1/TR2 clear)
+		c0 := newFlatCPU(nil)
+		c0.SetRawSFR(SFR_SCON, 0x00)  // Mode 0
+		c0.SetRawSFR(SFR_TCON, 0x00)  // TR1=0
+		c0.SetRawSFR(SFR_T2CON, 0x00) // TR2=0
+		c0.StartSerial0TX(3)
+		for range 2 {
+			c0.Step()
+		}
+		if c0.RawSFR(SFR_SCON)&sconTI != 0 {
+			t.Fatalf("Mode 0 completed early: SCON=0x%02X", c0.RawSFR(SFR_SCON))
+		}
+		c0.Step()
+		if c0.RawSFR(SFR_SCON)&sconTI == 0 {
+			t.Fatalf("Mode 0 TX should advance independently of timers: SCON=0x%02X", c0.RawSFR(SFR_SCON))
+		}
+
+		// Mode 2: 9-bit UART, fixed clk/32 or clk/64 (TR1/TR2 clear)
+		c2 := newFlatCPU(nil)
+		c2.SetRawSFR(SFR_SCON, 0x80)  // Mode 2
+		c2.SetRawSFR(SFR_TCON, 0x00)  // TR1=0
+		c2.SetRawSFR(SFR_T2CON, 0x00) // TR2=0
+		c2.StartSerial0TX(3)
+		for range 2 {
+			c2.Step()
+		}
+		if c2.RawSFR(SFR_SCON)&sconTI != 0 {
+			t.Fatalf("Mode 2 completed early: SCON=0x%02X", c2.RawSFR(SFR_SCON))
+		}
+		c2.Step()
+		if c2.RawSFR(SFR_SCON)&sconTI == 0 {
+			t.Fatalf("Mode 2 TX should advance independently of timers: SCON=0x%02X", c2.RawSFR(SFR_SCON))
+		}
+	})
 }
 
 func TestResetPreservesIRAM(t *testing.T) {
