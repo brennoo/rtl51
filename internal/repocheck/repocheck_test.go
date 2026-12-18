@@ -196,6 +196,7 @@ func TestPackageImportDAG(t *testing.T) {
 			"pkg/chip": true,
 		},
 		"pkg/firmware": {
+			"pkg/mcs51": true,
 			"pkg/chip":  true,
 			"pkg/board": true,
 		},
@@ -425,7 +426,7 @@ func TestInterfaceMethodBudgets(t *testing.T) {
 		socBudgets := map[string]int{
 			"PortIO":              4,
 			"SerialConsole":       2,
-			"FlashExporter":       1,
+			"FlashExporter":       2,
 			"PcapCapturer":        3,
 			"Stepper":             4,
 			"NetHost":             8,

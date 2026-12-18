@@ -287,6 +287,21 @@ func TestSignCheckKeyAndSignature(t *testing.T) {
 	if !verifySignCheckSignature(blobs[0].pub, provisioned.UID, provisioned.Data[0x1FC026:0x1FC0A6]) {
 		t.Fatal("written signature at 0x1FC026..0x1FC0A5 does not verify against provisioned UID")
 	}
+	if len(provisioned.Patches) != 3 ||
+		provisioned.Patches[0].Kind != FlashPatchSignCheckPublicKey ||
+		provisioned.Patches[0].Offset != FullPayloadBlock3Offset+HeaderLength+0x40 ||
+		provisioned.Patches[0].Length != publicKeyBlobBase64Len ||
+		!strings.Contains(provisioned.Patches[0].Summary, "PUBLICKEYBLOB") ||
+		provisioned.Patches[1].Kind != FlashPatchSignCheckSignature ||
+		provisioned.Patches[1].Offset != tplinkSignOffset ||
+		provisioned.Patches[1].Length != tplinkSignLength ||
+		!strings.Contains(provisioned.Patches[1].Summary, "0x1FC026..0x1FC0A5") ||
+		provisioned.Patches[2].Kind != FlashPatchRuntimeChecksum ||
+		provisioned.Patches[2].Offset != FullPayloadBlock3Offset ||
+		provisioned.Patches[2].Length != HeaderLength ||
+		!strings.Contains(provisioned.Patches[2].Summary, "runtime header checksum") {
+		t.Fatalf("unexpected provisioned.Patches = %+v", provisioned.Patches)
+	}
 
 	// Re-running ProvisionFlash when the image already carries a valid signature for DefaultUIDV1 preserves it untouched.
 	// Clear checksum validity first by copying data? No, exact byte-for-byte preservation even if already valid:
@@ -302,6 +317,47 @@ func TestSignCheckKeyAndSignature(t *testing.T) {
 	}
 	if !bytes.Equal(preserved.Data, donorValid) {
 		t.Fatal("ProvisionFlash modified an image whose donor SignCheck signature already verified for UID")
+	}
+	if len(preserved.Patches) != 0 {
+		t.Fatalf("expected zero patches on already-valid donor image, got %v", preserved.Patches)
+	}
+
+	// With 2+ differently-keyed PUBLICKEYBLOBs, a signature valid against blobs[1] must also be recognized
+	// as already valid by both Inspect and ProvisionFlash without overwriting the image.
+	secondKey, err := deriveSignCheckKey("rtl51-test-second-blob-key-v1")
+	if err != nil {
+		t.Fatalf("deriveSignCheckKey(second): %v", err)
+	}
+	secondBlob, err := encodePublicKeyBlob([8]byte{0x06, 0x02, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00}, &secondKey.PublicKey)
+	if err != nil {
+		t.Fatalf("encodePublicKeyBlob(second): %v", err)
+	}
+	twoBlobRaw := slices.Clone(full)
+	const secondBlobOff = FullPayloadBlock3Offset + HeaderLength + 0x180
+	copy(twoBlobRaw[secondBlobOff:secondBlobOff+publicKeyBlobBase64Len], secondBlob[:])
+	twoBlobSealed, _, err := UpdateChecksum(twoBlobRaw)
+	if err != nil {
+		t.Fatalf("UpdateChecksum(twoBlob): %v", err)
+	}
+	secondSig, err := signSignCheckUID(secondKey, DefaultUIDV1)
+	if err != nil {
+		t.Fatalf("signSignCheckUID(second): %v", err)
+	}
+	copy(twoBlobSealed[0x1FC026:0x1FC0A6], secondSig[:])
+
+	twoBlobInfo, err := Inspect(twoBlobSealed, "two-blob.bin")
+	if err != nil {
+		t.Fatalf("Inspect(twoBlob): %v", err)
+	}
+	if twoBlobInfo.SignCheck == nil || twoBlobInfo.SignCheck.PublicKeyBlobs != 2 || twoBlobInfo.SignCheck.Status != "valid" {
+		t.Fatalf("Inspect(twoBlob) SignCheck = %+v, want 2 blobs with status=valid", twoBlobInfo.SignCheck)
+	}
+	twoBlobProv, err := ProvisionFlash(twoBlobSealed, twoBlobInfo)
+	if err != nil {
+		t.Fatalf("ProvisionFlash(twoBlob): %v", err)
+	}
+	if !bytes.Equal(twoBlobProv.Data, twoBlobSealed) || len(twoBlobProv.Patches) != 0 {
+		t.Fatalf("ProvisionFlash overwrote image valid against blobs[1]: patches=%v", twoBlobProv.Patches)
 	}
 
 	// OTPAlgoV2_1 must still provision DefaultUIDV2 + real OTP bytes and sign against DefaultUIDV2.
@@ -320,6 +376,9 @@ func TestSignCheckKeyAndSignature(t *testing.T) {
 	otpBlobs := findPublicKeyBlobs(otpProv.Data)
 	if len(otpBlobs) != 1 || !verifySignCheckSignature(otpBlobs[0].pub, DefaultUIDV2, otpProv.Data[0x1FC026:0x1FC0A6]) {
 		t.Fatal("OTPAlgoV2_1 SignCheck signature failed verification against DefaultUIDV2")
+	}
+	if len(otpProv.Patches) != 3 {
+		t.Fatalf("expected 3 patches for OTPAlgoV2_1 donor image, got %v", otpProv.Patches)
 	}
 }
 
@@ -471,7 +530,10 @@ func TestTPLinkFactoryAndSignCheckMetadata(t *testing.T) {
 		preInfo.Factory.FirmwareVersion != "1.0.0 Build 20200101" {
 		t.Fatalf("Factory = %+v", preInfo.Factory)
 	}
+	wantBlobOffsets := []int{FullPayloadBlock3Offset + HeaderLength + 0x40}
 	if preInfo.SignCheck == nil || preInfo.SignCheck.PublicKeyBlobs != 1 ||
+		!slices.Equal(preInfo.SignCheck.PublicKeyOffsets, wantBlobOffsets) ||
+		!preInfo.SignCheck.PatchedOnBoot ||
 		preInfo.SignCheck.SignaturePresent || preInfo.SignCheck.Status != "unsigned (re-signed on boot)" {
 		t.Fatalf("SignCheck(pre) = %+v", preInfo.SignCheck)
 	}
@@ -480,11 +542,120 @@ func TestTPLinkFactoryAndSignCheckMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProvisionFlash: %v", err)
 	}
+	if len(prov.Patches) != 1 ||
+		prov.Patches[0].Kind != FlashPatchSignCheckSignature ||
+		prov.Patches[0].Offset != tplinkSignOffset ||
+		prov.Patches[0].Length != tplinkSignLength ||
+		!strings.Contains(prov.Patches[0].Summary, "0x1FC026..0x1FC0A5") {
+		t.Fatalf("expected signature-only patch when emulator key already embedded, got %+v", prov.Patches)
+	}
 	postInfo, err := Inspect(prov.Data, "sg108e_prov.bin")
 	if err != nil {
 		t.Fatalf("Inspect(post): %v", err)
 	}
-	if postInfo.SignCheck == nil || !postInfo.SignCheck.SignaturePresent || postInfo.SignCheck.Status != "valid" {
+	if postInfo.SignCheck == nil || !postInfo.SignCheck.SignaturePresent ||
+		postInfo.SignCheck.PatchedOnBoot ||
+		!slices.Equal(postInfo.SignCheck.PublicKeyOffsets, wantBlobOffsets) ||
+		postInfo.SignCheck.Status != "valid" {
 		t.Fatalf("SignCheck(post) = %+v", postInfo.SignCheck)
 	}
+
+	donorPriv := emulatorSignCheckKeyWithSeedForTest(t)
+	donorBlob, err := encodePublicKeyBlob([8]byte{0x06, 0x02, 0x00, 0x00, 0x00, 0xA4, 0x00, 0x00}, &donorPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("encodePublicKeyBlob(donor): %v", err)
+	}
+
+	t.Run("valid_update_container_reports_patched_on_boot_via_expand", func(t *testing.T) {
+		upd := makeSyntheticTPLinkUpdate(t, 0x12341085, 0x332255FF, donorBlob[:])
+		updInfo, err := Inspect(upd, "sg108e_up.bin")
+		if err != nil {
+			t.Fatalf("Inspect(upd): %v", err)
+		}
+		if updInfo.SignCheck == nil || !updInfo.SignCheck.PatchedOnBoot ||
+			updInfo.SignCheck.Status != "pubkey-present (re-signed on boot)" {
+			t.Fatalf("SignCheck(valid update) = %+v", updInfo.SignCheck)
+		}
+		expFull, expInfo, err := ExpandUpdateToFull(upd)
+		if err != nil {
+			t.Fatalf("ExpandUpdateToFull(upd): %v", err)
+		}
+		expProv, err := ProvisionFlash(expFull, expInfo)
+		if err != nil {
+			t.Fatalf("ProvisionFlash(expanded): %v", err)
+		}
+		if len(expProv.Patches) != 3 {
+			t.Fatalf("expected 3 patches after ExpandUpdateToFull + ProvisionFlash, got %+v", expProv.Patches)
+		}
+	})
+
+	t.Run("oversized_update_container_not_patched_and_checksum_preserved", func(t *testing.T) {
+		// Build a 2 MB ContainerUpdate image (>= tplinkSignOffset+tplinkSignLength, exceeding maxB3Len).
+		b1 := bytes.Repeat([]byte{0x11}, PayloadBlock1Length)
+		b2 := bytes.Repeat([]byte{0x22}, PayloadBlock2Length)
+		b3Body := bytes.Repeat([]byte{0x44}, 0x200000-UpdatePayloadBlock3Offset-HeaderLength)
+		copy(b3Body[0x40:], donorBlob[:])
+		hdr := RuntimeHeader{
+			Magic:    0x12341085,
+			Length:   uint32(PayloadBlock1Length + PayloadBlock2Length + HeaderLength + len(b3Body)),
+			Reserved: 0x332255FF,
+		}
+		enc := hdr.Encode()
+		rawUpd := slices.Concat(enc[:], b1, b2, enc[:], b3Body)
+		copy(rawUpd[tplinkFactoryOffset:], "NOT-NVRAM-MODEL\x00")
+		oversizedUpd, _, err := UpdateChecksum(rawUpd)
+		if err != nil {
+			t.Fatalf("UpdateChecksum(oversized update): %v", err)
+		}
+
+		ovInfo, err := Inspect(oversizedUpd, "oversized_up.bin")
+		if err != nil {
+			t.Fatalf("Inspect(oversized update): %v", err)
+		}
+		if ovInfo.Container != ContainerUpdate {
+			t.Fatalf("Container = %v, want ContainerUpdate", ovInfo.Container)
+		}
+		if ovInfo.Factory != nil {
+			t.Fatalf("expected nil Factory on ContainerUpdate, got %+v", ovInfo.Factory)
+		}
+		if ovInfo.SignCheck == nil || ovInfo.SignCheck.PatchedOnBoot ||
+			ovInfo.SignCheck.SignaturePresent || !strings.Contains(ovInfo.SignCheck.Status, "unbootable update") {
+			t.Fatalf("SignCheck(oversized update) = %+v, want unpatched unbootable-update status", ovInfo.SignCheck)
+		}
+		if len(ovInfo.Warnings) != 1 || !strings.Contains(ovInfo.Warnings[0], "unbootable update layout") {
+			t.Fatalf("Warnings(oversized update) = %v, want unbootable update layout warning", ovInfo.Warnings)
+		}
+		// Kind == ImageKindUpdate also triggers the same update-expansion validation as machine.New.
+		if sc := inspectSignCheck(oversizedUpd, ContainerUnknown, ImageKindUpdate); sc.PatchedOnBoot || !strings.Contains(sc.Status, "unbootable update") {
+			t.Fatalf("inspectSignCheck(ImageKindUpdate) = %+v, want unpatched unbootable-update status", sc)
+		}
+
+		// Even when info.Container is left unset (ContainerUnknown), ProvisionFlash must resolve framing
+		// from raw directly and leave ContainerUpdate untouched rather than patching without checksum repair.
+		ovProv, err := ProvisionFlash(oversizedUpd, ImageInfo{Profile: ProfileTPLinkEasySmart})
+		if err != nil {
+			t.Fatalf("ProvisionFlash(oversized update): %v", err)
+		}
+		if len(ovProv.Patches) != 0 || !bytes.Equal(ovProv.Data, oversizedUpd) {
+			t.Fatalf("ProvisionFlash mutated ContainerUpdate image: patches=%+v", ovProv.Patches)
+		}
+	})
+
+	t.Run("truncated_full_without_sign_slot_not_patched", func(t *testing.T) {
+		truncFull := bytes.Clone(full[:tplinkSignOffset+tplinkSignLength-1])
+		truncInfo, err := Inspect(truncFull, "trunc_full.bin")
+		if err != nil {
+			t.Fatalf("Inspect(truncFull): %v", err)
+		}
+		if truncInfo.SignCheck == nil || truncInfo.SignCheck.PatchedOnBoot || !strings.Contains(truncInfo.SignCheck.Status, "truncated before 0x1FC026") {
+			t.Fatalf("SignCheck(truncFull) = %+v, want unpatched truncated status", truncInfo.SignCheck)
+		}
+		truncProv, err := ProvisionFlash(truncFull, truncInfo)
+		if err != nil {
+			t.Fatalf("ProvisionFlash(truncFull): %v", err)
+		}
+		if len(truncProv.Patches) != 0 || !bytes.Equal(truncProv.Data, truncFull) {
+			t.Fatalf("ProvisionFlash mutated truncated full image: patches=%+v", truncProv.Patches)
+		}
+	})
 }

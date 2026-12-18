@@ -211,6 +211,12 @@ func verifySignCheckSignature(pub *rsa.PublicKey, uid [8]byte, sigLE []byte) boo
 	return rsa.VerifyPKCS1v15(pub, crypto.SHA1, digest[:], sigBE) == nil
 }
 
+func verifyAnyPublicKeyBlob(blobs []embeddedPublicKeyBlob, uid [8]byte, sigLE []byte) bool {
+	return slices.ContainsFunc(blobs, func(b embeddedPublicKeyBlob) bool {
+		return verifySignCheckSignature(b.pub, uid, sigLE)
+	})
+}
+
 func signSignCheckUID(priv *rsa.PrivateKey, uid [8]byte) ([signCheckKeyBytes]byte, error) {
 	var sigLE [signCheckKeyBytes]byte
 	uidBuf := signCheckUIDBuf(uid)
@@ -227,19 +233,86 @@ func signSignCheckUID(priv *rsa.PrivateKey, uid [8]byte) ([signCheckKeyBytes]byt
 	return sigLE, nil
 }
 
+func hasFullSignCheckSlot(data []byte, container ContainerKind) bool {
+	return container == ContainerFull && len(data) >= tplinkSignOffset+tplinkSignLength
+}
+
+// inspectSignCheck summarizes RSA-1024 SignCheck presence, verification status, and whether
+// booting the image via machine.New will rewrite SignCheck in memory.
+// ProvisionFlash rewrites SignCheck only on full-flash images (hasFullSignCheckSlot); on boot,
+// machine.New triggers ExpandUpdateToFull whenever Container == ContainerUpdate || Kind == ImageKindUpdate
+// before calling ProvisionFlash, so update images are patched on boot iff validateUpdateLayout succeeds.
+func inspectSignCheck(data []byte, container ContainerKind, kind ImageKind) *SignCheckInfo {
+	blobs := findPublicKeyBlobs(data)
+	var blobOffsets []int
+	if len(blobs) > 0 {
+		blobOffsets = make([]int, len(blobs))
+		for i, b := range blobs {
+			blobOffsets[i] = b.offset
+		}
+	}
+	hasFullSignSlot := hasFullSignCheckSlot(data, container)
+	var sigPresent bool
+	var sigVerified bool
+	if hasFullSignSlot {
+		sig := data[tplinkSignOffset : tplinkSignOffset+tplinkSignLength]
+		sigPresent = slices.ContainsFunc(sig, func(b byte) bool { return b != 0xFF && b != 0x00 })
+		if len(blobs) > 0 {
+			sigVerified = verifyAnyPublicKeyBlob(blobs, defaultFlashImage(nil).UID, sig)
+		}
+	}
+	isUpdate := container == ContainerUpdate || kind == ImageKindUpdate
+	var updateErr error
+	if isUpdate {
+		updateErr = validateUpdateLayout(data)
+	}
+	expandableUpdate := isUpdate && updateErr == nil
+	patchedOnBoot := len(blobs) > 0 && !sigVerified && (hasFullSignSlot || expandableUpdate)
+	var status string
+	switch {
+	case len(blobs) == 0:
+		status = "not-present"
+	case sigVerified:
+		status = "valid"
+	case sigPresent:
+		status = "present (re-signed on boot)"
+	case hasFullSignSlot:
+		status = "unsigned (re-signed on boot)"
+	case expandableUpdate:
+		status = "pubkey-present (re-signed on boot)"
+	case isUpdate:
+		status = fmt.Sprintf("pubkey-present (unbootable update: %v)", updateErr)
+	default:
+		status = "pubkey-present (truncated before 0x1FC026 sign slot)"
+	}
+	return &SignCheckInfo{
+		PublicKeyBlobs:   len(blobs),
+		PublicKeyOffsets: blobOffsets,
+		SignaturePresent: sigPresent,
+		PatchedOnBoot:    patchedOnBoot,
+		Status:           status,
+		updateLayoutErr:  updateErr,
+	}
+}
+
 func (tplinkProfile) ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, error) {
 	img := defaultFlashImage(raw)
 	if err := provisionOTP(&img, info.OTPAlgo); err != nil {
 		return FlashImage{}, err
 	}
-	if len(img.Data) < tplinkSignOffset+tplinkSignLength {
+	// Resolve framing directly from img.Data once so the entry gate and post-patch checksum
+	// recalculation cannot disagree even if info.Container was unset or stale. Standalone
+	// ContainerUpdate images have no 0x1FC026 NVRAM slot until ExpandUpdateToFull expands them
+	// into ContainerFull (performed by machine.New prior to ProvisionFlash on boot).
+	container, hdr, err := resolveContainer(img.Data)
+	if err != nil || !hasFullSignCheckSlot(img.Data, container) {
 		return img, nil
 	}
 	blobs := findPublicKeyBlobs(img.Data)
 	if len(blobs) == 0 {
 		return img, nil
 	}
-	if verifySignCheckSignature(blobs[0].pub, img.UID, img.Data[tplinkSignOffset:tplinkSignOffset+tplinkSignLength]) {
+	if verifyAnyPublicKeyBlob(blobs, img.UID, img.Data[tplinkSignOffset:tplinkSignOffset+tplinkSignLength]) {
 		return img, nil
 	}
 
@@ -249,16 +322,34 @@ func (tplinkProfile) ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, err
 		if err != nil {
 			return FlashImage{}, err
 		}
-		copy(img.Data[b.offset:b.offset+publicKeyBlobBase64Len], enc[:])
+		if err := img.applyPatch(b.offset, enc[:], FlashPatchSignCheckPublicKey,
+			fmt.Sprintf("replaced embedded RSA-1024 PUBLICKEYBLOB at 0x%06X with emulator SignCheck key", b.offset)); err != nil {
+			return FlashImage{}, err
+		}
 	}
+
 	sigLE, err := signSignCheckUID(priv, img.UID)
 	if err != nil {
 		return FlashImage{}, err
 	}
-	copy(img.Data[tplinkSignOffset:tplinkSignOffset+tplinkSignLength], sigLE[:])
+	if err := img.applyPatch(tplinkSignOffset, sigLE[:], FlashPatchSignCheckSignature,
+		fmt.Sprintf("wrote RSA-1024 SignCheck UID signature at 0x%06X..0x%06X",
+			tplinkSignOffset, tplinkSignOffset+tplinkSignLength-1)); err != nil {
+		return FlashImage{}, err
+	}
 
-	if container, hdr, err := resolveContainer(img.Data); err == nil && hdr != nil {
-		if _, err := updateChecksumInPlace(img.Data, container, *hdr); err != nil {
+	if hdr != nil {
+		payloadSum, err := CalcPayloadSum(img.Data, ContainerFull, hdr.Length)
+		if err != nil {
+			return FlashImage{}, err
+		}
+		updatedHdr := *hdr
+		updatedHdr.PayloadSum = payloadSum
+		updatedHdr.HeaderSum = updatedHdr.CalcHeaderSum()
+		encHdr := updatedHdr.Encode()
+		if err := img.applyPatch(FullPayloadBlock3Offset, encHdr[:], FlashPatchRuntimeChecksum,
+			fmt.Sprintf("recalculated runtime header checksum (HeaderSum=0x%08X, PayloadSum=0x%08X)",
+				updatedHdr.HeaderSum, updatedHdr.PayloadSum)); err != nil {
 			return FlashImage{}, err
 		}
 	}

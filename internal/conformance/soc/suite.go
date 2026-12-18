@@ -310,6 +310,7 @@ func Run(t *testing.T, target Target) {
 					_, _, _ = s.ReadConfigIP()
 					_ = s.BoardProfile()
 					_ = len(s.FlashBytes())
+					_ = s.PreBootPatches()
 					s.Detach(inst.PortB)
 					if ctx.Err() != nil {
 						return

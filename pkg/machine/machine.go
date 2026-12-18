@@ -20,16 +20,17 @@ var _ soc.SoC = (*Machine)(nil)
 // Machine is the composition root tying together a DW8051 CPU, SPI NOR flash controller,
 // code banker, UART console, port multiplexer, board profile, and pluggable switchcore Fabric.
 type Machine struct {
-	CPU         *mcs51.CPU
-	Info        firmware.ImageInfo
-	Board       board.Profile
-	Flash       *soc.FlashController
-	Banker      *soc.CodeBanker
-	UART        *soc.UARTConsole
-	Ports       *soc.PortMux
-	Fabric      fabric.Fabric
-	Tracer      *soc.Tracer
-	Unsupported *soc.UnsupportedTracker
+	CPU          *mcs51.CPU
+	Info         firmware.ImageInfo
+	Board        board.Profile
+	Flash        *soc.FlashController
+	FlashPatches []firmware.FlashPatch
+	Banker       *soc.CodeBanker
+	UART         *soc.UARTConsole
+	Ports        *soc.PortMux
+	Fabric       fabric.Fabric
+	Tracer       *soc.Tracer
+	Unsupported  *soc.UnsupportedTracker
 
 	// stateMu serializes StepBatch, softReset, port/board mutations, and fabric inspection.
 	stateMu           sync.Mutex
@@ -93,6 +94,7 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 		CPU:               cpu,
 		Info:              info,
 		Flash:             flashCtrl,
+		FlashPatches:      flashImg.Patches,
 		Banker:            banker,
 		UART:              uart,
 		Tracer:            opts.Tracer,
@@ -256,6 +258,18 @@ func (m *Machine) FlashBytes() []byte {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
 	return bytes.Clone(m.Flash.Data)
+}
+
+// PreBootPatches returns human-readable summaries of any pre-boot in-memory flash patches applied during provisioning.
+func (m *Machine) PreBootPatches() []string {
+	if len(m.FlashPatches) == 0 {
+		return nil
+	}
+	out := make([]string, len(m.FlashPatches))
+	for i, p := range m.FlashPatches {
+		out[i] = p.String()
+	}
+	return out
 }
 
 // SendSerial queues input bytes for the 8051 UART receiver (SBUF / RI).

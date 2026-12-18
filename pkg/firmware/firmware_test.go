@@ -41,6 +41,301 @@ func TestGenerateOTPVectors(t *testing.T) {
 	if gotV2Hex != wantV2Hex {
 		t.Errorf("OTPAlgoV2_1 mismatch:\ngot:  %s\nwant: %s", gotV2Hex, wantV2Hex)
 	}
+
+	// Test vector 3: encuid2 -a 2 (OTPAlgoV2_2: key=$Fl0R0kmKh1*Jkme, shr=0) on DefaultUIDV2.
+	otpV22, err := GenerateOTP(OTPAlgoV2_2, DefaultUIDV2)
+	if err != nil {
+		t.Fatalf("GenerateOTP(OTPAlgoV2_2) failed: %v", err)
+	}
+	if len(otpV22) != 32 {
+		t.Fatalf("expected 32-byte OTP for V2_2, got %d", len(otpV22))
+	}
+	if bytes.Equal(otpV22, otpV2) {
+		t.Fatal("OTPAlgoV2_2 produced identical bytes to OTPAlgoV2_1")
+	}
+}
+
+func TestDetectOTPAlgoV2Variants(t *testing.T) {
+	modifiedAES := []byte{0x75, 0xf0, 0x41, 0xa4, 0x00, 0x75, 0xf0, 0x29, 0xa4}
+	uidReadShr26 := []byte{0x75, 0xb1, 0x4b, 0x75, 0x9e, 0x04, 0x75, 0x9d, 0x0e, 0xe8, 0xf5, 0xab, 0xd2, 0x82}
+	uidReadShr26Reordered := []byte{0x75, 0x9d, 0x0e, 0x75, 0x9e, 0x04, 0x75, 0xb1, 0x4b, 0xd2, 0x82}
+	uidReadShr26LongGap := slices.Concat(
+		[]byte{0x75, 0x9d, 0x0e, 0x75, 0x9e, 0x04, 0x75, 0xb1, 0x4b},
+		bytes.Repeat([]byte{0x00}, 24), // >16 instructions between SFR setup and GO
+		[]byte{0xd2, 0x82},
+	)
+	uidReadDefaultDummy := []byte{0x75, 0xb1, 0x4b, 0x75, 0x9e, 0x04, 0xe8, 0xf5, 0xab, 0xd2, 0x82}
+	uidReadShr0 := []byte{0x75, 0xb1, 0x4b, 0x75, 0x9e, 0x04, 0x75, 0x9d, 0x08, 0xe8, 0xf5, 0xab, 0xd2, 0x82}
+	uidReadShr0Dual := []byte{
+		0x75, 0x9d, 0x08, 0x75, 0x9e, 0x04, 0x75, 0xb1, 0x4b, 0xd2, 0x82, 0x20, 0x80, 0xfd,
+		0x75, 0x9d, 0x0e, 0x75, 0x9e, 0x04, 0x75, 0xb1, 0x4b, 0xd2, 0x82, 0x20, 0x80, 0xfd,
+	}
+
+	makeFramedFull := func(bootCode, commonCode, bankedCode []byte) []byte {
+		full := bytes.Repeat([]byte{0xFF}, 0x200000)
+		full[0], full[1] = 0x00, 0x40
+		copy(full[0x0002:], bootCode)
+		copy(full[FullPayloadBlock1Offset:], commonCode)
+		copy(full[FullPayloadBlock3Offset+HeaderLength:], bankedCode)
+		hdr := RuntimeHeader{
+			Magic:    HeaderMagic,
+			Length:   uint32(PayloadBlock1Length + PayloadBlock2Length + HeaderLength + max(0x400, len(bankedCode))),
+			Reserved: HeaderReserved,
+		}.Encode()
+		copy(full[FullPayloadBlock3Offset:], hdr[:])
+		sealed, _, err := UpdateChecksum(full)
+		if err != nil {
+			t.Fatalf("UpdateChecksum: %v", err)
+		}
+		return sealed
+	}
+
+	fullWithIncidentalNVRAMKey := makeFramedFull(v2Key2, uidReadShr26, modifiedAES)
+	copy(fullWithIncidentalNVRAMKey[ConfigMACOffset+0x100:], v2Key2)
+
+	for _, tc := range []struct {
+		name string
+		body []byte
+		want OTPAlgo
+	}{
+		{
+			name: "incidental_v2_2_key_without_modified_aes_is_ignored",
+			body: slices.Concat([]byte("prefix"), v2Key2, v2Key2MOVX, []byte("suffix")),
+			want: OTPAlgoNone,
+		},
+		{
+			name: "v2_1_literal_key",
+			body: slices.Concat(modifiedAES, []byte("prefix"), v2Key1, []byte("suffix")),
+			want: OTPAlgoV2_1,
+		},
+		{
+			name: "v2_1_keil_movx_key",
+			body: slices.Concat(modifiedAES, []byte{0x90, 0x16, 0xe2}, v2Key1MOVX),
+			want: OTPAlgoV2_1,
+		},
+		{
+			name: "v2_1_keil_obfuscated_template",
+			body: slices.Concat(modifiedAES, v2Key1MOVXTemplate),
+			want: OTPAlgoV2_1,
+		},
+		{
+			name: "v2_1_not_hijacked_by_earlier_incidental_v2_2_literal",
+			body: slices.Concat(v2Key2, modifiedAES, v2Key1MOVXTemplate),
+			want: OTPAlgoV2_1,
+		},
+		{
+			name: "v2_1_not_hijacked_by_bootloader_or_nvram_v2_2_literal",
+			body: fullWithIncidentalNVRAMKey,
+			want: OTPAlgoV2_1,
+		},
+		{
+			name: "v2_1_unrelated_mul_0x41_does_not_misanchor_otp_module",
+			body: slices.Concat(
+				[]byte{0x75, 0xf0, 0x41, 0xa4}, // unrelated 65-byte struct index multiply
+				v2Key2,
+				bytes.Repeat([]byte{0x00}, 0x8000),
+				modifiedAES,
+				v2Key1MOVXTemplate,
+			),
+			want: OTPAlgoV2_1,
+		},
+		{
+			name: "v2_1_modified_aes_with_shr26_uid_read",
+			body: slices.Concat(modifiedAES, uidReadShr26),
+			want: OTPAlgoV2_1,
+		},
+		{
+			name: "v2_1_modified_aes_with_reordered_shr26_uid_read",
+			body: slices.Concat(modifiedAES, uidReadShr26Reordered),
+			want: OTPAlgoV2_1,
+		},
+		{
+			name: "v2_1_uid_read_without_explicit_dummycycles_write",
+			body: slices.Concat(modifiedAES, uidReadDefaultDummy),
+			want: OTPAlgoV2_1,
+		},
+		{
+			name: "v2_1_uid_read_with_long_instruction_gap_before_go",
+			body: slices.Concat(v2Key2, modifiedAES, uidReadShr26LongGap),
+			want: OTPAlgoV2_1,
+		},
+		{
+			name: "v2_1_multiple_uid_reads_all_shr26",
+			body: slices.Concat(modifiedAES, uidReadShr26, []byte{0x22}, uidReadShr26Reordered, []byte{0x22}),
+			want: OTPAlgoV2_1,
+		},
+		{
+			name: "v2_1_full_ignores_bootloader_shr0_and_banked_prefix_decoy",
+			body: makeFramedFull(uidReadShr0, uidReadShr26Reordered, slices.Concat(modifiedAES, []byte{0x75, 0xb1, 0x4b, 0x75, 0x9e, 0x04})),
+			want: OTPAlgoV2_1,
+		},
+		{
+			name: "v2_2_literal_key",
+			body: slices.Concat(modifiedAES, []byte("prefix"), v2Key2, []byte("suffix")),
+			want: OTPAlgoV2_2,
+		},
+		{
+			name: "v2_2_keil_movx_key",
+			body: slices.Concat(modifiedAES, []byte{0x90, 0x16, 0xe2}, v2Key2MOVX),
+			want: OTPAlgoV2_2,
+		},
+		{
+			name: "v2_2_modified_aes_with_shr0_uid_read",
+			body: slices.Concat(modifiedAES, uidReadShr0),
+			want: OTPAlgoV2_2,
+		},
+		{
+			name: "v2_2_second_operand_byte_0x75_not_misread_as_dummycycles_0x0e",
+			// MOV 0x9D,#0x08; MOV 0xB1,#0x4B; MOV 0x9E,#0x04; MOV DPTR,#0x1275; SUBB A,R5 (0x9D); INC R6 (0x0E); SETB 0x82:
+			// the 2nd operand byte of 0x90 (0x75) followed by 0x9D 0x0E must NOT overwrite dummy=0x08 with 0x0E.
+			body: slices.Concat(modifiedAES, []byte{0x75, 0x9d, 0x08, 0x75, 0xb1, 0x4b, 0x75, 0x9e, 0x04, 0x90, 0x12, 0x75, 0x9d, 0x0e, 0xd2, 0x82}),
+			want: OTPAlgoV2_2,
+		},
+		{
+			name: "v2_2_modified_aes_with_dual_64bit_uid_read",
+			body: slices.Concat(modifiedAES, uidReadShr0Dual),
+			want: OTPAlgoV2_2,
+		},
+		{
+			name: "v2_2_full_ignores_bootloader_and_banked_shr26_decoys",
+			body: makeFramedFull(uidReadShr26, uidReadShr0, slices.Concat(modifiedAES, uidReadShr26)),
+			want: OTPAlgoV2_2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			container, hdr, err := resolveContainer(tc.body)
+			if err != nil {
+				container = ContainerUnknown
+				hdr = nil
+			}
+			got, err := detectOTPAlgo(tc.body, container, hdr)
+			if err != nil {
+				t.Fatalf("detectOTPAlgo() error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("detectOTPAlgo() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("truncated_headed_full_excludes_bootloader_prefix", func(t *testing.T) {
+		full := makeFramedFull(uidReadShr0, modifiedAES, nil)
+		_, hdr, err := resolveContainer(full)
+		if err != nil || hdr == nil {
+			t.Fatalf("resolveContainer: hdr=%v err=%v", hdr, err)
+		}
+		if got, err := runtimeCommonCode(full[:FullPayloadBlock1Offset], ContainerFull, hdr); err != nil || len(got) != 0 {
+			t.Fatalf("runtimeCommonCode(<= FullPayloadBlock1Offset) = (%x, %v), want (empty, nil)", got, err)
+		}
+		if got, err := runtimeCodeBytes(full[:FullPayloadBlock1Offset], ContainerFull, hdr); err != nil || len(got) != 0 {
+			t.Fatalf("runtimeCodeBytes(<= FullPayloadBlock1Offset) = (%x, %v), want (empty, nil)", got, err)
+		}
+		truncated := full[:FullPayloadBlock1Offset+0x100]
+		common, err := runtimeCommonCode(truncated, ContainerFull, hdr)
+		if err != nil {
+			t.Fatalf("runtimeCommonCode(truncated): %v", err)
+		}
+		code, err := runtimeCodeBytes(truncated, ContainerFull, hdr)
+		if err != nil {
+			t.Fatalf("runtimeCodeBytes(truncated): %v", err)
+		}
+		if len(common) != 0x100 || bytes.Contains(common, uidReadShr0) || !bytes.Equal(common, code) {
+			t.Fatalf("runtimeCodeSlice(truncated headed full) leaked bootloader bytes: common=0x%x code=0x%x", len(common), len(code))
+		}
+		if got, err := detectOTPAlgo(truncated, ContainerFull, hdr); err != nil || got != OTPAlgoV2_1 {
+			t.Fatalf("detectOTPAlgo(truncated headed full) = (%v, %v), want (%v, nil)", got, err, OTPAlgoV2_1)
+		}
+	})
+
+	t.Run("malformed_header_length_returns_error", func(t *testing.T) {
+		full := makeFramedFull(nil, modifiedAES, nil)
+		badHdr := &RuntimeHeader{
+			Magic:    HeaderMagic,
+			Length:   0x10, // smaller than PayloadBlock1Length + PayloadBlock2Length + HeaderLength
+			Reserved: HeaderReserved,
+		}
+		for _, kind := range []ContainerKind{ContainerFull, ContainerUpdate} {
+			if _, err := runtimeCommonCode(full, kind, badHdr); err == nil || !strings.Contains(err.Error(), "payload block 3 out of bounds") {
+				t.Fatalf("runtimeCommonCode(%v, badHdr) err = %v, want payload block 3 out of bounds", kind, err)
+			}
+			if _, err := runtimeCodeBytes(full, kind, badHdr); err == nil || !strings.Contains(err.Error(), "payload block 3 out of bounds") {
+				t.Fatalf("runtimeCodeBytes(%v, badHdr) err = %v, want payload block 3 out of bounds", kind, err)
+			}
+			if _, err := detectOTPAlgo(full, kind, badHdr); err == nil || !strings.Contains(err.Error(), "payload block 3 out of bounds") {
+				t.Fatalf("detectOTPAlgo(%v, badHdr) err = %v, want payload block 3 out of bounds", kind, err)
+			}
+			info := ImageInfo{Container: kind, Header: badHdr}
+			(oemProfile{}).PopulateInfo(full, &info)
+			if info.OTPAlgo != OTPAlgoNone || info.ChipFamily != chip.FamilyRTL837x || info.SerialBaud != 57600 {
+				t.Fatalf("oemProfile.PopulateInfo(%v, badHdr) did not degrade gracefully: %+v", kind, info)
+			}
+			if len(info.Warnings) != 1 || !strings.Contains(info.Warnings[0], "payload block 3 out of bounds") {
+				t.Fatalf("oemProfile.PopulateInfo(%v, badHdr) Warnings = %v, want payload block 3 warning", kind, info.Warnings)
+			}
+		}
+	})
+
+	t.Run("v1_keys_in_bootloader_or_trailing_region_still_detected", func(t *testing.T) {
+		bootV1 := makeFramedFull(v1Key1, nil, modifiedAES)
+		bootInfo, err := Inspect(bootV1, "boot-v1.bin")
+		if err != nil {
+			t.Fatalf("Inspect(bootV1): %v", err)
+		}
+		if bootInfo.OTPAlgo != OTPAlgoV1_1 {
+			t.Fatalf("bootV1 OTPAlgo = %v, want %v", bootInfo.OTPAlgo, OTPAlgoV1_1)
+		}
+
+		trailingV1 := makeFramedFull(nil, nil, modifiedAES)
+		copy(trailingV1[ConfigMACOffset+0x100:], v1Key2)
+		trailingInfo, err := Inspect(trailingV1, "trailing-v1.bin")
+		if err != nil {
+			t.Fatalf("Inspect(trailingV1): %v", err)
+		}
+		if trailingInfo.OTPAlgo != OTPAlgoV1_2 {
+			t.Fatalf("trailingV1 OTPAlgo = %v, want %v", trailingInfo.OTPAlgo, OTPAlgoV1_2)
+		}
+	})
+
+	// End-to-end Inspect + ProvisionFlash on an OEM v2-algo2 update image must select OTPAlgoV2_2
+	// and populate the 64-byte ASCII-hex Security Register payload with the v2-algo2 key.
+	raw := make([]byte, UpdatePayloadBlock3Offset+HeaderLength+0x200)
+	copy(raw[UpdatePayloadBlock1Offset+0x40:], modifiedAES)
+	copy(raw[UpdatePayloadBlock1Offset+0x80:], v2Key2MOVX)
+	hdr := RuntimeHeader{
+		Magic:    HeaderMagic,
+		Length:   uint32(len(raw) - HeaderLength),
+		Reserved: HeaderReserved,
+	}.Encode()
+	copy(raw[:HeaderLength], hdr[:])
+	copy(raw[UpdatePayloadBlock3Offset:UpdatePayloadBlock3Offset+HeaderLength], hdr[:])
+	upd, _, err := UpdateChecksum(raw)
+	if err != nil {
+		t.Fatalf("UpdateChecksum: %v", err)
+	}
+
+	info, err := Inspect(upd, "synthetic-v2-2.bin")
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if info.OTPAlgo != OTPAlgoV2_2 {
+		t.Fatalf("Inspect OTPAlgo = %v, want %v", info.OTPAlgo, OTPAlgoV2_2)
+	}
+	flashImg, err := ProvisionFlash(upd, info)
+	if err != nil {
+		t.Fatalf("ProvisionFlash: %v", err)
+	}
+	if flashImg.UID != DefaultUIDV2 {
+		t.Fatalf("ProvisionFlash UID = %x, want %x", flashImg.UID, DefaultUIDV2)
+	}
+	wantRawOTP, err := GenerateOTP(OTPAlgoV2_2, DefaultUIDV2)
+	if err != nil {
+		t.Fatalf("GenerateOTP(OTPAlgoV2_2): %v", err)
+	}
+	var wantHex [64]byte
+	hex.Encode(wantHex[:], wantRawOTP)
+	if !bytes.Equal(flashImg.OTP[:64], wantHex[:]) {
+		t.Fatalf("ProvisionFlash OTP[:64] = %s, want %s", flashImg.OTP[:64], wantHex[:])
+	}
 }
 
 func TestInspectAllFirmwares(t *testing.T) {

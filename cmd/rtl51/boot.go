@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -98,6 +99,12 @@ func bootEmulator(s soc.SoC, opts bootOptions) error {
 }
 
 func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) error {
+	errOut := opts.errOut
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	patches := s.PreBootPatches()
+
 	if opts.portMap != "" {
 		b, err := board.ParsePortMap(opts.portMap, s.ValidFrontPortMask())
 		if err != nil {
@@ -176,7 +183,7 @@ func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) e
 		if t.spec.Speed != soc.SpeedAuto {
 			speedInfo = ", speed=" + t.spec.Speed.String()
 		}
-		fmt.Fprintf(os.Stderr, "[rtl51] Port %d (chip %d) UDP %s (peer=%s%s)\n",
+		fmt.Fprintf(errOut, "[rtl51] Port %d (chip %d) UDP %s (peer=%s%s)\n",
 			t.spec.FrontPort, t.chipPort, link.Addr(), peer, speedInfo)
 	}
 
@@ -186,8 +193,15 @@ func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) e
 			return fmt.Errorf("failed to listen on %s: %w", opts.httpAddr, err)
 		}
 		swMAC := s.SwitchMAC()
-		fmt.Fprintf(os.Stderr, "[rtl51] Forwarding http://%s -> switch %s:80 (mac=%s, port %d/chip %d, chip=0x%08X, otp=%s)\n",
+		fmt.Fprintf(errOut, "[rtl51] Forwarding http://%s -> switch %s:80 (mac=%s, port %d/chip %d, chip=0x%08X, otp=%s)\n",
 			ln.Addr(), bridge.SwitchIP(), net.HardwareAddr(swMAC[:]), mgmtFront, mgmtChip, opts.info.ExpectedChipID, opts.info.OTPAlgo)
+	}
+
+	if len(patches) > 0 {
+		fmt.Fprintf(errOut, "[rtl51] Notice: applied %d in-memory pre-boot flash patch(es) (input file is unchanged):\n", len(patches))
+		for _, p := range patches {
+			fmt.Fprintf(errOut, "[rtl51]   - %s\n", p)
+		}
 	}
 
 	// Read stdin lines and forward to emulated UART RX. A blocked Read can't be interrupted,
@@ -224,10 +238,6 @@ func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) e
 	now := opts.now
 	if now == nil {
 		now = time.Now
-	}
-	errOut := opts.errOut
-	if errOut == nil {
-		errOut = os.Stderr
 	}
 	defer func() {
 		if (opts.obs.warnUnsupported || opts.obs.strictUnsupported) && opts.unsupported != nil {
@@ -287,7 +297,11 @@ func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) e
 		if err := os.WriteFile(opts.writeFlashPath, s.FlashBytes(), 0o644); err != nil {
 			return fmt.Errorf("failed to write flash image to %s: %w", opts.writeFlashPath, err)
 		}
-		fmt.Fprintf(os.Stderr, "\n[rtl51] Persisted flash image to %s\n", opts.writeFlashPath)
+		fmt.Fprintf(errOut, "\n[rtl51] Persisted flash image to %s\n", opts.writeFlashPath)
+		if len(patches) > 0 {
+			fmt.Fprintf(errOut, "[rtl51] WARNING: %s contains emulator-injected pre-boot flash modifications (%s)\n",
+				opts.writeFlashPath, strings.Join(patches, "; "))
+		}
 	}
 	return nil
 }

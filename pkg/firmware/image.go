@@ -54,11 +54,16 @@ type FactoryInfo struct {
 	FirmwareVersion string `json:"firmware_version,omitempty"`
 }
 
-// SignCheckInfo summarizes RSA-1024 SignCheck presence and verification status in an image.
+// SignCheckInfo summarizes RSA-1024 SignCheck presence, verification status, and pre-boot patch behavior.
 type SignCheckInfo struct {
 	PublicKeyBlobs   int    `json:"public_key_blobs"`
+	PublicKeyOffsets []int  `json:"public_key_offsets,omitempty"`
 	SignaturePresent bool   `json:"signature_present,omitzero"`
+	PatchedOnBoot    bool   `json:"patched_on_boot,omitzero"`
 	Status           string `json:"status"`
+
+	// updateLayoutErr caches validateUpdateLayout's result to avoid recomputing it.
+	updateLayoutErr error
 }
 
 // ImageInfo holds metadata extracted from a firmware image via content inspection.
@@ -87,6 +92,7 @@ type ImageInfo struct {
 	BoardPortMap       []uint8        // optional 1-based front-to-chip port map from RTLPlayground struct machine
 	Factory            *FactoryInfo   // optional NVRAM factory metadata (e.g., TP-Link 0x1FD000)
 	SignCheck          *SignCheckInfo // optional RSA-1024 SignCheck status
+	Warnings           []string       // non-fatal structural or bootability warnings surfaced by Inspect
 }
 
 // IPv4 returns the 4-byte IPv4 address from Info.IP when set and valid.
@@ -143,6 +149,17 @@ func Inspect(data []byte, path string) (ImageInfo, error) {
 	}
 
 	prof.PopulateInfo(data, &info)
+	if info.Container == ContainerUpdate || info.Kind == ImageKindUpdate {
+		var updateErr error
+		if info.SignCheck != nil {
+			updateErr = info.SignCheck.updateLayoutErr
+		} else {
+			updateErr = validateUpdateLayout(data)
+		}
+		if updateErr != nil {
+			info.Warnings = append(info.Warnings, fmt.Sprintf("unbootable update layout: %v", updateErr))
+		}
+	}
 	return info, nil
 }
 

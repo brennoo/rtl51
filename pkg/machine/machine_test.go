@@ -608,3 +608,152 @@ func TestRTL837xEX0LinkInterruptManagedVsUnmanaged(t *testing.T) {
 		}
 	})
 }
+
+func TestExpandedUpdateForwardsAllModeledInterruptVectors(t *testing.T) {
+	// Build a standalone OEM update image whose runtime vectors at CODE 0x1003..0x105B
+	// each write a distinct marker into IRAM[0x30] and clear/return via RETI.
+	total := firmware.UpdatePayloadBlock3Offset + firmware.HeaderLength + 0x100
+	upd := bytes.Repeat([]byte{0xFF}, total)
+	// CODE 0x1000: LJMP 0x1100 -> SJMP $
+	copy(upd[firmware.UpdatePayloadBlock1Offset+0x00:], []byte{0x02, 0x11, 0x00})
+	copy(upd[firmware.UpdatePayloadBlock1Offset+0x100:], []byte{0x80, 0xFE})
+
+	cases := []struct {
+		name    string
+		vec     uint16
+		tag     byte
+		isrTail []byte // optional flag-clear instruction before RETI
+		trigger func(c *mcs51.CPU)
+	}{
+		{
+			name:    "INT0",
+			vec:     mcs51.VecExt0,
+			tag:     0xA0,
+			trigger: func(c *mcs51.CPU) { c.WriteDirect(mcs51.SFR_TCON, 0x03); c.WriteDirect(mcs51.SFR_IE, 0x81) },
+		},
+		{
+			name:    "TF0",
+			vec:     mcs51.VecTimer0,
+			tag:     0xA1,
+			trigger: func(c *mcs51.CPU) { c.WriteDirect(mcs51.SFR_TCON, 0x20); c.WriteDirect(mcs51.SFR_IE, 0x82) },
+		},
+		{
+			name:    "INT1",
+			vec:     mcs51.VecExt1,
+			tag:     0xA2,
+			trigger: func(c *mcs51.CPU) { c.WriteDirect(mcs51.SFR_TCON, 0x0C); c.WriteDirect(mcs51.SFR_IE, 0x84) },
+		},
+		{
+			name:    "TF1",
+			vec:     mcs51.VecTimer1,
+			tag:     0xA3,
+			trigger: func(c *mcs51.CPU) { c.WriteDirect(mcs51.SFR_TCON, 0x80); c.WriteDirect(mcs51.SFR_IE, 0x88) },
+		},
+		{
+			name:    "ES0",
+			vec:     mcs51.VecSerial,
+			tag:     0xA4,
+			isrTail: []byte{0xC2, 0x98}, // CLR RI
+			trigger: func(c *mcs51.CPU) { c.WriteDirect(mcs51.SFR_SCON, 0x01); c.WriteDirect(mcs51.SFR_IE, 0x90) },
+		},
+		{
+			name:    "TF2",
+			vec:     mcs51.VecTimer2,
+			tag:     0xA5,
+			isrTail: []byte{0xC2, 0xCF}, // CLR TF2
+			trigger: func(c *mcs51.CPU) { c.WriteDirect(mcs51.SFR_T2CON, 0x80); c.WriteDirect(mcs51.SFR_IE, 0xA0) },
+		},
+		{
+			name:    "INT2",
+			vec:     mcs51.VecExt2,
+			tag:     0xA6,
+			isrTail: []byte{0x53, mcs51.SFR_EXIF, 0xEF}, // ANL EXIF, #~0x10
+			trigger: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_EXIF, 0x18)
+				c.WriteDirect(mcs51.SFR_EIE, 0xE1)
+				c.WriteDirect(mcs51.SFR_IE, 0x80)
+			},
+		},
+		{
+			name:    "INT3",
+			vec:     mcs51.VecExt3,
+			tag:     0xA7,
+			isrTail: []byte{0x53, mcs51.SFR_EXIF, 0xDF}, // ANL EXIF, #~0x20
+			trigger: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_EXIF, 0x28)
+				c.WriteDirect(mcs51.SFR_EIE, 0xE2)
+				c.WriteDirect(mcs51.SFR_IE, 0x80)
+			},
+		},
+		{
+			name:    "INT4",
+			vec:     mcs51.VecExt4,
+			tag:     0xA8,
+			isrTail: []byte{0x53, mcs51.SFR_EXIF, 0xBF}, // ANL EXIF, #~0x40
+			trigger: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_EXIF, 0x48)
+				c.WriteDirect(mcs51.SFR_EIE, 0xE4)
+				c.WriteDirect(mcs51.SFR_IE, 0x80)
+			},
+		},
+		{
+			name:    "INT5",
+			vec:     mcs51.VecExt5,
+			tag:     0xA9,
+			isrTail: []byte{0x53, mcs51.SFR_EXIF, 0x7F}, // ANL EXIF, #~0x80
+			trigger: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_EXIF, 0x88)
+				c.WriteDirect(mcs51.SFR_EIE, 0xE8)
+				c.WriteDirect(mcs51.SFR_IE, 0x80)
+			},
+		},
+	}
+
+	// Place compact LJMP trampolines at 0x10xx -> 0x1200 + idx*16 so 8-byte vector slots never overflow.
+	for i, tc := range cases {
+		isrPC := uint16(0x1200 + i*16)
+		slotOff := firmware.UpdatePayloadBlock1Offset + int(tc.vec)
+		copy(upd[slotOff:], []byte{0x02, byte(isrPC >> 8), byte(isrPC)})
+
+		bodyOff := firmware.UpdatePayloadBlock1Offset + int(isrPC-0x1000)
+		var body []byte
+		body = append(body, 0x75, 0x30, tc.tag) // MOV 0x30, #tag
+		body = append(body, tc.isrTail...)
+		body = append(body, 0x32) // RETI
+		copy(upd[bodyOff:], body)
+	}
+
+	hdr := firmware.RuntimeHeader{
+		Magic:    firmware.HeaderMagic,
+		Length:   uint32(total - firmware.HeaderLength),
+		Reserved: firmware.HeaderReserved,
+	}.Encode()
+	copy(upd[:firmware.HeaderLength], hdr[:])
+	copy(upd[firmware.UpdatePayloadBlock3Offset:], hdr[:])
+	sealed, _, err := firmware.UpdateChecksum(upd)
+	if err != nil {
+		t.Fatalf("UpdateChecksum: %v", err)
+	}
+	info, err := firmware.Inspect(sealed, "vectors.bin")
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	m, err := New(sealed, info, Options{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Advance out of reset vector 0x0000 -> 0x1000 -> 0x1100 (SJMP $).
+	m.StepBatch(4)
+	for _, tc := range cases {
+		m.CPU.IRAM[0x30] = 0
+		m.CPU.WriteDirect(mcs51.SFR_IE, 0)
+		m.CPU.WriteDirect(mcs51.SFR_EIE, 0xE0)
+		tc.trigger(m.CPU)
+		m.StepBatch(8)
+		if got := m.CPU.IRAM[0x30]; got != tc.tag {
+			t.Fatalf("%s (vec 0x%04X): IRAM[0x30] = 0x%02X, want 0x%02X (PC=0x%04X)",
+				tc.name, tc.vec, got, tc.tag, m.CPU.PC)
+		}
+	}
+}

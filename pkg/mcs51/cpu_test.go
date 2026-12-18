@@ -1571,3 +1571,28 @@ func TestCPUOnUnsupported(t *testing.T) {
 		t.Fatalf("hooked OnUnsupported = %v, want [pcon-stop:PCON=0x02]", hookedEvents)
 	}
 }
+
+func TestInstructionLenMatchesStepFetches(t *testing.T) {
+	for op := range 256 {
+		var code [16]byte
+		code[0] = byte(op)
+		code[1] = 0x30 // IRAM address (never touches PCON or other SFRs)
+		code[2] = 0x30
+		fetches := 0
+		cpu := NewCPU(func(pc uint16) byte {
+			fetches++
+			if int(pc) < len(code) {
+				return code[pc]
+			}
+			return 0
+		})
+		cpu.Step()
+		// MOVC A,@A+PC (0x83) and MOVC A,@A+DPTR (0x93) perform 1 extra code data read after opcode fetch.
+		if op == 0x83 || op == 0x93 {
+			fetches--
+		}
+		if got := InstructionLen(byte(op)); got != fetches {
+			t.Fatalf("opcode 0x%02X: InstructionLen = %d, Step fetched %d instruction byte(s)", op, got, fetches)
+		}
+	}
+}

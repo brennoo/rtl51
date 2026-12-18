@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"net"
-	"slices"
 	"strings"
 
 	"github.com/brennoo/rtl51/pkg/board"
@@ -119,7 +118,7 @@ func (tplinkProfile) PopulateInfo(data []byte, info *ImageInfo) {
 		}
 	}
 
-	if len(data) >= tplinkFactoryOffset+tplinkFactorySize {
+	if info.Kind == ImageKindFullManaged && len(data) >= tplinkFactoryOffset+tplinkFactorySize {
 		model := readFactoryString(data[tplinkFactoryOffset : tplinkFactoryOffset+0x40])
 		hwVer := readFactoryString(data[tplinkFactoryOffset+0x40 : tplinkFactoryOffset+0x80])
 		fwVer := readFactoryString(data[tplinkFactoryOffset+0x80 : tplinkFactoryOffset+tplinkFactorySize])
@@ -132,35 +131,7 @@ func (tplinkProfile) PopulateInfo(data []byte, info *ImageInfo) {
 		}
 	}
 
-	blobs := findPublicKeyBlobs(data)
-	hasFullSignSlot := len(data) >= tplinkSignOffset+tplinkSignLength
-	var sigPresent bool
-	var sigVerified bool
-	if hasFullSignSlot {
-		sig := data[tplinkSignOffset : tplinkSignOffset+tplinkSignLength]
-		sigPresent = slices.ContainsFunc(sig, func(b byte) bool { return b != 0xFF && b != 0x00 })
-		if len(blobs) > 0 {
-			sigVerified = verifySignCheckSignature(blobs[0].pub, defaultFlashImage(nil).UID, sig)
-		}
-	}
-	var status string
-	switch {
-	case len(blobs) == 0:
-		status = "not-present"
-	case sigVerified:
-		status = "valid"
-	case sigPresent:
-		status = "present (re-signed on boot)"
-	case hasFullSignSlot:
-		status = "unsigned (re-signed on boot)"
-	default:
-		status = "pubkey-present (re-signed on boot)"
-	}
-	info.SignCheck = &SignCheckInfo{
-		PublicKeyBlobs:   len(blobs),
-		SignaturePresent: sigPresent,
-		Status:           status,
-	}
+	info.SignCheck = inspectSignCheck(data, info.Container, info.Kind)
 }
 
 func (tplinkProfile) SeedExpandedNVRAM(full []byte, info ImageInfo) error {
