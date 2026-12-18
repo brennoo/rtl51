@@ -333,8 +333,14 @@ func TestDetectOTPAlgoV2Variants(t *testing.T) {
 	}
 	var wantHex [64]byte
 	hex.Encode(wantHex[:], wantRawOTP)
-	if !bytes.Equal(flashImg.OTP[:64], wantHex[:]) {
-		t.Fatalf("ProvisionFlash OTP[:64] = %s, want %s", flashImg.OTP[:64], wantHex[:])
+	if !bytes.Equal(flashImg.SecReg[0][:64], wantHex[:]) {
+		t.Fatalf("ProvisionFlash SecReg[0][:64] = %s, want %s", flashImg.SecReg[0][:64], wantHex[:])
+	}
+	if !flashImg.SecRegZeroAlias {
+		t.Fatal("ProvisionFlash SecRegZeroAlias = false, want true")
+	}
+	if allFF := bytes.Repeat([]byte{0xFF}, 256); !bytes.Equal(flashImg.SecReg[1][:], allFF) || !bytes.Equal(flashImg.SecReg[2][:], allFF) {
+		t.Fatal("ProvisionFlash modified SecReg[1] or SecReg[2]")
 	}
 }
 

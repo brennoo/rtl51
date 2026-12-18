@@ -370,8 +370,11 @@ func TestSignCheckKeyAndSignature(t *testing.T) {
 	if otpProv.UID != DefaultUIDV2 {
 		t.Fatalf("otpProv.UID = %x, want DefaultUIDV2 (%x)", otpProv.UID, DefaultUIDV2)
 	}
-	if bytes.Equal(otpProv.OTP[:64], bytes.Repeat([]byte{0xFF}, 64)) {
-		t.Fatal("otpProv.OTP[:64] remained erased 0xFF despite OTPAlgoV2_1")
+	if bytes.Equal(otpProv.SecReg[0][:64], bytes.Repeat([]byte{0xFF}, 64)) {
+		t.Fatal("otpProv.SecReg[0][:64] remained erased 0xFF despite OTPAlgoV2_1")
+	}
+	if !otpProv.SecRegZeroAlias {
+		t.Fatal("otpProv.SecRegZeroAlias = false, want true")
 	}
 	otpBlobs := findPublicKeyBlobs(otpProv.Data)
 	if len(otpBlobs) != 1 || !verifySignCheckSignature(otpBlobs[0].pub, DefaultUIDV2, otpProv.Data[0x1FC026:0x1FC0A6]) {

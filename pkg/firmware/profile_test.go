@@ -279,21 +279,23 @@ func TestNon0x3412HeaderPrefixDiagnostics(t *testing.T) {
 }
 
 func TestProvisionFlash(t *testing.T) {
-	allFF := bytes.Repeat([]byte{0xFF}, 1024)
+	allFF := bytes.Repeat([]byte{0xFF}, 256)
 	for _, tc := range []struct {
-		name    string
-		info    ImageInfo
-		wantUID [8]byte
-		algo    OTPAlgo
-		hexOTP  bool
+		name      string
+		info      ImageInfo
+		wantUID   [8]byte
+		algo      OTPAlgo
+		hexOTP    bool
+		wantAlias bool
 	}{
 		{name: "unmanaged", info: ImageInfo{Profile: ProfileUnmanaged}, wantUID: DefaultUIDV1},
-		{name: "unmanaged_with_otp", info: ImageInfo{Profile: ProfileUnmanaged, OTPAlgo: OTPAlgoV2_1}, wantUID: DefaultUIDV2, algo: OTPAlgoV2_1, hexOTP: true},
+		{name: "unmanaged_with_otp", info: ImageInfo{Profile: ProfileUnmanaged, OTPAlgo: OTPAlgoV2_1}, wantUID: DefaultUIDV2, algo: OTPAlgoV2_1, hexOTP: true, wantAlias: true},
 		{name: "rtlplayground", info: ImageInfo{Profile: ProfileRTLPlayground}, wantUID: DefaultUIDV1},
-		{name: "rtlplayground_with_otp", info: ImageInfo{Profile: ProfileRTLPlayground, OTPAlgo: OTPAlgoV1_1}, wantUID: DefaultUIDV1, algo: OTPAlgoV1_1},
-		{name: "oem_v1_2", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV1_2}, wantUID: DefaultUIDV1, algo: OTPAlgoV1_2},
-		{name: "oem_v2_1", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV2_1}, wantUID: DefaultUIDV2, algo: OTPAlgoV2_1, hexOTP: true},
-		{name: "oem_v2_2", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV2_2}, wantUID: DefaultUIDV2, algo: OTPAlgoV2_2, hexOTP: true},
+		{name: "rtlplayground_with_otp", info: ImageInfo{Profile: ProfileRTLPlayground, OTPAlgo: OTPAlgoV1_1}, wantUID: DefaultUIDV1, algo: OTPAlgoV1_1, wantAlias: true},
+		{name: "oem_no_otp", info: ImageInfo{Profile: ProfileRealtekOEM}, wantUID: DefaultUIDV1, wantAlias: true},
+		{name: "oem_v1_2", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV1_2}, wantUID: DefaultUIDV1, algo: OTPAlgoV1_2, wantAlias: true},
+		{name: "oem_v2_1", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV2_1}, wantUID: DefaultUIDV2, algo: OTPAlgoV2_1, hexOTP: true, wantAlias: true},
+		{name: "oem_v2_2", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV2_2}, wantUID: DefaultUIDV2, algo: OTPAlgoV2_2, hexOTP: true, wantAlias: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte{0x00, 0x40, 0x80, 0xFE}
@@ -308,21 +310,26 @@ func TestProvisionFlash(t *testing.T) {
 			if img.UID != tc.wantUID {
 				t.Fatalf("UID = %x, want %x", img.UID, tc.wantUID)
 			}
-			var wantOTP [1024]byte
-			copy(wantOTP[:], allFF)
+			if img.SecRegZeroAlias != tc.wantAlias {
+				t.Fatalf("SecRegZeroAlias = %v, want %v", img.SecRegZeroAlias, tc.wantAlias)
+			}
+			var wantSecReg [3][256]byte
+			for r := range wantSecReg {
+				copy(wantSecReg[r][:], allFF)
+			}
 			if tc.algo != OTPAlgoNone {
 				otpBytes, err := GenerateOTP(tc.algo, tc.wantUID)
 				if err != nil {
 					t.Fatalf("GenerateOTP: %v", err)
 				}
 				if tc.hexOTP {
-					hex.Encode(wantOTP[:64], otpBytes)
+					hex.Encode(wantSecReg[0][:64], otpBytes)
 				} else {
-					copy(wantOTP[:], otpBytes)
+					copy(wantSecReg[0][:], otpBytes)
 				}
 			}
-			if img.OTP != wantOTP {
-				t.Fatalf("OTP mismatch: got %x want %x", img.OTP[:80], wantOTP[:80])
+			if img.SecReg != wantSecReg {
+				t.Fatalf("SecReg[0] mismatch: got %x want %x", img.SecReg[0][:80], wantSecReg[0][:80])
 			}
 			if len(img.Patches) != 0 {
 				t.Fatalf("unexpected pre-boot patches for %s: %v", tc.name, img.Patches)

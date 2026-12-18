@@ -70,11 +70,12 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 		return nil, err
 	}
 	flashCtrl := soc.NewFlashController(soc.FlashMedia{
-		Data:    flashImg.Data,
-		UID:     flashImg.UID,
-		OTP:     flashImg.OTP,
-		JEDECID: flashImg.JEDECID,
-		SFDP:    flashImg.SFDP,
+		Data:            flashImg.Data,
+		UID:             flashImg.UID,
+		SecReg:          flashImg.SecReg,
+		SecRegZeroAlias: flashImg.SecRegZeroAlias,
+		JEDECID:         flashImg.JEDECID,
+		SFDP:            flashImg.SFDP,
 	})
 	flashCtrl.SetTracer(opts.Tracer)
 	if opts.Unsupported != nil {

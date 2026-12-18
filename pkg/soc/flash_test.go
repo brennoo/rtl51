@@ -144,6 +144,31 @@ func execFlashCmd(cpu *mcs51.CPU, tconf, cmd byte, addr uint32, data byte) {
 	cpu.WriteDirect(SFR_FLASH_EXEC, 0x04)
 }
 
+func execFlashWrite4(cpu *mcs51.CPU, tconf, cmd byte, addr uint32, data [4]byte) {
+	cpu.SetRawSFR(SFR_FLASH_TCONF, tconf)
+	cpu.SetRawSFR(SFR_FLASH_CMD, cmd)
+	cpu.SetRawSFR(SFR_FLASH_ADDR0, byte(addr))
+	cpu.SetRawSFR(SFR_FLASH_ADDR8, byte(addr>>8))
+	cpu.SetRawSFR(SFR_FLASH_ADDR16, byte(addr>>16))
+	cpu.SetRawSFR(SFR_FLASH_DATA0, data[0])
+	cpu.SetRawSFR(SFR_FLASH_DATA8, data[1])
+	cpu.SetRawSFR(SFR_FLASH_DATA16, data[2])
+	cpu.SetRawSFR(SFR_FLASH_DATA24, data[3])
+	cpu.WriteDirect(SFR_FLASH_EXEC, 0x04)
+}
+
+func waitFlashReady(t *testing.T, cpu *mcs51.CPU) {
+	t.Helper()
+	for range 128 {
+		sr1 := execFlashRead(cpu, 0x11, SPICmdReadStatus, 0, 0)[0]
+		if sr1&sr1Busy == 0 {
+			return
+		}
+		cpu.Cycles += 16
+	}
+	t.Fatalf("flash remained BUSY after 2048 cycles (SR1=0x%02X)", execFlashRead(cpu, 0x11, SPICmdReadStatus, 0, 0)[0])
+}
+
 func TestFlashWritesNeedWriteEnable(t *testing.T) {
 	const addr = 0x30000
 	fc := NewFlashController(FlashMedia{Data: bytes.Repeat([]byte{0xFF}, 0x80000)})
@@ -157,6 +182,7 @@ func TestFlashWritesNeedWriteEnable(t *testing.T) {
 	}
 	writeEnable()
 	execFlashCmd(cpu, 0x09, SPICmdPageProgram, addr, 0x11)
+	waitFlashReady(t, cpu)
 	if fc.Data[addr] != 0x11 || fc.StatusReg&0x02 != 0 {
 		t.Fatalf("page program with WEL: data = 0x%02X, status = 0x%02X", fc.Data[addr], fc.StatusReg)
 	}
@@ -167,6 +193,7 @@ func TestFlashWritesNeedWriteEnable(t *testing.T) {
 	}
 	writeEnable()
 	execFlashCmd(cpu, 0x08, SPICmdSectorErase, addr, 0)
+	waitFlashReady(t, cpu)
 	if fc.Data[addr] != 0xFF {
 		t.Fatalf("sector erase with WEL left 0x%02X", fc.Data[addr])
 	}
@@ -177,6 +204,7 @@ func TestFlashWritesNeedWriteEnable(t *testing.T) {
 	}
 	writeEnable()
 	execFlashCmd(cpu, 0x19, SPICmdWriteStatus, 0, 0x7C)
+	waitFlashReady(t, cpu)
 	if fc.StatusReg != 0x7C {
 		t.Fatalf("status write with WEL = 0x%02X, want 0x7C", fc.StatusReg)
 	}
@@ -195,8 +223,10 @@ func TestFlashWritesReachCommonCodeOnlyAfterReset(t *testing.T) {
 	running := banker.ReadCode(0)
 	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
 	execFlashCmd(cpu, 0x08, SPICmdSectorErase, 0, 0)
+	waitFlashReady(t, cpu)
 	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
 	execFlashCmd(cpu, 0x09, SPICmdPageProgram, 2, 0x12) // flash offset 2 is CODE 0x0000
+	waitFlashReady(t, cpu)
 	if got := banker.ReadCode(0); got != running {
 		t.Fatalf("CODE 0x0000 = 0x%02X while running, want 0x%02X until reset", got, running)
 	}
@@ -242,6 +272,7 @@ func TestFlashBlockAndChipErase(t *testing.T) {
 		}
 		execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
 		execFlashCmd(cpu, tc.tconf, tc.cmd, tc.addr, 0)
+		waitFlashReady(t, cpu)
 		if !erased(tc.from, tc.to) {
 			t.Errorf("%s erase left data in 0x%X..0x%X", tc.name, tc.from, tc.to)
 		}
@@ -279,5 +310,295 @@ func TestFlashLogsUnhandledCommandOnce(t *testing.T) {
 			t.Fatalf("%q logged %d times, want once: %q", want, n, out.String())
 		}
 		execFlashCmd(cpu, 0x08, SPICmdSectorErase, 0x30000, 0)
+		waitFlashReady(t, cpu)
+	}
+}
+
+func TestFlashSecurityRegistersAddressingAndWrap(t *testing.T) {
+	var media FlashMedia
+	media.Data = bytes.Repeat([]byte{0xFF}, 0x80000)
+	for r := range media.SecReg {
+		for i := range media.SecReg[r] {
+			media.SecReg[r][i] = 0xFF
+		}
+	}
+	// Seed SecReg[0] (0x1000), SecReg[1] (0x2000), SecReg[2] (0x3000) with distinct markers.
+	media.SecReg[0][0x00] = 0x00
+	media.SecReg[0][0x01] = 0x01
+	media.SecReg[0][0xFE] = 0xFE
+	media.SecReg[0][0xFF] = 0xFF
+	media.SecReg[1][0x10] = 0xB1
+	media.SecReg[2][0x20] = 0xC2
+
+	t.Run("strict_w25q16jv", func(t *testing.T) {
+		fc := NewFlashController(media)
+		cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+		fc.AttachSFRs(cpu)
+
+		if got := execFlashRead(cpu, 0x04, SPICmdReadSecReg, 0x08, 0x0010FE); got != [4]byte{0xFE, 0xFF, 0x00, 0x01} {
+			t.Fatalf("0x48 wrap at 0x10FE = %X, want FE FF 00 01", got)
+		}
+		if got := execFlashRead(cpu, 0x04, SPICmdReadSecReg, 0x08, 0x002010); got[0] != 0xB1 {
+			t.Fatalf("0x48 at 0x2010 = %X, want B1...", got)
+		}
+		if got := execFlashRead(cpu, 0x04, SPICmdReadSecReg, 0x08, 0x003020); got[0] != 0xC2 {
+			t.Fatalf("0x48 at 0x3020 = %X, want C2...", got)
+		}
+		for _, badAddr := range []uint32{0x000000, 0x000100, 0x004000, 0x011000} {
+			if got := execFlashRead(cpu, 0x04, SPICmdReadSecReg, 0x08, badAddr); got != [4]byte{0xFF, 0xFF, 0xFF, 0xFF} {
+				t.Fatalf("0x48 at invalid addr 0x%06X = %X, want FF FF FF FF", badAddr, got)
+			}
+			execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+			execFlashWrite4(cpu, 0x0C, SPICmdProgSecReg, badAddr, [4]byte{0x11, 0x22, 0x33, 0x44})
+			waitFlashReady(t, cpu)
+		}
+		if fc.SecReg[0][0] != 0x00 || fc.SecReg[1][0x10] != 0xB1 || fc.SecReg[2][0x20] != 0xC2 {
+			t.Fatal("invalid 0x42 addresses modified a security register")
+		}
+
+		// Program 0x42 at 0x20FE wraps at 256B page boundary and uses NOR AND semantics.
+		execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+		execFlashWrite4(cpu, 0x0C, SPICmdProgSecReg, 0x0020FE, [4]byte{0xAA, 0x55, 0x33, 0xCC})
+		waitFlashReady(t, cpu)
+		if fc.SecReg[1][0xFE] != 0xAA || fc.SecReg[1][0xFF] != 0x55 || fc.SecReg[1][0x00] != 0x33 || fc.SecReg[1][0x01] != 0xCC {
+			t.Fatalf("0x42 wrap at 0x20FE wrote [%02X %02X %02X %02X], want AA 55 33 CC",
+				fc.SecReg[1][0xFE], fc.SecReg[1][0xFF], fc.SecReg[1][0x00], fc.SecReg[1][0x01])
+		}
+		if fc.SecReg[2][0x00] != 0xFF || fc.SecReg[2][0x01] != 0xFF {
+			t.Fatal("0x42 at 0x20FE spilled into SecReg[2]")
+		}
+		// NOR AND: programming 0xFF over 0xAA leaves 0xAA; programming 0x0F leaves 0x0A.
+		execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+		execFlashCmd(cpu, 0x09, SPICmdProgSecReg, 0x0020FE, 0x0F)
+		waitFlashReady(t, cpu)
+		if fc.SecReg[1][0xFE] != 0x0A {
+			t.Fatalf("0x42 NOR AND = 0x%02X, want 0x0A", fc.SecReg[1][0xFE])
+		}
+
+		// Erase 0x44 requires WEL and erases only the addressed 256-byte register.
+		execFlashCmd(cpu, 0x08, SPICmdEraseSecReg, 0x002000, 0)
+		if fc.SecReg[1][0x10] != 0xB1 {
+			t.Fatal("0x44 without WEL erased SecReg[1]")
+		}
+		execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+		execFlashCmd(cpu, 0x08, SPICmdEraseSecReg, 0x0020AB, 0)
+		waitFlashReady(t, cpu)
+		if !bytes.Equal(fc.SecReg[1][:], bytes.Repeat([]byte{0xFF}, 256)) {
+			t.Fatal("0x44 did not erase SecReg[1]")
+		}
+		if fc.SecReg[0][0xFE] != 0xFE || fc.SecReg[2][0x20] != 0xC2 {
+			t.Fatal("0x44 on SecReg[1] modified SecReg[0] or SecReg[2]")
+		}
+	})
+
+	t.Run("zero_alias_fm25q16a_mode", func(t *testing.T) {
+		m := media
+		m.SecRegZeroAlias = true
+		fc := NewFlashController(m)
+		cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+		fc.AttachSFRs(cpu)
+
+		if got := execFlashRead(cpu, 0x04, SPICmdReadSecReg, 0x08, 0x0000FE); got != [4]byte{0xFE, 0xFF, 0x00, 0x01} {
+			t.Fatalf("0x48 alias wrap at 0x0000FE = %X, want FE FF 00 01", got)
+		}
+		if got := execFlashRead(cpu, 0x04, SPICmdReadSecReg, 0x08, 0x000100); got != [4]byte{0xFF, 0xFF, 0xFF, 0xFF} {
+			t.Fatalf("0x48 at 0x000100 = %X, want FF FF FF FF", got)
+		}
+		execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+		execFlashCmd(cpu, 0x09, SPICmdProgSecReg, 0x000010, 0x42)
+		waitFlashReady(t, cpu)
+		if fc.SecReg[0][0x10] != 0x42 {
+			t.Fatalf("0x42 alias at 0x000010 wrote 0x%02X, want 0x42", fc.SecReg[0][0x10])
+		}
+		// LB1 locks both 0x001000 and the 0x000000 alias.
+		execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+		execFlashCmd(cpu, 0x19, SPICmdWriteStatus2, 0, sr2LockLB1)
+		waitFlashReady(t, cpu)
+		execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+		execFlashCmd(cpu, 0x08, SPICmdEraseSecReg, 0x000000, 0)
+		waitFlashReady(t, cpu)
+		if fc.SecReg[0][0x10] != 0x42 {
+			t.Fatal("LB1 failed to protect 0x000000 alias against 0x44 erase")
+		}
+	})
+}
+
+func TestFlashStatusRegistersAndLockBits(t *testing.T) {
+	var media FlashMedia
+	media.Data = bytes.Repeat([]byte{0xFF}, 0x80000)
+	for r := range media.SecReg {
+		for i := range media.SecReg[r] {
+			media.SecReg[r][i] = 0xFF
+		}
+	}
+	fc := NewFlashController(media)
+	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+	fc.AttachSFRs(cpu)
+
+	// Power-on defaults: SR1=0x00, SR2=0x00, SR3=0x60.
+	if got := execFlashRead(cpu, 0x11, SPICmdReadStatus, 0, 0)[0]; got != 0x00 {
+		t.Fatalf("default SR1 = 0x%02X, want 0x00", got)
+	}
+	if got := execFlashRead(cpu, 0x11, SPICmdReadStatus2, 0, 0)[0]; got != 0x00 {
+		t.Fatalf("default SR2 = 0x%02X, want 0x00", got)
+	}
+	if got := execFlashRead(cpu, 0x01, SPICmdReadStatus3, 0, 0)[0]; got != 0x60 {
+		t.Fatalf("default SR3 = 0x%02X, want 0x60", got)
+	}
+
+	// Writes without WREN (0x06) or VolSRWE (0x50) are ignored.
+	execFlashCmd(cpu, 0x19, SPICmdWriteStatus2, 0, 0xFF)
+	execFlashCmd(cpu, 0x19, SPICmdWriteStatus3, 0, 0x00)
+	if fc.StatusReg2 != 0x00 || fc.StatusReg3 != 0x60 {
+		t.Fatalf("status writes succeeded without WREN/VolSRWE: SR2=0x%02X SR3=0x%02X", fc.StatusReg2, fc.StatusReg3)
+	}
+
+	// 0x50 Volatile SR Write Enable does NOT set WEL, does NOT enable page program, and reverts on Reset.
+	execFlashCmd(cpu, 0x18, SPICmdVolSRWriteEn, 0, 0)
+	if fc.StatusReg&sr1WEL != 0 {
+		t.Fatal("0x50 set WEL bit")
+	}
+	execFlashCmd(cpu, 0x09, SPICmdPageProgram, 0x100, 0x55)
+	if fc.Data[0x100] != 0xFF {
+		t.Fatal("0x50 enabled Page Program")
+	}
+	execFlashCmd(cpu, 0x19, SPICmdWriteStatus3, 0, 0xFF) // masked to 0x64
+	if fc.StatusReg&sr1Busy != 0 {
+		t.Fatal("volatile status write entered BUSY")
+	}
+	if got := execFlashRead(cpu, 0x11, SPICmdReadStatus3, 0, 0)[0]; got != 0x64 {
+		t.Fatalf("volatile SR3 = 0x%02X, want 0x64", got)
+	}
+	fc.Reset()
+	if got := execFlashRead(cpu, 0x11, SPICmdReadStatus3, 0, 0)[0]; got != 0x60 {
+		t.Fatalf("SR3 after Reset = 0x%02X, want NV default 0x60", got)
+	}
+
+	// 2-byte 0x01 (tconf=0x1A) writes SR1 (DATA0) and SR2 (DATA8), and masks RO/reserved bits.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashWrite4(cpu, 0x1A, SPICmdWriteStatus, 0, [4]byte{0x1C, 0x86 | sr2LockLB2, 0, 0}) // SUS(0x80) and bit2(0x04) masked out; QE(0x02)|LB2(0x10)=0x12 kept
+	waitFlashReady(t, cpu)
+	if fc.StatusReg != 0x1C || fc.StatusReg2 != (0x02|sr2LockLB2) {
+		t.Fatalf("2-byte 0x01: SR1=0x%02X SR2=0x%02X, want 0x1C / 0x%02X", fc.StatusReg, fc.StatusReg2, 0x02|sr2LockLB2)
+	}
+
+	// OTP lock bit LB2 (for SecReg[1] at 0x2000) cannot be cleared by 0x06+0x31, 0x50+0x31, or 2-byte 0x01, and survives Reset.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x19, SPICmdWriteStatus2, 0, 0x00)
+	waitFlashReady(t, cpu)
+	execFlashCmd(cpu, 0x18, SPICmdVolSRWriteEn, 0, 0)
+	execFlashCmd(cpu, 0x19, SPICmdWriteStatus2, 0, 0x00)
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashWrite4(cpu, 0x1A, SPICmdWriteStatus, 0, [4]byte{0x00, 0x00, 0, 0})
+	waitFlashReady(t, cpu)
+	fc.Reset()
+	if got := execFlashRead(cpu, 0x11, SPICmdReadStatus2, 0, 0)[0]; got != sr2LockLB2 {
+		t.Fatalf("SR2 after attempted LB2 clear + Reset = 0x%02X, want 0x%02X", got, sr2LockLB2)
+	}
+
+	// Locked SecReg[1] rejects 0x42/0x44 while unlocked SecReg[0] and SecReg[2] remain writable/erasable.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x09, SPICmdProgSecReg, 0x002000, 0x12)
+	waitFlashReady(t, cpu)
+	if fc.SecReg[1][0] != 0xFF {
+		t.Fatalf("locked SecReg[1] programmed to 0x%02X", fc.SecReg[1][0])
+	}
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x09, SPICmdProgSecReg, 0x003000, 0x34)
+	waitFlashReady(t, cpu)
+	if fc.SecReg[2][0] != 0x34 {
+		t.Fatalf("unlocked SecReg[2] = 0x%02X, want 0x34", fc.SecReg[2][0])
+	}
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x08, SPICmdEraseSecReg, 0x003000, 0)
+	waitFlashReady(t, cpu)
+	if fc.SecReg[2][0] != 0xFF {
+		t.Fatalf("unlocked SecReg[2] after 0x44 = 0x%02X, want 0xFF", fc.SecReg[2][0])
+	}
+}
+
+func TestFlashWriteDisableAndBusyWindow(t *testing.T) {
+	raw := bytes.Repeat([]byte{0xFF}, 0x80000)
+	raw[0], raw[1], raw[2], raw[3] = 0x12, 0x34, 0x56, 0x78
+	fc := NewFlashController(FlashMedia{Data: raw})
+	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+	fc.AttachSFRs(cpu)
+
+	// WRDI (0x04) clears WEL and VolSRWE.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x18, SPICmdVolSRWriteEn, 0, 0)
+	execFlashCmd(cpu, 0x18, SPICmdWriteDisable, 0, 0)
+	if fc.StatusReg&sr1WEL != 0 || fc.volSRWriteEn {
+		t.Fatalf("WRDI left WEL/volSRWriteEn set: status=0x%02X vol=%v", fc.StatusReg, fc.volSRWriteEn)
+	}
+	execFlashCmd(cpu, 0x09, SPICmdPageProgram, 0x100, 0x55)
+	if fc.Data[0x100] != 0xFF {
+		t.Fatal("Page Program succeeded after WRDI")
+	}
+
+	// Page Program enters BUSY window: SR1.0==1, reads return 0xFF, writes ignored, status reads work.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x09, SPICmdPageProgram, 0x100, 0x55)
+	if sr1 := execFlashRead(cpu, 0x11, SPICmdReadStatus, 0, 0)[0]; sr1 != sr1Busy {
+		t.Fatalf("immediate SR1 after Page Program = 0x%02X, want 0x%02X", sr1, sr1Busy)
+	}
+	if got := execFlashRead(cpu, 0x11, SPICmdReadStatus3, 0, 0)[0]; got != sr3Default {
+		t.Fatalf("SR3 while BUSY = 0x%02X, want 0x%02X", got, sr3Default)
+	}
+	if got := execFlashRead(cpu, 0x04, SPICmdReadData, 0, 0); got != [4]byte{0xFF, 0xFF, 0xFF, 0xFF} {
+		t.Fatalf("0x03 read while BUSY = %X, want FF FF FF FF", got)
+	}
+	if got := execFlashRead(cpu, 0x13, SPICmdReadJEDECID, 0, 0); got != [4]byte{0xFF, 0xFF, 0xFF, 0xFF} {
+		t.Fatalf("0x9F JEDEC while BUSY = %X, want FF FF FF FF", got)
+	}
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	if fc.StatusReg&sr1WEL != 0 {
+		t.Fatal("WREN succeeded while BUSY")
+	}
+
+	// Still BUSY just before busyUntil; clears at busyUntil.
+	cpu.Cycles += flashBusyProgramCycles - 1
+	if sr1 := execFlashRead(cpu, 0x11, SPICmdReadStatus, 0, 0)[0]; sr1 != sr1Busy {
+		t.Fatalf("SR1 1 cycle before completion = 0x%02X, want BUSY", sr1)
+	}
+	cpu.Cycles++
+	if sr1 := execFlashRead(cpu, 0x11, SPICmdReadStatus, 0, 0)[0]; sr1 != 0x00 {
+		t.Fatalf("SR1 at completion = 0x%02X, want 0x00", sr1)
+	}
+	if got := execFlashRead(cpu, 0x04, SPICmdReadData, 0, 0); got != [4]byte{0x12, 0x34, 0x56, 0x78} {
+		t.Fatalf("0x03 read after BUSY = %X, want 12 34 56 78", got)
+	}
+
+	// Reset clears BUSY immediately.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x08, SPICmdSectorErase, 0x1000, 0)
+	if execFlashRead(cpu, 0x11, SPICmdReadStatus, 0, 0)[0]&sr1Busy == 0 {
+		t.Fatal("Sector Erase did not enter BUSY")
+	}
+	fc.Reset()
+	if sr1 := execFlashRead(cpu, 0x11, SPICmdReadStatus, 0, 0)[0]; sr1 != 0x00 {
+		t.Fatalf("SR1 after Reset = 0x%02X, want 0x00", sr1)
+	}
+}
+
+func TestFlashUnknownReadCmdDoesNotReadData(t *testing.T) {
+	raw := bytes.Repeat([]byte{0xFF}, 0x80000)
+	raw[0], raw[1], raw[2], raw[3] = 0xDE, 0xAD, 0xBE, 0xEF
+	tracker := NewUnsupportedTracker(nil)
+	fc := NewFlashController(FlashMedia{Data: raw})
+	fc.Unsupported = tracker
+	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+	fc.AttachSFRs(cpu)
+
+	for _, tconf := range []byte{0x04, 0x11} {
+		if got := execFlashRead(cpu, tconf, 0x99, 0x00, 0); got != [4]byte{0xFF, 0xFF, 0xFF, 0xFF} {
+			t.Fatalf("unknown cmdR=0x99 (tconf=0x%02X) = %X, want FF FF FF FF", tconf, got)
+		}
+	}
+	if got := execFlashRead(cpu, 0x04, 0x00, 0x00, 0); got != [4]byte{0xFF, 0xFF, 0xFF, 0xFF} {
+		t.Fatalf("unknown cmdR=0x00 = %X, want FF FF FF FF", got)
+	}
+	if snap := tracker.Snapshot(); len(snap) != 3 {
+		t.Fatalf("Unsupported snapshot count = %d, want 3 (%+v)", len(snap), snap)
 	}
 }

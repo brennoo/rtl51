@@ -61,16 +61,17 @@ func (p FlashPatch) String() string {
 	return p.Summary
 }
 
-// FlashImage holds an in-memory flash buffer alongside provisioned SPI NOR UID, OTP, JEDEC ID, SFDP contents,
-// and structured descriptions of any pre-boot in-memory image patches applied during provisioning.
+// FlashImage holds an in-memory flash buffer alongside provisioned SPI NOR UID, security registers, JEDEC ID,
+// SFDP contents, and structured descriptions of any pre-boot in-memory image patches applied during provisioning.
 // A nil JEDECID leaves FlashController to select its size-based Winbond default.
 type FlashImage struct {
-	Data    []byte
-	UID     [8]byte
-	OTP     [1024]byte
-	JEDECID *[3]byte
-	SFDP    [256]byte
-	Patches []FlashPatch
+	Data            []byte
+	UID             [8]byte
+	SecReg          [3][256]byte
+	SecRegZeroAlias bool
+	JEDECID         *[3]byte
+	SFDP            [256]byte
+	Patches         []FlashPatch
 }
 
 func (img *FlashImage) applyPatch(offset int, replacement []byte, kind FlashPatchKind, summary string) error {
@@ -264,8 +265,10 @@ func defaultFlashImage(raw []byte) FlashImage {
 		Data: bytes.Clone(raw),
 		UID:  DefaultUIDV1,
 	}
-	for i := range img.OTP {
-		img.OTP[i] = 0xFF
+	for r := range img.SecReg {
+		for i := range img.SecReg[r] {
+			img.SecReg[r][i] = 0xFF
+		}
 	}
 	for i := range img.SFDP {
 		img.SFDP[i] = 0xFF
@@ -287,12 +290,15 @@ func provisionOTP(img *FlashImage, algo OTPAlgo) error {
 	if err != nil {
 		return err
 	}
+	// Realtek OEM firmwares target FM25Q16A Security Register 0 at 0x000000 via SPI 0x48,
+	// so provision SecReg[0] and enable the 0x000000 alias alongside W25Q16JV 0x001000.
+	img.SecRegZeroAlias = true
 	if v2 {
 		// v100.x/v200.x firmware formats the 32 encrypted bytes as 64 lowercase ASCII hex characters
-		// and compares them against the 64 bytes at offset 0 of the Security Sector (command 0x48).
-		hex.Encode(img.OTP[:64], otpBytes)
+		// and compares them against the 64 bytes at offset 0 of the Security Register (command 0x48).
+		hex.Encode(img.SecReg[0][:64], otpBytes)
 	} else {
-		copy(img.OTP[:], otpBytes)
+		copy(img.SecReg[0][:], otpBytes)
 	}
 	return nil
 }
