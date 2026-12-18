@@ -158,11 +158,11 @@ The DW8051 samples external interrupt inputs once per instruction cycle on the r
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.WriteDirect` setting `irqInhibit`, `CPU.StepTimersAndInterrupts`, `CPU.dispatchISR` adding `vectorCycles = 4`), [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`CPU.Step` clearing `irqInhibit`, `case 0x32` `RETI` setting `irqInhibit`)
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.WriteDirect` setting `irqInhibit`, `CPU.pendingIRQMask`, `CPU.stepTimersAndInterrupts`, `CPU.advanceTimers`, `CPU.checkInterruptsMask`, `CPU.dispatchISR` adding `vectorCycles = 4`), [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`CPU.Step` capturing `preFlags`, clearing `irqInhibit`, `case 0x32` `RETI` setting `irqInhibit`)
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestInterruptLatency` (verifies 1-instruction hold-off after `SETB EA`, 1-instruction hold-off after `RETI`, and `vectorCycles = 4` cycle accounting), `TestNaturalAndEqualPriorityInterruptArbitration` (verifies 1-instruction hold-off on writes to `IP`, `EIE`, and `EIP`)
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestInterruptLatency` (verifies 1-instruction hold-off after `SETB EA` and `RETI`, 5-cycle minimum latency on last-cycle timer overflows, `SETB TF0`, Idle Mode overflow wakeups, cycle-4 vs cycle-5 `MUL AB` overflow detection, 13-cycle `RETI` + `MUL AB` maximum latency, and `CLR TF0` cancellation), `TestNaturalAndEqualPriorityInterruptArbitration` (verifies 1-instruction hold-off on writes to `IP`, `EIE`, and `EIP`)
 
 ### References
 
@@ -170,4 +170,4 @@ The DW8051 samples external interrupt inputs once per instruction cycle on the r
 
 ### Caveats
 
-- Because `CPU.Step()` evaluates interrupts only at instruction boundaries, sub-instruction arrival phase (`1`-cycle detection pipeline overlap) is quantized to the end of each executed instruction, while the `4`-cycle vector `LCALL` and 1-instruction post-`RETI` / post-`IE`/`IP`/`EIE`/`EIP` hold-off are modeled cycle-accurately.
+- `CPU.Step()` captures `preFlags` before opcode execution and splits multi-cycle timer advancement when timer interrupts are enabled (`advanceTimers(cycles - 1)` before `advanceTimers(1)`), modeling the `1`-cycle interrupt detection pipeline overlap alongside the `4`-cycle vector `LCALL` (`5` cycles total). Sub-cycle `C1`–`C4` external pin edge sampling remains modeled at instruction boundaries via `PumpIRQ`/`PumpRX`.

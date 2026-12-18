@@ -396,7 +396,6 @@ func TestMachineCPUUnsupportedWiring(t *testing.T) {
 	tracker := soc.NewUnsupportedTracker(nil)
 	raw := minimalLoopImage()
 	prog := []byte{
-		0x75, mcs51.SFR_PCON, 0x02, // MOV PCON, #0x02 (Stop mode)
 		0x75, mcs51.SFR_SPC_FNC, 0x01, // MOV SPC_FNC, #0x01 (WRS)
 		0x75, mcs51.SFR_SCON1, 0x80, // MOV SCON1, #0x80
 		0x75, mcs51.SFR_SBUF1, 0x55, // MOV SBUF1, #0x55
@@ -422,7 +421,7 @@ func TestMachineCPUUnsupportedWiring(t *testing.T) {
 	for _, ev := range snap {
 		got[ev.Subsystem+":"+ev.Key] = ev
 	}
-	for _, key := range []string{"dw8051:pcon-stop", "dw8051:spc-fnc", "dw8051:scon1", "dw8051:sbuf1", "dw8051:eicon"} {
+	for _, key := range []string{"dw8051:spc-fnc", "dw8051:scon1", "dw8051:sbuf1", "dw8051:eicon"} {
 		ev, ok := got[key]
 		if !ok {
 			t.Fatalf("missing CPU unsupported event %q; snapshot=%+v", key, snap)
@@ -755,5 +754,49 @@ func TestExpandedUpdateForwardsAllModeledInterruptVectors(t *testing.T) {
 			t.Fatalf("%s (vec 0x%04X): IRAM[0x30] = 0x%02X, want 0x%02X (PC=0x%04X)",
 				tc.name, tc.vec, got, tc.tag, m.CPU.PC)
 		}
+	}
+}
+
+func TestMachineStopModeStepBatchTermination(t *testing.T) {
+	tracker := soc.NewUnsupportedTracker(nil)
+	raw := minimalLoopImage()
+	prog := []byte{
+		0x75, mcs51.SFR_PCON, 0x02, // MOV PCON, #0x02 (Stop mode)
+		0x05, 0x30, // INC 0x30 (must never run)
+		0x80, 0xFE, // SJMP $
+	}
+	copy(raw[2+0x0010:], prog)
+
+	m, err := New(raw, firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.FamilyRTL837x,
+	}, Options{
+		Unsupported: tracker,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	m.CPU.PC = 0x0010
+	m.CPU.SetRawSFR(mcs51.SFR_CKCON, 0x09) // T0M=1 (clk/4)
+	m.CPU.SetRawSFR(mcs51.SFR_TMOD, 0x01)
+	m.CPU.SetRawSFR(mcs51.SFR_TCON, 0x10) // TR0=1
+
+	m.StepBatch(100)
+
+	if m.Cycles() < 100 {
+		t.Fatalf("Cycles() = %d, want >= 100", m.Cycles())
+	}
+	if m.CPU.PC != 0x0013 {
+		t.Fatalf("PC = 0x%04X, want 0x0013 (halted after MOV PCON, #0x02)", m.CPU.PC)
+	}
+	if m.CPU.IRAM[0x30] != 0 {
+		t.Fatalf("IRAM[0x30] = %d, want 0", m.CPU.IRAM[0x30])
+	}
+	// Timer 0 advanced only for the 3 cycles of MOV PCON, #0x02 and stayed frozen afterward.
+	if got := m.CPU.RawSFR(mcs51.SFR_TL0); got != 0x03 {
+		t.Fatalf("TL0 = 0x%02X, want 0x03 (frozen after Stop Mode)", got)
+	}
+	if snap := tracker.Snapshot(); len(snap) != 0 {
+		t.Fatalf("unexpected unsupported events in Stop Mode: %+v", snap)
 	}
 }

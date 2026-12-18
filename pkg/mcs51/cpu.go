@@ -84,6 +84,8 @@ const (
 	ckconT2M      byte = 1 << 5
 	ckconReset    byte = 0x01   // stretch 1, every timer on clk/12
 	dpsSel        byte = 1 << 0 // DPS SEL: the only bit that exists
+	pconIdle      byte = 1 << 0 // PCON.0: Idle Mode
+	pconStop      byte = 1 << 1 // PCON.1: Stop Mode
 	pconReset     byte = 0x30   // PCON bits 5:4 hardwired to 1 (Databook Table 2-6/2-7)
 	exifReset     byte = 0x08   // EXIF bit 3 hardwired to 1, bits 2:0 hardwired 0
 	ipReset       byte = 0x80   // IP bit 7 hardwired to 1
@@ -103,6 +105,20 @@ const (
 	extInterrupts  = 4 // INT2..INT5
 	exifFlagShift  = 4 // EXIF.4..7 hold their flags
 	extVectorStep  = 8 // spacing of their vectors from VecExt2
+)
+
+// Interrupt pending bitmask positions matching DW8051 natural priority order.
+const (
+	irqBitExt0 uint16 = 1 << iota
+	irqBitTimer0
+	irqBitExt1
+	irqBitTimer1
+	irqBitSerial
+	irqBitTimer2
+	irqBitExt2
+	irqBitExt3
+	irqBitExt4
+	irqBitExt5
 )
 
 // SFRReadHook is invoked when the CPU reads an SFR in 0x80..0xFF.
@@ -255,7 +271,6 @@ var (
 		SFR_EIP - 0x80:   eipReset,
 	}
 	sfrUnsupportedWatch = [128]bool{
-		SFR_PCON - 0x80:    true,
 		SFR_SPC_FNC - 0x80: true,
 		SFR_SCON1 - 0x80:   true,
 		SFR_SBUF1 - 0x80:   true,
@@ -265,10 +280,6 @@ var (
 
 func (c *CPU) reportUnsupportedSFRWrite(addr, val byte) {
 	switch addr {
-	case SFR_PCON:
-		if val&0x02 != 0 {
-			c.OnUnsupported("pcon-stop", fmt.Sprintf("PCON=0x%02X", val))
-		}
 	case SFR_SPC_FNC:
 		if val&0x01 != 0 {
 			c.OnUnsupported("spc-fnc", fmt.Sprintf("SPC_FNC=0x%02X", val))
@@ -440,14 +451,63 @@ func (c *CPU) fetch16() uint16 {
 // StepTimersAndInterrupts advances Timer 0, Timer 1, and Timer 2 and dispatches any pending enabled interrupts.
 // cycles is in instruction cycles of four clocks each.
 func (c *CPU) StepTimersAndInterrupts(cycles uint32) {
-	c.advanceTimers(cycles)
-	if c.irqInhibit {
+	if c.SFR[SFR_PCON-0x80]&pconStop != 0 || cycles == 0 {
 		return
 	}
-	c.checkInterrupts()
+	c.stepTimersAndInterrupts(cycles, c.pendingIRQMask())
 }
 
-func (c *CPU) advanceTimers(cycles uint32) {
+func (c *CPU) stepTimersAndInterrupts(cycles uint32, preFlags uint16) {
+	if cycles == 0 {
+		return
+	}
+	canDispatch := !c.irqInhibit &&
+		c.SFR[SFR_PCON-0x80]&pconStop == 0 &&
+		c.SFR[SFR_IE-0x80]&0x80 != 0 &&
+		c.irqActiveMask&0x02 == 0
+	if !canDispatch {
+		c.advanceTimers(cycles)
+		return
+	}
+	var earlyFlags uint16
+	if cycles > 1 && c.SFR[SFR_IE-0x80]&0x2A != 0 {
+		earlyFlags = c.advanceTimers(cycles - 1)
+		c.advanceTimers(1)
+	} else {
+		c.advanceTimers(cycles)
+	}
+	detected := (preFlags | earlyFlags) & c.pendingIRQMask()
+	c.checkInterruptsMask(detected)
+}
+
+func (c *CPU) pendingIRQMask() uint16 {
+	var mask uint16
+	tcon := c.SFR[SFR_TCON-0x80]
+	if tcon&(1<<1) != 0 {
+		mask |= irqBitExt0
+	}
+	if tcon&(1<<5) != 0 {
+		mask |= irqBitTimer0
+	}
+	if tcon&(1<<3) != 0 {
+		mask |= irqBitExt1
+	}
+	if tcon&(1<<7) != 0 {
+		mask |= irqBitTimer1
+	}
+	scon := c.SFR[SFR_SCON-0x80]
+	if scon&(1<<0) != 0 || (c.serialTIPending && scon&(1<<1) != 0) {
+		mask |= irqBitSerial
+	}
+	if c.SFR[SFR_T2CON-0x80]&0xC0 != 0 {
+		mask |= irqBitTimer2
+	}
+	mask |= uint16(c.SFR[SFR_EXIF-0x80]>>exifFlagShift) << 6
+	return mask
+}
+
+func (c *CPU) advanceTimers(cycles uint32) uint16 {
+	var ovf uint16
 	tcon := c.SFR[SFR_TCON-0x80]
 	tmod := c.SFR[SFR_TMOD-0x80]
 
@@ -474,6 +534,7 @@ func (c *CPU) advanceTimers(cycles uint32) {
 			val := (th0 << 5) | tl0
 			if val+ticks >= 0x2000 {
 				c.SFR[SFR_TCON-0x80] |= (1 << 5) // TF0
+				ovf |= irqBitTimer0
 			}
 			val = (val + ticks) & 0x1FFF
 			c.SFR[SFR_TL0-0x80] = (c.SFR[SFR_TL0-0x80] & 0xE0) | byte(val&0x1F)
@@ -484,6 +545,7 @@ func (c *CPU) advanceTimers(cycles uint32) {
 			val := (th0 << 8) | tl0
 			if val+ticks >= 0x10000 {
 				c.SFR[SFR_TCON-0x80] |= (1 << 5) // TF0
+				ovf |= irqBitTimer0
 			}
 			val = (val + ticks) & 0xFFFF
 			c.SFR[SFR_TL0-0x80] = byte(val)
@@ -492,6 +554,7 @@ func (c *CPU) advanceTimers(cycles uint32) {
 			tl0 := uint32(c.SFR[SFR_TL0-0x80]) + ticks
 			if tl0 >= 0x100 {
 				c.SFR[SFR_TCON-0x80] |= (1 << 5) // TF0
+				ovf |= irqBitTimer0
 				th0 := uint32(c.SFR[SFR_TH0-0x80])
 				tl0 = th0 + (tl0-0x100)%(0x100-th0) // every overflow in the step reloads, not only the first
 			}
@@ -500,6 +563,7 @@ func (c *CPU) advanceTimers(cycles uint32) {
 			tl0 := uint32(c.SFR[SFR_TL0-0x80]) + ticks
 			if tl0 >= 0x100 {
 				c.SFR[SFR_TCON-0x80] |= (1 << 5) // TF0
+				ovf |= irqBitTimer0
 			}
 			c.SFR[SFR_TL0-0x80] = byte(tl0)
 		}
@@ -509,6 +573,7 @@ func (c *CPU) advanceTimers(cycles uint32) {
 		th0 := uint32(c.SFR[SFR_TH0-0x80]) + ticks
 		if th0 >= 0x100 {
 			c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
+			ovf |= irqBitTimer1
 		}
 		c.SFR[SFR_TH0-0x80] = byte(th0)
 	}
@@ -527,6 +592,7 @@ func (c *CPU) advanceTimers(cycles uint32) {
 			val := (th1 << 5) | tl1
 			if val+ticks >= 0x2000 && t1SetsTF1 {
 				c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
+				ovf |= irqBitTimer1
 			}
 			val = (val + ticks) & 0x1FFF
 			c.SFR[SFR_TL1-0x80] = (c.SFR[SFR_TL1-0x80] & 0xE0) | byte(val&0x1F)
@@ -537,6 +603,7 @@ func (c *CPU) advanceTimers(cycles uint32) {
 			val := (th1 << 8) | tl1
 			if val+ticks >= 0x10000 && t1SetsTF1 {
 				c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
+				ovf |= irqBitTimer1
 			}
 			val = (val + ticks) & 0xFFFF
 			c.SFR[SFR_TL1-0x80] = byte(val)
@@ -546,6 +613,7 @@ func (c *CPU) advanceTimers(cycles uint32) {
 			if tl1 >= 0x100 {
 				if t1SetsTF1 {
 					c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
+					ovf |= irqBitTimer1
 				}
 				th1 := uint32(c.SFR[SFR_TH1-0x80])
 				tl1 = th1 + (tl1-0x100)%(0x100-th1)
@@ -578,6 +646,7 @@ func (c *CPU) advanceTimers(cycles uint32) {
 			} else {
 				if !baudGen {
 					c.SFR[SFR_T2CON-0x80] |= (1 << 7) // TF2
+					ovf |= irqBitTimer2
 				}
 				remaining -= room
 				val = reload
@@ -586,9 +655,17 @@ func (c *CPU) advanceTimers(cycles uint32) {
 		c.SFR[SFR_TL2-0x80] = byte(val)
 		c.SFR[SFR_TH2-0x80] = byte(val >> 8)
 	}
+	return ovf
 }
 
 func (c *CPU) checkInterrupts() {
+	c.checkInterruptsMask(c.pendingIRQMask())
+}
+
+func (c *CPU) checkInterruptsMask(detected uint16) {
+	if detected == 0 {
+		return
+	}
 	ie := c.SFR[SFR_IE-0x80]
 	if (ie & 0x80) == 0 { // EA == 0
 		return
@@ -602,17 +679,17 @@ func (c *CPU) checkInterrupts() {
 
 	// First pass: check high-priority interrupt sources (IP bit == 1).
 	// High-priority interrupts can preempt an active low-priority ISR (irqActiveMask == 0x01).
-	if c.tryDispatchPriorityLevel(ie, ip, true) {
+	if c.tryDispatchPriorityLevel(ie, ip, detected, true) {
 		return
 	}
 
 	// Second pass: if no ISR is currently active (irqActiveMask == 0), check low-priority sources (IP bit == 0).
 	if c.irqActiveMask == 0 {
-		c.tryDispatchPriorityLevel(ie, ^ip, false)
+		c.tryDispatchPriorityLevel(ie, ^ip, detected, false)
 	}
 }
 
-func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, highPrio bool) bool {
+func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, detected uint16, highPrio bool) bool {
 	mask := ie & prioMask
 	tcon := c.SFR[SFR_TCON-0x80]
 	scon := c.SFR[SFR_SCON-0x80]
@@ -620,33 +697,33 @@ func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, highPrio bool) bool {
 
 	// Check interrupt sources in natural priority order:
 	// 0: EX0 (IE.0, TCON.1 IE0)
-	if (mask&(1<<0)) != 0 && (tcon&(1<<1)) != 0 {
+	if (mask&(1<<0)) != 0 && (detected&irqBitExt0) != 0 && (tcon&(1<<1)) != 0 {
 		// Cleared for level-triggered INT0 too: its flag follows the pin, and no pin is modelled to hold it.
 		c.SFR[SFR_TCON-0x80] &^= (1 << 1)
 		c.dispatchISR(VecExt0, highPrio)
 		return true
 	}
 	// 1: ET0 (IE.1, TCON.5 TF0)
-	if (mask&(1<<1)) != 0 && (tcon&(1<<5)) != 0 {
+	if (mask&(1<<1)) != 0 && (detected&irqBitTimer0) != 0 && (tcon&(1<<5)) != 0 {
 		c.SFR[SFR_TCON-0x80] &^= (1 << 5)
 		c.dispatchISR(VecTimer0, highPrio)
 		return true
 	}
 	// 2: EX1 (IE.2, TCON.3 IE1)
-	if (mask&(1<<2)) != 0 && (tcon&(1<<3)) != 0 {
+	if (mask&(1<<2)) != 0 && (detected&irqBitExt1) != 0 && (tcon&(1<<3)) != 0 {
 		c.SFR[SFR_TCON-0x80] &^= (1 << 3)
 		c.dispatchISR(VecExt1, highPrio)
 		return true
 	}
 	// 3: ET1 (IE.3, TCON.7 TF1)
-	if (mask&(1<<3)) != 0 && (tcon&(1<<7)) != 0 {
+	if (mask&(1<<3)) != 0 && (detected&irqBitTimer1) != 0 && (tcon&(1<<7)) != 0 {
 		c.SFR[SFR_TCON-0x80] &^= (1 << 7)
 		c.dispatchISR(VecTimer1, highPrio)
 		return true
 	}
 	// 4: ES (IE.4, SCON.0 RI; plus one-shot SCON.1 TI only when explicitly latched via SetSerialTIPending,
 	// preserving polling-only TX for HRUI/vendor firmwares that never latch serialTIPending).
-	if (mask & (1 << 4)) != 0 {
+	if (mask&(1<<4)) != 0 && (detected&irqBitSerial) != 0 {
 		if (scon & (1 << 0)) != 0 {
 			c.dispatchISR(VecSerial, highPrio)
 			return true
@@ -658,7 +735,7 @@ func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, highPrio bool) bool {
 		}
 	}
 	// 5: ET2 (IE.5, T2CON.7 TF2 or T2CON.6 EXF2)
-	if (mask&(1<<5)) != 0 && (t2con&0xC0) != 0 {
+	if (mask&(1<<5)) != 0 && (detected&irqBitTimer2) != 0 && (t2con&0xC0) != 0 {
 		c.dispatchISR(VecTimer2, highPrio)
 		return true
 	}
@@ -667,7 +744,7 @@ func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, highPrio bool) bool {
 	if !highPrio {
 		eip = ^eip
 	}
-	ext := c.SFR[SFR_EIE-0x80] & eip & (c.SFR[SFR_EXIF-0x80] >> exifFlagShift)
+	ext := c.SFR[SFR_EIE-0x80] & eip & (c.SFR[SFR_EXIF-0x80] >> exifFlagShift) & byte(detected>>6)
 	for n := range uint16(extInterrupts) {
 		if (ext>>n)&1 != 0 {
 			c.dispatchISR(VecExt2+extVectorStep*n, highPrio)
@@ -678,7 +755,7 @@ func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, highPrio bool) bool {
 }
 
 func (c *CPU) dispatchISR(vec uint16, highPrio bool) {
-	c.SFR[SFR_PCON-0x80] &^= 0x01 // Any enabled interrupt wakes the CPU from Idle Mode (PCON.0).
+	c.SFR[SFR_PCON-0x80] &^= pconIdle // Any enabled interrupt wakes the CPU from Idle Mode (PCON.0).
 	if highPrio {
 		c.irqActiveMask |= 0x02
 	} else {

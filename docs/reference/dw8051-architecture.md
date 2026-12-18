@@ -25,9 +25,10 @@ While binary-compatible with standard 8051 object code (flags, arithmetic result
 `CPU.Step()` executes instructions atomically at instruction-cycle granularity rather than simulating individual `C1`–`C4` clock edges:
 
 1. Clears the single-instruction interrupt hold-off latch (`irqInhibit`).
-2. If Idle Mode (`PCON.0`) is set, advances `CPU.Cycles` by `1` instruction cycle, ticks timers/interrupts for `1` cycle, and returns without fetching an opcode.
-3. Otherwise fetches the opcode at `PC`, looks up its cycle count `cyc` in `dwCycles[op]` (computing `2 + (CKCON & 0x07)` when `dwCycles[op] == 0` for `MOVX`), executes the architectural state update, adds `cyc` to `CPU.Cycles`, and calls `StepTimersAndInterrupts(cyc)`.
-4. If an enabled interrupt is taken at the end of the step, `dispatchISR()` adds `vectorCycles` (`4` instruction cycles for the hardware `LCALL`) to `CPU.Cycles` and advances timers by those `4` cycles as well. `Step()` returns the total elapsed instruction cycles (`cyc` or `cyc + 4`).
+2. If Stop Mode (`PCON.1`) is set, increments `CPU.Cycles` by `1` and returns `1` without fetching an opcode, advancing timers, or servicing interrupts until `CPU.Reset()`. (`PCON.1` takes precedence over `PCON.0`.)
+3. If Idle Mode (`PCON.0`) is set, snapshots `preFlags := pendingIRQMask()`, advances `CPU.Cycles` by `1` instruction cycle, calls `stepTimersAndInterrupts(1, preFlags)`, and returns without fetching an opcode.
+4. Otherwise snapshots `preFlags := pendingIRQMask()`, fetches the opcode at `PC`, looks up its cycle count `cyc` in `dwCycles[op]` (computing `2 + (CKCON & 0x07)` when `dwCycles[op] == 0` for `MOVX`), executes the architectural state update, adds `cyc` to `CPU.Cycles`, and calls `stepTimersAndInterrupts(cyc, preFlags)`.
+5. If an interrupt detected during `preFlags` or cycles `1..cyc-1` is taken at the end of the step, `dispatchISR()` adds `vectorCycles` (`4` instruction cycles for the hardware `LCALL`) to `CPU.Cycles` and advances timers by those `4` cycles as well. `Step()` returns the total elapsed instruction cycles (`cyc` or `cyc + 4`).
 
 ### Tests
 
@@ -136,16 +137,16 @@ The DW8051 provides two 16-bit data pointers to accelerate memory block copies w
 ### Applicability to RTL837x
 
 - **Confirmed (Idle Mode):** Exercised by unmanaged firmware (`SWTG118AS-v1.0-unmanaged.bin@0x1F8F: 43 87 01`) and `RTLPlayground` (`@0x050C` and `@0x1555: 43 87 01`) executing `ORL PCON, #0x01`.
-- **Inferred unused / Not modeled (Stop Mode):** No `PCON.1` write appears in inspected RTL837x switch images; Stop Mode is not modeled in `pkg/mcs51`.
+- **Inferred unused / Modeled (Stop Mode):** No `PCON.1` write appears in inspected RTL837x switch images; Stop Mode (`PCON.1`) is modeled in `pkg/mcs51` (halting instruction execution, timers, and interrupt dispatch until `CPU.Reset()`, while advancing `CPU.Cycles` by `1` per `Step()` for loop termination safety).
 
 ### Implementation
 
-- Source: [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`CPU.Step` Idle Mode check), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.dispatchISR` clearing `PCON.0`; `CPU.OnUnsupported` reporting `pcon-stop` on `PCON.1`)
+- Source: [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`CPU.Step` Stop Mode `pconStop` check before Idle Mode `pconIdle` check), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.StepTimersAndInterrupts` Stop Mode guard; `CPU.dispatchISR` clearing `PCON.0`)
 - Relevant registers: `SFR_PCON` (`0x87`, bit `0x01` = `IDLE`, bit `0x02` = `STOP`, bit `0x80` = `SMOD0`)
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestIdleModePCONWakesOnInterrupt`, `TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`, `TestNaturalAndEqualPriorityInterruptArbitration` (verifies masked pending flags do not wake Idle Mode), `TestCPUOnUnsupported`
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestIdleModePCONWakesOnInterrupt`, `TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`, `TestNaturalAndEqualPriorityInterruptArbitration` (verifies masked pending flags do not wake Idle Mode), `TestStopModePCONHaltsUntilReset`, `TestCPUOnUnsupported`; [`pkg/machine/machine_test.go`](../../pkg/machine/machine_test.go) — `TestMachineStopModeStepBatchTermination`
 
 ### References
 
@@ -154,7 +155,7 @@ The DW8051 provides two 16-bit data pointers to accelerate memory block copies w
 
 ### Caveats
 
-- Stop Mode (`PCON.1`) is not modeled; setting `PCON.1` does not halt `CPU.Step()`.
+- In Stop Mode (`PCON.1 = 1`), `CPU.Step()` advances `CPU.Cycles` by `1` (returning `1`) so cycle-bounded loops (`Machine.StepBatch`, `-max-cycles`, pacing) remain monotonic and terminate, while keeping `PC`, timers, and interrupts frozen until `CPU.Reset()` (unlike silicon hardware where `clk` is gated externally).
 
 ---
 
