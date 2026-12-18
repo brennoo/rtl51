@@ -823,5 +823,13 @@ func (a *ASIC) EX0Pending() bool {
 
 // PumpEX0IRQ drives cpu's EX0 (TCON.1 / IE0) from EX0Pending and emits TraceIRQ events on transitions.
 func (a *ASIC) PumpEX0IRQ(cpu *mcs51.CPU) {
-	soc.PumpEX0IRQ(cpu, a.EX0Pending(), &a.ex0PrevPending, a.tracer.Load(), "rtl8367-link")
+	if cpu == nil {
+		return
+	}
+	pending := a.EX0Pending()
+	if !pending && !a.ex0PrevPending && (cpu.RawSFR(mcs51.SFR_TCON)&0x02) == 0 {
+		cpu.SetINT0Pin(true)
+		return
+	}
+	soc.PumpEX0IRQ(cpu, pending, &a.ex0PrevPending, a.tracer.Load(), "rtl8367-link")
 }

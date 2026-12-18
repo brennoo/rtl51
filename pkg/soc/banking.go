@@ -42,6 +42,25 @@ func NewCodeBanker(flash *FlashController) *CodeBanker {
 	return b
 }
 
+func (b *CodeBanker) buildBankWindows() [256]*[0xC000]byte {
+	var windows [256]*[0xC000]byte
+	if b.flash == nil || len(b.flash.Data) == 0 {
+		return windows
+	}
+	limit := min(len(b.flash.Data), b.flashAddrMask+1)
+	for psbank := 1; psbank < len(windows); psbank++ {
+		bank := psbank
+		if bank > MaxCodeBank {
+			bank = 1
+		}
+		base := (0x004000 + (bank-1)*0xC000) & b.flashAddrMask
+		if base+0xC000 <= limit {
+			windows[psbank] = (*[0xC000]byte)(b.flash.Data[base : base+0xC000])
+		}
+	}
+	return windows
+}
+
 // AttachCPU stores cpu and hooks SFR_BANK_RET (0xBB) as a hardware LIFO stack for nested Keil C51 banked calls
 // (85 96 bb = MOV 0xBB, PSBANK pushes; 85 bb 96 = MOV PSBANK, 0xBB pops).
 func (b *CodeBanker) AttachCPU(cpu *mcs51.CPU) {
@@ -49,6 +68,8 @@ func (b *CodeBanker) AttachCPU(cpu *mcs51.CPU) {
 	if cpu == nil {
 		return
 	}
+	windows := b.buildBankWindows()
+	cpu.SetCodeWindows(&b.CommonCode, &windows)
 	cpu.SetSFRHooks(SFR_BANK_RET, func(c *mcs51.CPU, addr byte) byte {
 		if n := len(b.bankStack); n > 0 {
 			v := b.bankStack[n-1]

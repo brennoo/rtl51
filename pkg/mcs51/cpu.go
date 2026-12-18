@@ -1,7 +1,6 @@
 package mcs51
 
 import (
-	"encoding/binary"
 	"fmt"
 	"math/bits"
 )
@@ -174,6 +173,8 @@ type CPU struct {
 
 	sfrReadHooks  [128]SFRReadHook
 	sfrWriteHooks [128]SFRWriteHook
+	commonCode    *[0x4000]byte
+	bankWindows   [256]*[0xC000]byte
 
 	// Interrupt service priority tracking (bit 0 = low, bit 1 = high, bit 2 = highest/PFI)
 	irqActiveMask      byte
@@ -221,6 +222,18 @@ func (c *CPU) SetSFRHooks(addr byte, onRead SFRReadHook, onWrite SFRWriteHook) {
 	idx := addr - 0x80
 	c.sfrReadHooks[idx] = onRead
 	c.sfrWriteHooks[idx] = onWrite
+}
+
+// SetCodeWindows installs optional direct memory windows for CommonCode (0x0000..0x3FFF)
+// and contiguous 48 KB PSBANK windows (0x4000..0xFFFF) to bypass indirect ReadCode calls.
+// Any nil entry falls back to ReadCode.
+func (c *CPU) SetCodeWindows(common *[0x4000]byte, banks *[256]*[0xC000]byte) {
+	c.commonCode = common
+	if banks != nil {
+		c.bankWindows = *banks
+	} else {
+		c.bankWindows = [256]*[0xC000]byte{}
+	}
 }
 
 // RawSFR returns the raw backing byte for an SFR without invoking read hooks.
@@ -300,7 +313,7 @@ func (c *CPU) PulseT0() {
 	if (tmod&tmodGate0) != 0 && c.int0Low {
 		return
 	}
-	c.clockTimer0(1)
+	c.clockTimer0(1, 0, false)
 }
 
 // PulseT1 simulates a falling edge on the external t1 counter pin when C/T1 = 1.
@@ -318,7 +331,7 @@ func (c *CPU) PulseT1() {
 	if mode0 != 3 && ((tcon&(1<<6)) == 0 || ((tmod&tmodGate1) != 0 && c.int1Low)) {
 		return
 	}
-	c.clockTimer1(1, mode0 != 3)
+	c.clockTimer1(1, 0, mode0 != 3, false)
 }
 
 // PulseT2 simulates a falling edge on the external t2 counter pin when C/T2 = 1.
@@ -330,7 +343,7 @@ func (c *CPU) PulseT2() {
 	if (t2con&t2conTR2) == 0 || (t2con&t2conCounter) == 0 {
 		return
 	}
-	c.clockTimer2(1, (t2con&t2conBaudGen) != 0)
+	c.clockTimer2(1, 0, (t2con&t2conBaudGen) != 0, false)
 }
 
 // TriggerT2EX simulates a falling edge on the external t2ex pin when T2CON.3 (EXEN2) is set.
@@ -397,7 +410,7 @@ func (c *CPU) WriteDirect(addr, val byte) {
 		c.reportUnsupportedSFRWrite(addr, val)
 	}
 	switch addr {
-	case SFR_ACC, SFR_PSW:
+	case SFR_PSW:
 		c.updateParity()
 	case SFR_SBUF1:
 		c.SFR[SFR_SCON1-0x80] |= sconTI
@@ -488,11 +501,8 @@ func (c *CPU) WriteBit(bitAddr byte, set bool) {
 }
 
 // Convenience register accessors.
-func (c *CPU) A() byte { return c.SFR[SFR_ACC-0x80] }
-func (c *CPU) SetA(v byte) {
-	c.SFR[SFR_ACC-0x80] = v
-	c.updateParity()
-}
+func (c *CPU) A() byte     { return c.SFR[SFR_ACC-0x80] }
+func (c *CPU) SetA(v byte) { c.SFR[SFR_ACC-0x80] = v }
 
 func (c *CPU) B() byte     { return c.SFR[SFR_B-0x80] }
 func (c *CPU) SetB(v byte) { c.SFR[SFR_B-0x80] = v }
@@ -505,19 +515,21 @@ func (c *CPU) PSW() byte {
 	return c.SFR[SFR_PSW-0x80]
 }
 
-// dpl is the SFR index of the selected data pointer's low byte; its high byte follows.
-func (c *CPU) dpl() byte {
+func (c *CPU) DPTR() uint16 {
 	if c.SFR[SFR_DPS-0x80]&dpsSel != 0 {
-		return SFR_DPL1 - 0x80
+		return uint16(c.SFR[SFR_DPL1-0x80]) | (uint16(c.SFR[SFR_DPH1-0x80]) << 8)
 	}
-	return SFR_DPL - 0x80
+	return uint16(c.SFR[SFR_DPL-0x80]) | (uint16(c.SFR[SFR_DPH-0x80]) << 8)
 }
 
-func (c *CPU) DPTR() uint16 {
-	return binary.LittleEndian.Uint16(c.SFR[c.dpl():])
-}
 func (c *CPU) SetDPTR(v uint16) {
-	binary.LittleEndian.PutUint16(c.SFR[c.dpl():], v)
+	if c.SFR[SFR_DPS-0x80]&dpsSel != 0 {
+		c.SFR[SFR_DPL1-0x80] = byte(v)
+		c.SFR[SFR_DPH1-0x80] = byte(v >> 8)
+		return
+	}
+	c.SFR[SFR_DPL-0x80] = byte(v)
+	c.SFR[SFR_DPH-0x80] = byte(v >> 8)
 }
 
 func (c *CPU) regBankBase() byte {
@@ -573,8 +585,21 @@ func (c *CPU) PopPC() {
 	c.PC = (uint16(hi) << 8) | uint16(lo)
 }
 
+func (c *CPU) readCode(pc uint16) byte {
+	if pc < 0x4000 {
+		if c.commonCode != nil {
+			return c.commonCode[pc]
+		}
+		return c.ReadCode(pc)
+	}
+	if w := c.bankWindows[c.SFR[SFR_PSBANK-0x80]]; w != nil {
+		return w[pc-0x4000]
+	}
+	return c.ReadCode(pc)
+}
+
 func (c *CPU) fetch8() byte {
-	b := c.ReadCode(c.PC)
+	b := c.readCode(c.PC)
 	c.PC++
 	return b
 }
@@ -591,122 +616,180 @@ func (c *CPU) StepTimersAndInterrupts(cycles uint32) {
 	if c.inStopMode() || cycles == 0 {
 		return
 	}
-	c.stepTimersAndInterrupts(cycles, c.pendingIRQMask())
+	var enMask uint16
+	if !c.irqInhibit {
+		enMask = c.dispatchableIRQMask()
+	}
+	c.stepTimersAndInterrupts(cycles, c.pendingIRQMaskFor(enMask), enMask)
 }
 
-func (c *CPU) stepTimersAndInterrupts(cycles uint32, preFlags uint16) {
+func (c *CPU) dispatchableIRQMask() uint16 {
+	if (c.irqActiveMask & irqPrioHighest) != 0 {
+		return 0
+	}
+	var mask uint16
+	if (c.SFR[SFR_EICON-0x80] & eiconEPFI) != 0 {
+		mask = irqBitPFI
+	}
+	if (c.SFR[SFR_IE-0x80]&0x80) != 0 && (c.irqActiveMask&irqPrioHigh) == 0 {
+		ie := c.SFR[SFR_IE-0x80] & 0x7F
+		eie := c.SFR[SFR_EIE-0x80] & 0x1F
+		if c.irqActiveMask != 0 { // irqPrioLow active: only high-priority sources may preempt
+			ie &= c.SFR[SFR_IP-0x80]
+			eie &= c.SFR[SFR_EIP-0x80]
+		}
+		mask |= (uint16(ie) << 1) | (uint16(eie) << irqExt2Shift)
+	}
+	return mask
+}
+
+func (c *CPU) pendingIRQMaskFor(enMask uint16) uint16 {
+	if enMask == 0 {
+		return 0
+	}
+	var mask uint16
+	if enMask&(irqBitExt0|irqBitTimer0|irqBitExt1|irqBitTimer1) != 0 {
+		tcon := c.SFR[SFR_TCON-0x80]
+		if tcon&(1<<1) != 0 {
+			mask |= irqBitExt0
+		}
+		if tcon&(1<<5) != 0 {
+			mask |= irqBitTimer0
+		}
+		if tcon&(1<<3) != 0 {
+			mask |= irqBitExt1
+		}
+		if tcon&(1<<7) != 0 {
+			mask |= irqBitTimer1
+		}
+	}
+	if enMask&irqBitSerial != 0 && c.SFR[SFR_SCON-0x80]&(sconRI|sconTI) != 0 {
+		mask |= irqBitSerial
+	}
+	if enMask&irqBitTimer2 != 0 && c.SFR[SFR_T2CON-0x80]&(t2conTF2|t2conEXF2) != 0 {
+		mask |= irqBitTimer2
+	}
+	if enMask&irqBitSerial1 != 0 && c.SFR[SFR_SCON1-0x80]&(sconRI|sconTI) != 0 {
+		mask |= irqBitSerial1
+	}
+	if enMask&(0x0F<<irqExt2Shift) != 0 {
+		mask |= uint16(c.SFR[SFR_EXIF-0x80]>>exifFlagShift) << irqExt2Shift
+	}
+	if enMask&(irqBitPFI|irqBitWDTI) != 0 {
+		eicon := c.SFR[SFR_EICON-0x80]
+		if eicon&eiconPFI != 0 {
+			mask |= irqBitPFI
+		}
+		if eicon&eiconWDTI != 0 {
+			mask |= irqBitWDTI
+		}
+	}
+	return mask & enMask
+}
+
+func (c *CPU) stepTimersAndInterrupts(cycles uint32, preFlags, enMask uint16) {
 	if cycles == 0 {
 		return
 	}
-	pfiEnabled := (c.SFR[SFR_EICON-0x80]&eiconEPFI) != 0 && (c.irqActiveMask&irqPrioHighest) == 0
-	stdEnabled := (c.SFR[SFR_IE-0x80]&0x80) != 0 && (c.irqActiveMask&(irqPrioHigh|irqPrioHighest)) == 0
-	canDispatch := !c.irqInhibit && !c.inStopMode() && (pfiEnabled || stdEnabled)
+	canDispatch := !c.irqInhibit && !c.inStopMode() && enMask != 0
 	if !canDispatch {
-		c.advanceTimers(cycles)
+		c.advanceTimers(cycles, false)
 		if c.pfiPin {
 			c.SFR[SFR_EICON-0x80] |= eiconPFI
 		}
 		return
 	}
-	var earlyFlags uint16
-	if cycles > 1 && c.SFR[SFR_IE-0x80]&0x3A != 0 {
-		earlyFlags = c.advanceTimers(cycles - 1)
-		c.advanceTimers(1)
-	} else {
-		c.advanceTimers(cycles)
-	}
+	trackEarly := cycles > 1 && (enMask&(irqBitTimer0|irqBitTimer1|irqBitSerial|irqBitTimer2)) != 0
+	earlyFlags := c.advanceTimers(cycles, trackEarly) & enMask
 	if c.pfiPin {
 		c.SFR[SFR_EICON-0x80] |= eiconPFI
 	}
-	detected := (preFlags | earlyFlags) & c.pendingIRQMask()
-	c.checkInterruptsMask(detected)
+	candidates := preFlags | earlyFlags
+	if candidates == 0 {
+		return
+	}
+	detected := candidates & c.pendingIRQMaskFor(candidates)
+	if detected != 0 {
+		c.checkInterruptsMask(detected)
+	}
 }
 
-func (c *CPU) pendingIRQMask() uint16 {
-	var mask uint16
-	if c.SFR[SFR_EICON-0x80]&eiconPFI != 0 {
-		mask |= irqBitPFI
-	}
-	tcon := c.SFR[SFR_TCON-0x80]
-	if tcon&(1<<1) != 0 {
-		mask |= irqBitExt0
-	}
-	if tcon&(1<<5) != 0 {
-		mask |= irqBitTimer0
-	}
-	if tcon&(1<<3) != 0 {
-		mask |= irqBitExt1
-	}
-	if tcon&(1<<7) != 0 {
-		mask |= irqBitTimer1
-	}
-	if c.SFR[SFR_SCON-0x80]&(sconRI|sconTI) != 0 {
-		mask |= irqBitSerial
-	}
-	if c.SFR[SFR_T2CON-0x80]&(t2conTF2|t2conEXF2) != 0 {
-		mask |= irqBitTimer2
-	}
-	if c.SFR[SFR_SCON1-0x80]&(sconRI|sconTI) != 0 {
-		mask |= irqBitSerial1
-	}
-	mask |= uint16(c.SFR[SFR_EXIF-0x80]>>exifFlagShift) << irqExt2Shift
-	if c.SFR[SFR_EICON-0x80]&eiconWDTI != 0 {
-		mask |= irqBitWDTI
-	}
-	return mask
-}
-
-func (c *CPU) advanceTimers(cycles uint32) uint16 {
+func (c *CPU) advanceTimers(cycles uint32, trackEarly bool) uint16 {
 	var ovf uint16
 	tcon := c.SFR[SFR_TCON-0x80]
 	tmod := c.SFR[SFR_TMOD-0x80]
+	ckcon := c.SFR[SFR_CKCON-0x80]
 
 	// A timer counts clk/12 (one tick per three cycles) unless its CKCON TxM bit selects clk/4.
-	c.clk12 += cycles
-	div12 := c.clk12 / cyclesPerClk12
-	c.clk12 %= cyclesPerClk12
-	rate := func(txm byte) uint32 {
-		if c.SFR[SFR_CKCON-0x80]&txm != 0 {
-			return cycles
-		}
-		return div12
+	s := c.clk12 + cycles
+	var div12 uint32
+	if s < cyclesPerClk12 {
+		c.clk12 = s
+	} else if s < 2*cyclesPerClk12 {
+		div12 = 1
+		c.clk12 = s - cyclesPerClk12
+	} else {
+		div12 = s / cyclesPerClk12
+		c.clk12 = s - div12*cyclesPerClk12
 	}
-	ticks := rate(ckconT0M)
+	earlyDiv12 := div12
+	if trackEarly && div12 > 0 && c.clk12 == 0 {
+		earlyDiv12 = div12 - 1
+	}
+
+	ticks0, earlyTicks0 := div12, earlyDiv12
+	if ckcon&ckconT0M != 0 {
+		ticks0, earlyTicks0 = cycles, cycles-1
+	}
 
 	// Timer 0 (TR0 = TCON.4, gated by int0_n when GATE0 = TMOD.3 is set).
 	mode0 := tmod & 0x03
-	if tcon&(1<<4) != 0 && tmod&tmodCounter0 == 0 && (tmod&tmodGate0 == 0 || !c.int0Low) {
-		ovf |= c.clockTimer0(ticks)
-	}
-	if mode0 == 3 && (tcon&(1<<6)) != 0 {
-		// In Timer 0 Mode 3, TH0 always uses the internal clock when TR1 (TCON.6) is set.
-		th0 := uint32(c.SFR[SFR_TH0-0x80]) + ticks
-		if th0 >= 0x100 {
-			c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
-			ovf |= irqBitTimer1
+	if ticks0 > 0 {
+		if tcon&(1<<4) != 0 && tmod&tmodCounter0 == 0 && (tmod&tmodGate0 == 0 || !c.int0Low) {
+			ovf |= c.clockTimer0(ticks0, earlyTicks0, trackEarly)
 		}
-		c.SFR[SFR_TH0-0x80] = byte(th0)
+		if mode0 == 3 && (tcon&(1<<6)) != 0 {
+			// In Timer 0 Mode 3, TH0 always uses the internal clock when TR1 (TCON.6) is set.
+			oldTH0 := uint32(c.SFR[SFR_TH0-0x80])
+			th0 := oldTH0 + ticks0
+			if th0 >= 0x100 {
+				c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
+				if trackEarly && oldTH0+earlyTicks0 >= 0x100 {
+					ovf |= irqBitTimer1
+				}
+			}
+			c.SFR[SFR_TH0-0x80] = byte(th0)
+		}
 	}
 
 	// Timer 1: when Timer 0 is in Mode 3, TH0 borrows TR1 and TF1 while Timer 1 runs freely
 	// in its own TMOD[5:4] mode (halted only when mode1 == 3 or C/T1 == 1) without setting TF1.
-	ticks = rate(ckconT1M)
 	mode1 := (tmod >> 4) & 0x03
 	t1Runs := mode1 != 3 && tmod&tmodCounter1 == 0 && (mode0 == 3 || (tcon&(1<<6) != 0 && (tmod&tmodGate1 == 0 || !c.int1Low)))
 	if t1Runs {
-		ovf |= c.clockTimer1(ticks, mode0 != 3)
+		ticks1, earlyTicks1 := div12, earlyDiv12
+		if ckcon&ckconT1M != 0 {
+			ticks1, earlyTicks1 = cycles, cycles-1
+		}
+		if ticks1 > 0 {
+			ovf |= c.clockTimer1(ticks1, earlyTicks1, mode0 != 3, trackEarly)
+		}
 	}
 
 	// Timer 2 (TR2 = T2CON.2): free-running capture, auto-reload, or baud-rate generation.
 	t2con := c.SFR[SFR_T2CON-0x80]
-	ticks = rate(ckconT2M)
-	baudGen := (t2con & t2conBaudGen) != 0 // counts clk/2, two ticks per cycle, and never sets TF2
-	if baudGen {
-		ticks = 2 * cycles
-	}
 	t2Runs := t2con&t2conTR2 != 0 && t2con&t2conCounter == 0
 	if t2Runs {
-		ovf |= c.clockTimer2(ticks, baudGen)
+		baudGen := (t2con & t2conBaudGen) != 0 // counts clk/2, two ticks per cycle, and never sets TF2
+		ticks2, earlyTicks2 := div12, earlyDiv12
+		if baudGen {
+			ticks2 = 2 * cycles
+		} else if ckcon&ckconT2M != 0 {
+			ticks2, earlyTicks2 = cycles, cycles-1
+		}
+		if ticks2 > 0 {
+			ovf |= c.clockTimer2(ticks2, earlyTicks2, baudGen, trackEarly)
+		}
 	}
 	if c.serial0TXRemaining > 0 {
 		txClockRuns := true
@@ -720,9 +803,11 @@ func (c *CPU) advanceTimers(cycles uint32) uint16 {
 		}
 		if txClockRuns {
 			if uint64(cycles) >= c.serial0TXRemaining {
+				if trackEarly && uint64(cycles-1) >= c.serial0TXRemaining {
+					ovf |= irqBitSerial
+				}
 				c.serial0TXRemaining = 0
 				c.SFR[SFR_SCON-0x80] |= sconTI
-				ovf |= irqBitSerial
 			} else {
 				c.serial0TXRemaining -= uint64(cycles)
 			}
@@ -731,7 +816,7 @@ func (c *CPU) advanceTimers(cycles uint32) uint16 {
 	return ovf
 }
 
-func (c *CPU) clockTimer0(ticks uint32) uint16 {
+func (c *CPU) clockTimer0(ticks, earlyTicks uint32, trackEarly bool) uint16 {
 	if ticks == 0 {
 		return 0
 	}
@@ -743,7 +828,9 @@ func (c *CPU) clockTimer0(ticks uint32) uint16 {
 		val := (th0 << 5) | tl0
 		if val+ticks >= 0x2000 {
 			c.SFR[SFR_TCON-0x80] |= (1 << 5) // TF0
-			ovf |= irqBitTimer0
+			if trackEarly && val+earlyTicks >= 0x2000 {
+				ovf |= irqBitTimer0
+			}
 		}
 		val = (val + ticks) & 0x1FFF
 		c.SFR[SFR_TL0-0x80] = (c.SFR[SFR_TL0-0x80] & 0xE0) | byte(val&0x1F)
@@ -754,32 +841,40 @@ func (c *CPU) clockTimer0(ticks uint32) uint16 {
 		val := (th0 << 8) | tl0
 		if val+ticks >= 0x10000 {
 			c.SFR[SFR_TCON-0x80] |= (1 << 5) // TF0
-			ovf |= irqBitTimer0
+			if trackEarly && val+earlyTicks >= 0x10000 {
+				ovf |= irqBitTimer0
+			}
 		}
 		val = (val + ticks) & 0xFFFF
 		c.SFR[SFR_TL0-0x80] = byte(val)
 		c.SFR[SFR_TH0-0x80] = byte(val >> 8)
 	case 2: // 8-bit auto-reload
-		tl0 := uint32(c.SFR[SFR_TL0-0x80]) + ticks
+		oldTL0 := uint32(c.SFR[SFR_TL0-0x80])
+		tl0 := oldTL0 + ticks
 		if tl0 >= 0x100 {
 			c.SFR[SFR_TCON-0x80] |= (1 << 5) // TF0
-			ovf |= irqBitTimer0
+			if trackEarly && oldTL0+earlyTicks >= 0x100 {
+				ovf |= irqBitTimer0
+			}
 			th0 := uint32(c.SFR[SFR_TH0-0x80])
 			tl0 = th0 + (tl0-0x100)%(0x100-th0) // every overflow in the step reloads, not only the first
 		}
 		c.SFR[SFR_TL0-0x80] = byte(tl0)
 	case 3: // Split timer mode: TL0 is an 8-bit timer controlled by TR0 -> TF0
-		tl0 := uint32(c.SFR[SFR_TL0-0x80]) + ticks
+		oldTL0 := uint32(c.SFR[SFR_TL0-0x80])
+		tl0 := oldTL0 + ticks
 		if tl0 >= 0x100 {
 			c.SFR[SFR_TCON-0x80] |= (1 << 5) // TF0
-			ovf |= irqBitTimer0
+			if trackEarly && oldTL0+earlyTicks >= 0x100 {
+				ovf |= irqBitTimer0
+			}
 		}
 		c.SFR[SFR_TL0-0x80] = byte(tl0)
 	}
 	return ovf
 }
 
-func (c *CPU) clockTimer1(ticks uint32, setsTF1 bool) uint16 {
+func (c *CPU) clockTimer1(ticks, earlyTicks uint32, setsTF1, trackEarly bool) uint16 {
 	if ticks == 0 {
 		return 0
 	}
@@ -791,7 +886,9 @@ func (c *CPU) clockTimer1(ticks uint32, setsTF1 bool) uint16 {
 		val := (th1 << 5) | tl1
 		if val+ticks >= 0x2000 && setsTF1 {
 			c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
-			ovf |= irqBitTimer1
+			if trackEarly && val+earlyTicks >= 0x2000 {
+				ovf |= irqBitTimer1
+			}
 		}
 		val = (val + ticks) & 0x1FFF
 		c.SFR[SFR_TL1-0x80] = (c.SFR[SFR_TL1-0x80] & 0xE0) | byte(val&0x1F)
@@ -802,17 +899,22 @@ func (c *CPU) clockTimer1(ticks uint32, setsTF1 bool) uint16 {
 		val := (th1 << 8) | tl1
 		if val+ticks >= 0x10000 && setsTF1 {
 			c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
-			ovf |= irqBitTimer1
+			if trackEarly && val+earlyTicks >= 0x10000 {
+				ovf |= irqBitTimer1
+			}
 		}
 		val = (val + ticks) & 0xFFFF
 		c.SFR[SFR_TL1-0x80] = byte(val)
 		c.SFR[SFR_TH1-0x80] = byte(val >> 8)
 	case 2: // 8-bit auto-reload
-		tl1 := uint32(c.SFR[SFR_TL1-0x80]) + ticks
+		oldTL1 := uint32(c.SFR[SFR_TL1-0x80])
+		tl1 := oldTL1 + ticks
 		if tl1 >= 0x100 {
 			if setsTF1 {
 				c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
-				ovf |= irqBitTimer1
+				if trackEarly && oldTL1+earlyTicks >= 0x100 {
+					ovf |= irqBitTimer1
+				}
 			}
 			th1 := uint32(c.SFR[SFR_TH1-0x80])
 			tl1 = th1 + (tl1-0x100)%(0x100-th1)
@@ -822,11 +924,21 @@ func (c *CPU) clockTimer1(ticks uint32, setsTF1 bool) uint16 {
 	return ovf
 }
 
-func (c *CPU) clockTimer2(ticks uint32, baudGen bool) uint16 {
+func (c *CPU) clockTimer2(ticks, earlyTicks uint32, baudGen, trackEarly bool) uint16 {
 	if ticks == 0 {
 		return 0
 	}
+	val := (uint32(c.SFR[SFR_TH2-0x80]) << 8) | uint32(c.SFR[SFR_TL2-0x80])
+	if val+ticks < 0x10000 {
+		val += ticks
+		c.SFR[SFR_TL2-0x80] = byte(val)
+		c.SFR[SFR_TH2-0x80] = byte(val >> 8)
+		return 0
+	}
 	var ovf uint16
+	if !baudGen && trackEarly && val+earlyTicks >= 0x10000 {
+		ovf |= irqBitTimer2
+	}
 	t2con := c.SFR[SFR_T2CON-0x80]
 	// In capture mode RCAP2 is a latch; overflow wraps to zero.
 	// Baud generation forces auto-reload regardless of CP/RL2.
@@ -834,7 +946,6 @@ func (c *CPU) clockTimer2(ticks uint32, baudGen bool) uint16 {
 	if baudGen || t2con&t2conCapture == 0 {
 		reload = (uint32(c.SFR[SFR_RCAP2H-0x80]) << 8) | uint32(c.SFR[SFR_RCAP2L-0x80])
 	}
-	val := (uint32(c.SFR[SFR_TH2-0x80]) << 8) | uint32(c.SFR[SFR_TL2-0x80])
 	remaining := ticks
 	for remaining > 0 {
 		room := 0x10000 - val
@@ -844,7 +955,6 @@ func (c *CPU) clockTimer2(ticks uint32, baudGen bool) uint16 {
 		} else {
 			if !baudGen {
 				c.SFR[SFR_T2CON-0x80] |= t2conTF2
-				ovf |= irqBitTimer2
 			}
 			remaining -= room
 			val = reload
@@ -856,7 +966,7 @@ func (c *CPU) clockTimer2(ticks uint32, baudGen bool) uint16 {
 }
 
 func (c *CPU) checkInterrupts() {
-	c.checkInterruptsMask(c.pendingIRQMask())
+	c.checkInterruptsMask(c.pendingIRQMaskFor(0x1FFF))
 }
 
 func (c *CPU) checkInterruptsMask(detected uint16) {
@@ -952,10 +1062,12 @@ func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, detected uint16, highP
 		eip = ^eip
 	}
 	ext := c.SFR[SFR_EIE-0x80] & eip & (c.SFR[SFR_EXIF-0x80] >> exifFlagShift) & byte(detected>>irqExt2Shift)
-	for n := range uint16(extInterrupts) {
-		if (ext>>n)&1 != 0 {
-			c.dispatchISR(VecExt2+extVectorStep*n, prioBit)
-			return true
+	if ext != 0 {
+		for n := range uint16(extInterrupts) {
+			if (ext>>n)&1 != 0 {
+				c.dispatchISR(VecExt2+extVectorStep*n, prioBit)
+				return true
+			}
 		}
 	}
 	// 12: WDTI (EIE.4, EICON.3 WDTI, priority EIP.4); software clears EICON.3.
@@ -972,5 +1084,5 @@ func (c *CPU) dispatchISR(vec uint16, prioBit byte) {
 	c.PushPC()
 	c.PC = vec
 	c.Cycles += vectorCycles
-	c.advanceTimers(vectorCycles)
+	c.advanceTimers(vectorCycles, false)
 }

@@ -208,17 +208,21 @@ func (m *Machine) StepBatch(n int) {
 	if m.strictUnsupportedHit() {
 		return
 	}
+	cpu := m.CPU
+	uart := m.UART
+	fab := m.Fabric
+	strict := m.strictUnsupported
 	for range n {
-		m.UART.PumpRX(m.CPU)
-		m.Fabric.PumpIRQ(m.CPU)
-		dt := uint64(m.CPU.Step())
-		if m.strictUnsupportedHit() {
+		uart.PumpRX(cpu)
+		fab.PumpIRQ(cpu)
+		dt := uint64(cpu.Step())
+		if strict && m.strictUnsupportedHit() {
 			return
 		}
-		if cps := m.Fabric.CyclesPerSecond(); cps > 0 {
+		if cps := fab.CyclesPerSecond(); cps > 0 {
 			if cps != m.secRate {
 				if m.secRate > 0 {
-					m.advanceEmulatedTimeLocked(m.CPU.Cycles - dt)
+					m.advanceEmulatedTimeLocked(cpu.Cycles - dt)
 					m.rescaleEmulatedTimeRemLocked(m.secRate, cps)
 					if m.secCycleAccum > 0 {
 						hi, lo := bits.Mul64(m.secCycleAccum, cps)
@@ -230,8 +234,8 @@ func (m *Machine) StepBatch(n int) {
 			m.secCycleAccum += dt
 			for m.secCycleAccum >= cps {
 				m.secCycleAccum -= cps
-				m.routeEgressLocked(m.Fabric.SecondTick())
-				if m.strictUnsupportedHit() {
+				m.routeEgressLocked(fab.SecondTick())
+				if strict && m.strictUnsupportedHit() {
 					return
 				}
 			}
