@@ -53,12 +53,21 @@ func InstructionLen(op byte) int {
 func (c *CPU) Step() uint32 {
 	before := c.Cycles
 	c.irqInhibit = false
-	if (c.SFR[SFR_PCON-0x80] & 0x01) != 0 {
-		// 8051 Idle Mode: CPU core halted until an enabled interrupt clears PCON.0; timers keep running.
+	pcon := c.SFR[SFR_PCON-0x80]
+	if (pcon & pconStop) != 0 {
+		// DW8051 Stop Mode (PCON.1): CPU core and on-chip timers remain halted until Reset().
+		// Advance CPU.Cycles by 1 so cycle-bounded callers (StepBatch, -max-cycles, pacing) remain monotonic.
 		c.Cycles++
-		c.StepTimersAndInterrupts(1)
+		return 1
+	}
+	if (pcon & pconIdle) != 0 {
+		// DW8051 Idle Mode (PCON.0): CPU core halted until an enabled interrupt clears PCON.0; timers keep running.
+		preFlags := c.pendingIRQMask()
+		c.Cycles++
+		c.stepTimersAndInterrupts(1, preFlags)
 		return uint32(c.Cycles - before)
 	}
+	preFlags := c.pendingIRQMask()
 	op := c.fetch8()
 	cyc := uint32(dwCycles[op])
 	if cyc == 0 { // MOVX
@@ -463,7 +472,7 @@ func (c *CPU) Step() uint32 {
 	}
 
 	c.Cycles += uint64(cyc)
-	c.StepTimersAndInterrupts(cyc)
+	c.stepTimersAndInterrupts(cyc, preFlags)
 	return uint32(c.Cycles - before) // includes the vectoring LCALL when an interrupt was taken
 }
 
