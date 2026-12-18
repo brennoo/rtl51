@@ -608,21 +608,30 @@ func TestRTL8367SSiliconDefaultsIPMCAndLUT(t *testing.T) {
 }
 
 func TestMirroringSwitchMACAndRTCT(t *testing.T) {
-	a := NewASIC(ChipIDRTL8367C)
+	baseMAC := [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
+	fab, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8367C), SwitchMAC: baseMAC}, fabric.Callbacks{})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	a, sw := fab.ASIC, fab.Switch
 	a.SetPortAttached(0, true)
 	a.SetPortAttached(1, true)
 	a.SetPortAttached(4, true)
-	sw := NewSwitch(a)
 
-	// 1. SwitchMAC sync via 0x1209..0x120B + CPU-bound mirror exclusion.
+	// 1. SwitchMAC sync via 0x1209..0x120B (visible immediately before Ingress and cleared on Reset)
+	//    + CPU-bound mirror exclusion.
+	regMAC := [6]byte{0x06, 0x83, 0x67, 0x10, 0x5E, 0x05}
 	a.WriteReg16(regmap.RTL8367RegSwitchMAC0, 0x5E05)
 	a.WriteReg16(regmap.RTL8367RegSwitchMAC1, 0x6710)
 	a.WriteReg16(regmap.RTL8367RegSwitchMAC2, 0x0683)
+	if got := fab.SwitchMAC(); got != regMAC {
+		t.Fatalf("Fabric.SwitchMAC() before Ingress = %x, want %x", got, regMAC)
+	}
 	a.WriteReg16(regmap.RTL8367RegMirrorSrcMask, 1<<0)
 	a.WriteReg16(regmap.RTL8367RegMirrorCtrl, (4<<4)|0x0200) // RX mirror port 0 -> port 4
 
 	cpuFrame := make([]byte, 64)
-	copy(cpuFrame[0:6], []byte{0x06, 0x83, 0x67, 0x10, 0x5E, 0x05})
+	copy(cpuFrame[0:6], regMAC[:])
 	copy(cpuFrame[6:12], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01})
 	cpuFrame[12], cpuFrame[13] = 0x08, 0x00
 	out := sw.Ingress(0, cpuFrame)
@@ -630,7 +639,8 @@ func TestMirroringSwitchMACAndRTCT(t *testing.T) {
 		t.Fatalf("CPU-bound frame should trap to CPU without mirror, got %+v", out)
 	}
 
-	// 2. Port-to-port RX mirror: port 0 -> port 1 mirrors to port 4.
+	// 2. Port-to-port RX mirror: port 0 -> port 1 mirrors to port 4 without double-counting TX MIB;
+	//    detached mirror destination suppresses mirroring; dropped ingress frames are not mirrored.
 	learnP1 := make([]byte, 64)
 	copy(learnP1[0:6], []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF})
 	copy(learnP1[6:12], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x11})
@@ -641,6 +651,7 @@ func TestMirroringSwitchMACAndRTCT(t *testing.T) {
 	copy(p2p[0:6], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x11})
 	copy(p2p[6:12], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01})
 	p2p[12], p2p[13] = 0x08, 0x00
+	txBefore := a.ReadMIB32(4, 82)
 	out = sw.Ingress(0, p2p)
 	var hitP1, hitMirror bool
 	for _, eg := range out {
@@ -654,8 +665,32 @@ func TestMirroringSwitchMACAndRTCT(t *testing.T) {
 	if !hitP1 || !hitMirror {
 		t.Fatalf("RX mirror: expected forward to port 1 + mirror to port 4, got %+v", out)
 	}
+	if got := a.ReadMIB32(4, 82); got != txBefore {
+		t.Fatalf("appendMirror should not directly increment dstPort TX MIB (got %d, want %d)", got, txBefore)
+	}
 
-	// 3. Port-to-port TX mirror: monitor TX on port 1 -> mirror to port 4.
+	// Detached mirror destination must not receive mirrored frames.
+	a.SetPortAttached(4, false)
+	out = sw.Ingress(0, p2p)
+	for _, eg := range out {
+		if eg.Port == 4 {
+			t.Fatalf("detached mirror destination port 4 should not receive mirrored frame, got %+v", out)
+		}
+	}
+	a.SetPortAttached(4, true)
+
+	// STP-blocked ingress drops must not mirror and must increment dot1dTpPortInDiscards.
+	discBefore := a.ReadMIB32(0, 80)
+	a.WriteReg16(RegMSTI0Ctrl0, 0xFFFD) // port 0 = Blocking (1)
+	if out = sw.Ingress(0, p2p); len(out) != 0 {
+		t.Fatalf("STP-blocked frame should drop without mirror, got %+v", out)
+	}
+	if got := a.ReadMIB32(0, 80); got != discBefore+1 {
+		t.Fatalf("STP-blocked frame did not increment InDiscards: got %d, want %d", got, discBefore+1)
+	}
+	a.WriteReg16(RegMSTI0Ctrl0, 0xFFFF)
+
+	// 3. Port-to-port and CPUTX TX mirror: monitor TX on port 1 -> mirror to port 4.
 	a.WriteReg16(regmap.RTL8367RegMirrorSrcMask, 1<<1)
 	a.WriteReg16(regmap.RTL8367RegMirrorCtrl, (4<<4)|0x0400) // TX mirror port 1 -> port 4
 	out = sw.Ingress(0, p2p)
@@ -671,8 +706,21 @@ func TestMirroringSwitchMACAndRTCT(t *testing.T) {
 	if !hitP1 || !hitMirror {
 		t.Fatalf("TX mirror: expected forward to port 1 + mirror to port 4, got %+v", out)
 	}
+	out = sw.CPUTX(p2p, soc.CPUTag{PortMask: 1 << 1, Allow: false}, true)
+	hitP1, hitMirror = false, false
+	for _, eg := range out {
+		if eg.Port == 1 {
+			hitP1 = true
+		}
+		if eg.Port == 4 {
+			hitMirror = true
+		}
+	}
+	if !hitP1 || !hitMirror {
+		t.Fatalf("CPUTX TX mirror: expected port 1 + mirror port 4, got %+v", out)
+	}
 
-	// 4. Hardware GPHY RTCT cable test: attached port 0 = OK (0x60/0), detached port 2 = Open (0x48/0x21).
+	// 4. Hardware GPHY RTCT cable test + SRAM write/readback via 0xA436/0xA438.
 	a.writePHYOCP(0, OCPRTCTCtrl, 0x00F1)
 	if a.readPHYOCP(0, OCPRTCTCtrl)&0x8000 == 0 {
 		t.Fatalf("RTCT_CTRL done bit 15 not set on port 0")
@@ -687,6 +735,11 @@ func TestMirroringSwitchMACAndRTCT(t *testing.T) {
 			t.Fatalf("attached port 0 pair %d len = 0x%04X, want 0x0000", pair, ln)
 		}
 	}
+	a.writePHYOCP(0, OCPRTCTSRAMAddr, 0x809A)
+	a.writePHYOCP(0, OCPRTCTSRAMData, 0x8911)
+	if got := a.readPHYOCP(0, OCPRTCTSRAMData); got != 0x8911 {
+		t.Fatalf("PHY SRAM write/readback at 0x809A = 0x%04X, want 0x8911", got)
+	}
 	a.writePHYOCP(2, OCPRTCTCtrl, 0x00F1)
 	a.writePHYOCP(2, OCPRTCTSRAMAddr, 0x802A)
 	if st := a.readPHYOCP(2, OCPRTCTSRAMData); st != 0x0048 {
@@ -695,5 +748,11 @@ func TestMirroringSwitchMACAndRTCT(t *testing.T) {
 	a.writePHYOCP(2, OCPRTCTSRAMAddr, 0x802C)
 	if ln := a.readPHYOCP(2, OCPRTCTSRAMData); ln != 0x0021 {
 		t.Fatalf("detached port 2 pair A len = 0x%04X, want 0x0021", ln)
+	}
+
+	// 5. Reset clears SWITCH_MAC0..2 so Fabric.SwitchMAC() reverts to configured baseMAC.
+	fab.Reset()
+	if got := fab.SwitchMAC(); got != baseMAC {
+		t.Fatalf("Fabric.SwitchMAC() after Reset = %x, want %x", got, baseMAC)
 	}
 }

@@ -130,7 +130,7 @@ func (f *Fabric) InjectCPURX(frame []byte, srcPort uint8) bool {
 
 // SwitchMAC returns the switch's own MAC address.
 func (f *Fabric) SwitchMAC() [6]byte {
-	return f.Switch.MAC
+	return f.Switch.SwitchMAC()
 }
 
 // SetSwitchMAC updates the switch's own MAC address.

@@ -204,6 +204,9 @@ func (a *ASIC) writePHYOCP(phy uint8, ocpAddr, val uint16) {
 		} else {
 			a.PHYOCP[statusKey] &^= OCPPatchReadyBit
 		}
+	case OCPRTCTSRAMData:
+		sramAddr := a.PHYOCP[(uint32(phy)<<16)|uint32(OCPRTCTSRAMAddr)]
+		a.PHYRTCTSRAM[(uint32(phy)<<16)|uint32(sramAddr)] = val
 	case OCPRTCTCtrl:
 		if val&0x0001 != 0 {
 			// Hardware RTCT: mark done (bit 15) and populate 4 pair status/length words at 0x802A/0x802C.

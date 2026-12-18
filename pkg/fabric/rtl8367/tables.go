@@ -50,8 +50,19 @@ func (s *Switch) AgeTick() {
 	}
 }
 
+// SwitchMAC returns the active switch MAC: the value programmed in SWITCH_MAC0..2
+// (0x1209..0x120B) when non-zero, falling back to the configured s.MAC.
+func (s *Switch) SwitchMAC() [6]byte {
+	if s.asic != nil {
+		if mac, ok := s.asic.SwitchMAC(); ok {
+			return mac
+		}
+	}
+	return s.MAC
+}
+
 func (s *Switch) learn(srcPort uint8, sa [6]byte, vid uint16, fid uint8, ivl bool) (allow, trap bool, reason string) {
-	if !fabric.IsLearnableSourceMAC(sa, s.MAC) {
+	if !fabric.IsLearnableSourceMAC(sa, s.SwitchMAC()) {
 		return true, false, ""
 	}
 	a := s.asic
@@ -166,15 +177,12 @@ func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 		s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionDrop, "rldp-probe", "", 0, nil)
 		return nil
 	}
-	if mac, ok := s.asic.SwitchMAC(); ok {
-		s.MAC = mac
-	}
 	out := s.ingressForward(srcPort, raw, &f)
-	out = s.appendMirror(srcPort, raw, out)
 	if len(out) == 0 {
 		s.asic.CountInDiscard(srcPort)
+		return nil
 	}
-	return out
+	return s.appendMirror(srcPort, raw, out)
 }
 
 func (s *Switch) appendMirror(srcPort uint8, raw []byte, out []soc.Egress) []soc.Egress {
@@ -182,7 +190,9 @@ func (s *Switch) appendMirror(srcPort uint8, raw []byte, out []soc.Egress) []soc
 	if (rxMask | txMask) == 0 {
 		return out
 	}
-	if !s.asic.isValidFrontPort(dstPort) || (s.asic.AdminEnabledMask()>>dstPort)&1 == 0 {
+	if !s.asic.isValidFrontPort(dstPort) ||
+		(s.asic.AdminEnabledMask()>>dstPort)&1 == 0 ||
+		(s.asic.AttachedFrontMask()>>dstPort)&1 == 0 {
 		return out
 	}
 	// Physical RTL8367S silicon does not mirror frames trapped or destined solely to the CPU port.
@@ -206,7 +216,6 @@ func (s *Switch) appendMirror(srcPort uint8, raw []byte, out []soc.Egress) []soc
 			return out
 		}
 	}
-	s.asic.CountTX(dstPort, raw)
 	return append(out, soc.Egress{Port: dstPort, SrcPort: srcPort, Frame: bytes.Clone(raw)})
 }
 
@@ -305,7 +314,7 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 	if rma.matched && rma.action == fabric.RMAForwardNoCPU {
 		cpuAllowed = false
 	}
-	if s.MAC != ([6]byte{}) && bytes.Equal(da[:], s.MAC[:]) {
+	if swMAC := s.SwitchMAC(); swMAC != ([6]byte{}) && bytes.Equal(da[:], swMAC[:]) {
 		if !cpuAllowed {
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "filtered", "", 0, nil)
 			return nil
@@ -542,8 +551,9 @@ func (s *Switch) CPUTX(raw []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 	out := s.cpuTXForward(raw, &f, tag, hasTag)
 	if len(out) == 0 {
 		s.asic.CountInDiscard(s.cpuPort)
+		return nil
 	}
-	return out
+	return s.appendMirror(s.cpuPort, raw, out)
 }
 
 func (s *Switch) cpuTXForward(raw []byte, f *fabric.Frame, tag soc.CPUTag, hasTag bool) []soc.Egress {
