@@ -67,6 +67,7 @@ type inspectDocument struct {
 	WebDumbMode     string                  `json:"web_dumb_mode,omitempty"`
 	Factory         *firmware.FactoryInfo   `json:"factory,omitzero"`
 	SignCheck       *firmware.SignCheckInfo `json:"signcheck,omitzero"`
+	Warnings        []string                `json:"warnings,omitempty"`
 	Header          *inspectHeaderJSON      `json:"header,omitzero"`
 	ChipSpec        *inspectChipSpecJSON    `json:"chip_spec,omitzero"`
 }
@@ -86,6 +87,7 @@ func buildInspectDocument(info firmware.ImageInfo) inspectDocument {
 		Board:           info.BoardName,
 		Factory:         info.Factory,
 		SignCheck:       info.SignCheck,
+		Warnings:        info.Warnings,
 	}
 	if info.OTPAlgo != firmware.OTPAlgoNone {
 		doc.OTPAlgo = info.OTPAlgo.String()
@@ -184,6 +186,21 @@ func writeInspectText(w io.Writer, info firmware.ImageInfo) {
 	}
 	if info.SignCheck != nil {
 		fmt.Fprintf(w, "SignCheck:         %s (%d RSA-1024 key blob(s))\n", info.SignCheck.Status, info.SignCheck.PublicKeyBlobs)
+		if len(info.SignCheck.PublicKeyOffsets) > 0 {
+			offs := make([]string, len(info.SignCheck.PublicKeyOffsets))
+			for i, off := range info.SignCheck.PublicKeyOffsets {
+				offs[i] = fmt.Sprintf("0x%06X", off)
+			}
+			fmt.Fprintf(w, "SignCheck Keys:    %s\n", strings.Join(offs, ", "))
+		}
+		if info.SignCheck.PatchedOnBoot {
+			fmt.Fprintf(w, "Patched on Boot:   yes (in-memory only; input file unchanged)\n")
+		} else if info.SignCheck.PublicKeyBlobs > 0 {
+			fmt.Fprintf(w, "Patched on Boot:   no\n")
+		}
+	}
+	for _, warn := range info.Warnings {
+		fmt.Fprintf(w, "Warning:           %s\n", warn)
 	}
 	fmt.Fprintf(w, "Serial Baudrate:   %d 8N1\n", info.SerialBaud)
 	if info.SerialPassword != "" {

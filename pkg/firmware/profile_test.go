@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"net"
 	"slices"
 	"strings"
@@ -23,11 +24,21 @@ func TestAssembleFullFlashPureNoVendorNVRAM(t *testing.T) {
 	if got := binary.LittleEndian.Uint16(full[0:2]); got != 0x4000 {
 		t.Fatalf("full[0:2] LE = 0x%04X, want 0x4000", got)
 	}
-	for _, vec := range []byte{0x00, 0x03, 0x0B, 0x13, 0x1B, 0x23, 0x2B} {
+	stubs := []byte{0x00, 0x03, 0x0B, 0x13, 0x1B, 0x23, 0x2B, 0x43, 0x4B, 0x53, 0x5B}
+	stubBytes := make(map[int]bool, len(stubs)*3)
+	for _, vec := range stubs {
 		off := 2 + int(vec)
 		want := []byte{0x02, 0x10, vec}
 		if !bytes.Equal(full[off:off+3], want) {
 			t.Fatalf("vector 0x%02X stub = %x, want %x", vec, full[off:off+3], want)
+		}
+		stubBytes[off] = true
+		stubBytes[off+1] = true
+		stubBytes[off+2] = true
+	}
+	for off := 2; off < FullPayloadBlock1Offset; off++ {
+		if !stubBytes[off] && full[off] != 0xFF {
+			t.Fatalf("unexpected non-0xFF byte 0x%02X in bootloader region at flash offset 0x%04X", full[off], off)
 		}
 	}
 	if !bytes.Equal(full[FullPayloadBlock1Offset:FullPayloadBlock1Offset+PayloadBlock1Length],
@@ -282,6 +293,7 @@ func TestProvisionFlash(t *testing.T) {
 		{name: "rtlplayground_with_otp", info: ImageInfo{Profile: ProfileRTLPlayground, OTPAlgo: OTPAlgoV1_1}, wantUID: DefaultUIDV1, algo: OTPAlgoV1_1},
 		{name: "oem_v1_2", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV1_2}, wantUID: DefaultUIDV1, algo: OTPAlgoV1_2},
 		{name: "oem_v2_1", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV2_1}, wantUID: DefaultUIDV2, algo: OTPAlgoV2_1, hexOTP: true},
+		{name: "oem_v2_2", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV2_2}, wantUID: DefaultUIDV2, algo: OTPAlgoV2_2, hexOTP: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte{0x00, 0x40, 0x80, 0xFE}
@@ -311,6 +323,9 @@ func TestProvisionFlash(t *testing.T) {
 			}
 			if img.OTP != wantOTP {
 				t.Fatalf("OTP mismatch: got %x want %x", img.OTP[:80], wantOTP[:80])
+			}
+			if len(img.Patches) != 0 {
+				t.Fatalf("unexpected pre-boot patches for %s: %v", tc.name, img.Patches)
 			}
 		})
 	}
@@ -376,5 +391,46 @@ func TestOverrideMACAndReadLiveIP(t *testing.T) {
 	}
 	if _, _, ok := ReadLiveIP(ImageInfo{Profile: ProfileRTLPlayground}, xdata, patched); ok {
 		t.Fatal("ReadLiveIP returned true on ProfileRTLPlayground")
+	}
+}
+
+func TestFlashImageApplyPatchBounds(t *testing.T) {
+	img := FlashImage{Data: []byte{0x10, 0x20, 0x30, 0x40}}
+
+	for _, tc := range []struct {
+		name   string
+		offset int
+		repl   []byte
+	}{
+		{name: "negative_offset", offset: -1, repl: []byte{0xAA}},
+		{name: "offset_past_end", offset: 5, repl: nil},
+		{name: "replacement_past_end", offset: 3, repl: []byte{0xAA, 0xBB}},
+		{name: "overflow_offset", offset: math.MaxInt, repl: []byte{0xAA}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := img.applyPatch(tc.offset, tc.repl, FlashPatchRuntimeChecksum, "bad")
+			if err == nil || !strings.Contains(err.Error(), "out of bounds") {
+				t.Fatalf("applyPatch(%d, len=%d) err = %v, want out of bounds", tc.offset, len(tc.repl), err)
+			}
+		})
+	}
+	if len(img.Patches) != 0 {
+		t.Fatalf("failed applyPatch calls appended patches: %+v", img.Patches)
+	}
+
+	// Identical bytes are a no-op without recording a patch.
+	if err := img.applyPatch(1, []byte{0x20, 0x30}, FlashPatchSignCheckSignature, "noop"); err != nil {
+		t.Fatalf("applyPatch(noop): %v", err)
+	}
+	if len(img.Patches) != 0 {
+		t.Fatalf("expected 0 patches on identical slice, got %+v", img.Patches)
+	}
+
+	// Modified bytes update Data and append a structured FlashPatch.
+	if err := img.applyPatch(1, []byte{0x99, 0x88}, FlashPatchSignCheckSignature, "updated"); err != nil {
+		t.Fatalf("applyPatch(updated): %v", err)
+	}
+	if !bytes.Equal(img.Data, []byte{0x10, 0x99, 0x88, 0x40}) || len(img.Patches) != 1 || img.Patches[0].String() != "updated" {
+		t.Fatalf("unexpected state after valid applyPatch: Data=%x Patches=%+v", img.Data, img.Patches)
 	}
 }

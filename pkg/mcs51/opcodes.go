@@ -23,6 +23,32 @@ var dwCycles = [256]uint8{
 	/* Fx */ 0, 3, 0, 0, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
 }
 
+// instBytes is the encoded byte length (1, 2, or 3) of each 8051 opcode.
+var instBytes = [256]uint8{
+	//       0  1  2  3  4  5  6  7  8  9  A  B  C  D  E  F
+	/* 0x */ 1, 2, 3, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	/* 1x */ 3, 2, 3, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	/* 2x */ 3, 2, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	/* 3x */ 3, 2, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	/* 4x */ 2, 2, 2, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	/* 5x */ 2, 2, 2, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	/* 6x */ 2, 2, 2, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	/* 7x */ 2, 2, 2, 1, 2, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	/* 8x */ 2, 2, 2, 1, 1, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	/* 9x */ 3, 2, 2, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	/* Ax */ 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	/* Bx */ 2, 2, 2, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+	/* Cx */ 2, 2, 2, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	/* Dx */ 2, 2, 2, 1, 1, 3, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2,
+	/* Ex */ 1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	/* Fx */ 1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+}
+
+// InstructionLen returns the byte length (1..3) of the 8051 instruction starting with opcode op.
+func InstructionLen(op byte) int {
+	return int(instBytes[op])
+}
+
 // Step executes a single 8051 instruction at c.PC, updates flags/registers, and advances timers/interrupts.
 func (c *CPU) Step() uint32 {
 	before := c.Cycles

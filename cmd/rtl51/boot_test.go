@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -481,4 +482,124 @@ func TestBuildObservabilityFlags(t *testing.T) {
 	if _, _, _, err := buildObservability(obsOptions{traceJSON: true}, &errBuf); err == nil || !strings.Contains(err.Error(), "-trace-json") {
 		t.Fatalf("expected -trace-json without trace category to fail, got %v", err)
 	}
+}
+
+func TestBootEmulatorTPLinkPatchNoticeAndWriteFlashWarning(t *testing.T) {
+	// Construct a valid synthetic TP-Link update image embedding a donor RSA-1024 Microsoft PUBLICKEYBLOB.
+	var rawBlob [148]byte
+	copy(rawBlob[0:8], []byte{0x06, 0x02, 0x00, 0x00, 0x00, 0xA4, 0x00, 0x00})
+	binary.LittleEndian.PutUint32(rawBlob[8:12], 0x31415352) // "RSA1"
+	binary.LittleEndian.PutUint32(rawBlob[12:16], 1024)
+	binary.LittleEndian.PutUint32(rawBlob[16:20], 65537)
+	rawBlob[20] = 0x01  // odd LSB
+	rawBlob[147] = 0x81 // 1024-bit MSB >= 0x80
+	var b64Blob [200]byte
+	base64.StdEncoding.Encode(b64Blob[:], rawBlob[:])
+
+	total := firmware.UpdatePayloadBlock3Offset + firmware.HeaderLength + 0x200
+	upd := bytes.Repeat([]byte{0xFF}, total)
+	copy(upd[firmware.UpdatePayloadBlock1Offset:], []byte{0x80, 0xFE}) // SJMP $ at CODE 0x1000
+	copy(upd[firmware.UpdatePayloadBlock3Offset+firmware.HeaderLength+0x20:], b64Blob[:])
+	hdr := firmware.RuntimeHeader{
+		Magic:    0x12341085,
+		Length:   uint32(total - firmware.HeaderLength),
+		Reserved: 0x332255FF,
+	}.Encode()
+	copy(upd[:firmware.HeaderLength], hdr[:])
+	copy(upd[firmware.UpdatePayloadBlock3Offset:], hdr[:])
+	sealed, _, err := firmware.UpdateChecksum(upd)
+	if err != nil {
+		t.Fatalf("UpdateChecksum: %v", err)
+	}
+	info, err := firmware.Inspect(sealed, "synthetic-tplink-up.bin")
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+
+	m, err := machine.New(sealed, info, machine.Options{})
+	if err != nil {
+		t.Fatalf("machine.New: %v", err)
+	}
+	if len(m.FlashPatches) != 3 {
+		t.Fatalf("m.FlashPatches = %v, want 3 entries", m.FlashPatches)
+	}
+
+	outPath := filepath.Join(t.TempDir(), "persisted.bin")
+	var errBuf bytes.Buffer
+	if err := bootEmulator(m, bootOptions{
+		info:           m.Info,
+		writeFlashPath: outPath,
+		maxCycles:      500,
+		errOut:         &errBuf,
+	}); err != nil {
+		t.Fatalf("bootEmulator: %v", err)
+	}
+
+	stderr := errBuf.String()
+	for _, want := range []string{
+		"[rtl51] Notice: applied 3 in-memory pre-boot flash patch(es) (input file is unchanged):",
+		"PUBLICKEYBLOB",
+		"0x1FC026..0x1FC0A5",
+		"runtime header checksum",
+		"[rtl51] Persisted flash image to " + outPath,
+		"[rtl51] WARNING: " + outPath + " contains emulator-injected pre-boot flash modifications",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, stderr)
+		}
+	}
+
+	// Re-booting from the persisted flash image (which already carries a valid emulator SignCheck signature)
+	// must apply zero new pre-boot patches and emit neither the notice nor the modification warning.
+	savedRaw, savedInfo, err := firmware.LoadReadOnly(outPath)
+	if err != nil {
+		t.Fatalf("LoadReadOnly(persisted): %v", err)
+	}
+	mSaved, err := machine.New(savedRaw, savedInfo, machine.Options{})
+	if err != nil {
+		t.Fatalf("machine.New(persisted): %v", err)
+	}
+	if len(mSaved.FlashPatches) != 0 {
+		t.Fatalf("expected zero FlashPatches on re-booted persisted image, got %v", mSaved.FlashPatches)
+	}
+	outPath2 := filepath.Join(t.TempDir(), "persisted2.bin")
+	var errBuf2 bytes.Buffer
+	if err := bootEmulator(mSaved, bootOptions{
+		info:           mSaved.Info,
+		writeFlashPath: outPath2,
+		maxCycles:      500,
+		errOut:         &errBuf2,
+	}); err != nil {
+		t.Fatalf("bootEmulator(persisted): %v", err)
+	}
+	stderr2 := errBuf2.String()
+	if strings.Contains(stderr2, "pre-boot flash") || strings.Contains(stderr2, "WARNING:") {
+		t.Fatalf("unexpected patch notice/warning on unpatched boot:\n%s", stderr2)
+	}
+
+	// Any non-*machine.Machine soc.SoC implementation also surfaces PreBootPatches() via the interface.
+	wrapped := nonMachineSoC{SoC: mSaved, patches: []string{"synthetic interface patch"}}
+	outPath3 := filepath.Join(t.TempDir(), "persisted3.bin")
+	var errBuf3 bytes.Buffer
+	if err := bootEmulator(wrapped, bootOptions{
+		info:           mSaved.Info,
+		writeFlashPath: outPath3,
+		maxCycles:      1000,
+		errOut:         &errBuf3,
+	}); err != nil {
+		t.Fatalf("bootEmulator(nonMachineSoC): %v", err)
+	}
+	if !strings.Contains(errBuf3.String(), "synthetic interface patch") ||
+		!strings.Contains(errBuf3.String(), "WARNING: "+outPath3) {
+		t.Fatalf("non-Machine SoC PreBootPatches did not surface:\n%s", errBuf3.String())
+	}
+}
+
+type nonMachineSoC struct {
+	soc.SoC
+	patches []string
+}
+
+func (s nonMachineSoC) PreBootPatches() []string {
+	return s.patches
 }

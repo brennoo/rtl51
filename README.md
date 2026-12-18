@@ -4,7 +4,7 @@
 
 Many inexpensive managed and unmanaged switches (HRUI, Horaco, Hasivo, Sirivision, NICGIGA, TP-Link Easy Smart, and similar OEM boxes) are built around Realtek **RTL8372 / RTL8372N / RTL8373** or **RTL8367C / RTL8370B** switch ASICs controlled by an on-die **8051** microcontroller.
 
-**`rtl51`** emulates the CPU, flash, and L2 switching fabric in pure Go so you can boot unmodified `.bin` firmware on your laptop — Web UI, serial CLI, virtual cabling, and Wireshark capture included. No root, no TAP devices, no hardware required.
+**`rtl51`** emulates the CPU, flash, and L2 switching fabric in pure Go so you can boot vendor and open-source `.bin` firmware on your laptop — Web UI, serial CLI, virtual cabling, and Wireshark capture included. RTL837x images run unmodified (with SPI OTP provisioned out-of-band); TP-Link Easy Smart images are re-signed in memory at boot with an emulator RSA-1024 `SignCheck` key when their UID signature does not already match. No root, no TAP devices, no hardware required.
 
 ![rtl51 booting firmware and serving the switch Web UI](demo.gif)
 
@@ -47,7 +47,7 @@ go install github.com/brennoo/rtl51/cmd/rtl51@latest
 Once booted:
 - **Serial console** is attached to `stdin`/`stdout` (`Ctrl+C` to exit; vendor CLI password shown by `rtl51 inspect`).
 - **Web UI** is forwarded to `http://127.0.0.1:8080` (vendor default credentials: `admin` / `admin`; `RTLPlayground` has no login).
-- **Read-only by default**: input images are never modified; pass `-write-flash out.bin` to persist NVRAM/config changes on exit.
+- **Read-only on disk by default**: input files are never modified; pass `-write-flash out.bin` to persist NVRAM/config changes on exit (when pre-boot in-memory patches such as TP-Link `SignCheck` re-signing were applied, `boot` logs a notice and flags the `-write-flash` output as modified).
 
 ## CLI & Lab Recipes
 

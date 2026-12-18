@@ -10,11 +10,11 @@ import (
 	"github.com/brennoo/rtl51/internal/testfw"
 )
 
-// referenceExpandUpdateOEM freezes the exact pre-refactor 2 MB expansion layout for OEM update images.
+// referenceExpandUpdateOEM freezes the expected 2 MB expansion layout for OEM update images.
 func referenceExpandUpdateOEM(update []byte) ([]byte, error) {
 	full := bytes.Repeat([]byte{0xFF}, 0x200000)
 	binary.LittleEndian.PutUint16(full[0:2], 0x4000)
-	for _, vec := range []byte{0x00, 0x03, 0x0B, 0x13, 0x1B, 0x23, 0x2B} {
+	for _, vec := range []byte{0x00, 0x03, 0x0B, 0x13, 0x1B, 0x23, 0x2B, 0x43, 0x4B, 0x53, 0x5B} {
 		off := 2 + int(vec)
 		full[off] = 0x02
 		full[off+1] = 0x10

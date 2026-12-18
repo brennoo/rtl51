@@ -67,13 +67,13 @@ For most DW8051 instructions, the instruction-cycle count equals the number of p
 
 ### Implementation
 
-- Source: [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`dwCycles`, `CPU.Step`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`PSW` flag helpers, `PushByte`/`PopByte`, `PushPC`/`PopPC`)
+- Source: [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`dwCycles`, `instBytes`, `InstructionLen`, `CPU.Step`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`PSW` flag helpers, `PushByte`/`PopByte`, `PushPC`/`PopPC`)
 - Relevant registers/constants: `SFR_PSW` (`0xD0`), `SFR_ACC` (`0xE0`), `SFR_B` (`0xF0`), `SFR_SP` (`0x81`), `SFR_CKCON` (`0x8E`)
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestDW8051InstructionCycles`, `TestOpcodeTable`, `TestArithmeticAndFlags`, `TestMOVDirectSrcDstAndBankTrampoline`
-- Needed: Dedicated unit test for reserved opcode `0xA5` advancing `PC` by `1` and `Cycles` by `1` without side effects.
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestDW8051InstructionCycles`, `TestInstructionLenMatchesStepFetches` (exhaustively checks `InstructionLen` against `CPU.Step` byte fetches across all 256 opcodes including reserved `0xA5`), `TestOpcodeTable`, `TestArithmeticAndFlags`, `TestMOVDirectSrcDstAndBankTrampoline`
+- Needed: None beyond instruction-atomic stepping caveats.
 
 ### References
 

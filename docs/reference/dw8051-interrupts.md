@@ -49,14 +49,15 @@ Control SFR addresses and bit-addressability:
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.checkInterrupts`, `CPU.tryDispatchPriorityLevel`, `CPU.dispatchISR`), [`pkg/fabric/rtl837x/nic.go`](../../pkg/fabric/rtl837x/nic.go) (`NIC.PumpIRQ`)
-- Relevant constants: `VecExt0` (`0x0003`), `VecTimer0` (`0x000B`), `VecExt1` (`0x0013`), `VecTimer1` (`0x001B`), `VecSerial` (`0x0023`), `VecTimer2` (`0x002B`), `VecExt2` (`0x0043`), `extInterrupts = 4`, `exifFlagShift = 4`, `extVectorStep = 8`
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.checkInterrupts`, `CPU.tryDispatchPriorityLevel`, `CPU.dispatchISR`), [`pkg/fabric/rtl837x/nic.go`](../../pkg/fabric/rtl837x/nic.go) (`NIC.PumpIRQ`), [`pkg/firmware/container.go`](../../pkg/firmware/container.go) (`AssembleFullFlash` synthesizing `LJMP 0x10xx` vector-forwarding stubs across `VecReset`, `VecExt0`..`VecTimer2`, and `VecExt2`..`VecExt5` when expanding standalone update images to full-flash layout)
+- Relevant constants: `VecReset` (`0x0000`), `VecExt0` (`0x0003`), `VecTimer0` (`0x000B`), `VecExt1` (`0x0013`), `VecTimer1` (`0x001B`), `VecSerial` (`0x0023`), `VecTimer2` (`0x002B`), `VecExt2` (`0x0043`), `VecExt3` (`0x004B`), `VecExt4` (`0x0053`), `VecExt5` (`0x005B`), `extInterrupts = 4`, `exifFlagShift = 4`, `extVectorStep = 8`
 
 ### Tests
 
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestTimer1AndInterruptPriorityPreemption`, `TestInterruptLatency`, `TestExternalInterrupts`, `TestIdleModePCONWakesOnInterrupt`, `TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority`, `TestSerialTXInterruptOneShot`, `TestNaturalAndEqualPriorityInterruptArbitration`
   - [`pkg/fabric/rtl837x/nic_test.go`](../../pkg/fabric/rtl837x/nic_test.go): `TestNICRXInterruptFlow`
+  - [`pkg/machine/machine_test.go`](../../pkg/machine/machine_test.go): `TestExpandedUpdateForwardsAllModeledInterruptVectors`
 
 ### References
 

@@ -5,9 +5,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"slices"
 
 	"github.com/brennoo/rtl51/pkg/board"
 	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/mcs51"
 )
 
 type oemProfile struct{}
@@ -44,7 +46,11 @@ func (oemProfile) PopulateInfo(data []byte, info *ImageInfo) {
 	} else {
 		info.Kind = ImageKindFullManaged
 	}
-	info.OTPAlgo = detectOTPAlgo(data)
+	otpAlgo, err := detectOTPAlgo(data, info.Container, info.Header)
+	if err != nil {
+		info.Warnings = append(info.Warnings, fmt.Sprintf("OTP algorithm detection skipped: %v", err))
+	}
+	info.OTPAlgo = otpAlgo
 	info.ExpectedChipID = detectRTL837xChipID(data)
 	info.SerialBaud = 57600
 	info.SerialPassword = detectSerialPassword(data)
@@ -105,19 +111,221 @@ func (oemProfile) ReadLiveIP(xdata, flash []byte) (ip [4]byte, dhcpPending, ok b
 	return scanLiveIP([4]byte{0x23, 0x79, 0x23, 0x79}, false, xdata, flash, ConfigUserOffset)
 }
 
-func detectOTPAlgo(data []byte) OTPAlgo {
+var (
+	// v2Key1MOVXTemplate is the Keil C51 XDATA key template ("R@oi2NneW^#*MpZj") emitted before
+	// runtime byte tweaks produce v2Key1 ("S@gi0PneW^#*T1Zb"), observed in SWTG018AS-A-v2.0.1.bin@0xdd695
+	// and HRRF_V200.1.31 / HRRF_V200.2.5@0xc46a7.
+	v2Key1MOVXTemplate = movxImmPattern([]byte("R@oi2NneW^#*MpZj"))
+	v2Key1MOVX         = movxImmPattern(v2Key1)
+	v2Key2MOVX         = movxImmPattern(v2Key2)
+
+	swtgManipulate41 = []byte{0x75, 0xf0, 0x41, 0xa4} // MOV B,#0x41; MUL AB
+	swtgManipulate29 = []byte{0x75, 0xf0, 0x29, 0xa4} // MOV B,#0x29; MUL AB
+)
+
+// movxImmPattern encodes seq as Keil C51's MOV A,#b[i]; MOVX @DPTR,A; INC DPTR sequence.
+func movxImmPattern(seq []byte) []byte {
+	pat := make([]byte, 0, len(seq)*4-1)
+	for i, b := range seq {
+		if i > 0 {
+			pat = append(pat, 0xa3) // INC DPTR
+		}
+		pat = append(pat, 0x74, b, 0xf0) // MOV A, #b; MOVX @DPTR, A
+	}
+	return pat
+}
+
+// runtimeCodeSlice returns the active runtime code slice of data, excluding any 4 KB bootloader
+// prefix on headed full dumps and trailing NVRAM / post-payload flash. When commonOnly is true,
+// the slice is further restricted to the unbanked Common Code window (< 0x4000) where XIP SPI
+// flash routines execute.
+func runtimeCodeSlice(data []byte, container ContainerKind, hdr *RuntimeHeader, commonOnly bool) ([]byte, error) {
+	var b3Len int
+	if hdr != nil && (container == ContainerUpdate || container == ContainerFull) {
+		var ok bool
+		b3Len, ok = payloadBlock3BodyLen(hdr.Length)
+		if !ok {
+			return nil, fmt.Errorf("payload block 3 out of bounds (headerLen=0x%x, size=0x%x)", hdr.Length, len(data))
+		}
+	}
+	var start, end int
+	switch container {
+	case ContainerUpdate:
+		start = UpdatePayloadBlock1Offset
+		if commonOnly {
+			end = UpdatePayloadBlock1Offset + PayloadBlock1Length
+		} else if hdr != nil {
+			end = UpdatePayloadBlock3Offset + HeaderLength + b3Len
+		} else {
+			end = len(data)
+		}
+	case ContainerFull:
+		if hdr != nil {
+			start = FullPayloadBlock1Offset
+			if commonOnly {
+				end = FullPayloadBlock1Offset + PayloadBlock1Length
+			} else {
+				end = min(ConfigMACOffset, FullPayloadBlock3Offset+HeaderLength+b3Len)
+			}
+		} else {
+			start = 2
+			if commonOnly {
+				end = 2 + 0x4000
+			} else {
+				end = ConfigMACOffset
+			}
+		}
+	default:
+		return data, nil
+	}
+	end = min(len(data), end)
+	if end <= start {
+		return nil, nil
+	}
+	return data[start:end], nil
+}
+
+func runtimeCommonCode(data []byte, container ContainerKind, hdr *RuntimeHeader) ([]byte, error) {
+	return runtimeCodeSlice(data, container, hdr, true)
+}
+
+func runtimeCodeBytes(data []byte, container ContainerKind, hdr *RuntimeHeader) ([]byte, error) {
+	return runtimeCodeSlice(data, container, hdr, false)
+}
+
+// classifyV2UIDRead steps through common on exact 8051 instruction boundaries using mcs51.InstructionLen
+// to inspect validated SPI 0x4B (Read Unique ID) transactions that explicitly program SFR_FLASH_DUMMYCYCLES
+// (0x9D). OTPAlgoV2_1 sets 0x9D = 0x0E (shr=26) across every explicit UID-read transfer, whereas explicit
+// non-0x0E dummy counts indicate OTPAlgoV2_2 (shr=0). Transactions that leave 0x9D unwritten return ok=false.
+func classifyV2UIDRead(common []byte) (OTPAlgo, bool) {
+	var (
+		dummyReads []byte
+		hasCmd4B   bool
+		hasTConf   bool
+		hasDummy   bool
+		dummy      byte
+	)
+	resetTxn := func() {
+		hasCmd4B = false
+		hasTConf = false
+		hasDummy = false
+		dummy = 0
+	}
+
+	for pos := 0; pos < len(common); {
+		op := common[pos]
+		n := mcs51.InstructionLen(op)
+		if pos+n > len(common) {
+			break
+		}
+		inst := common[pos : pos+n]
+		pos += n
+
+		switch {
+		case op == 0x22 || op == 0x32 || op == 0x02 || op == 0x73 || op == 0x80 || op&0x1f == 0x01:
+			// Unconditional control-flow exit (RET, RETI, LJMP, JMP @A+DPTR, SJMP, AJMP) ends basic block.
+			resetTxn()
+		case n == 3 && op == 0x75 && inst[1] == 0xb1: // MOV SFR_FLASH_CMD_R, #cmd
+			hasCmd4B = inst[2] == 0x4b
+		case n == 3 && op == 0x75 && inst[1] == 0x9e: // MOV SFR_FLASH_TCONF, #tconf
+			hasTConf = inst[2] == 0x04 || inst[2] == 0x08
+		case n == 3 && op == 0x75 && inst[1] == 0x9d: // MOV SFR_FLASH_DUMMYCYCLES, #dummy
+			hasDummy = true
+			dummy = inst[2]
+		case (n == 2 && op == 0xd2 && inst[1] == 0x82) || // SETB SFR_FLASH_EXEC.2 (GO)
+			(n == 3 && (op == 0x75 || op == 0x43) && inst[1] == 0x80 && inst[2]&0x04 != 0): // MOV/ORL SFR_FLASH_EXEC, #GO
+			if hasCmd4B && hasTConf && hasDummy {
+				dummyReads = append(dummyReads, dummy)
+			}
+			resetTxn()
+		}
+	}
+	if len(dummyReads) == 0 {
+		return OTPAlgoNone, false
+	}
+	if slices.ContainsFunc(dummyReads, func(d byte) bool { return d != 0x0e }) {
+		return OTPAlgoV2_2, true
+	}
+	return OTPAlgoV2_1, true
+}
+
+func containsAny(haystack []byte, needles ...[]byte) bool {
+	for _, needle := range needles {
+		if bytes.Contains(haystack, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// findModifiedAESCipher locates swtgAES128EncryptBlock by requiring Manipulate(state, 0x41)
+// and Manipulate(state, 0x29) within the same translation-unit window (observed 0x621 bytes apart
+// in Keil C51 builds SWTG018AS-A@0xdc6ac..0xdcccd and HRRF_V200.*@0xc36be..0xc3cdf), avoiding
+// false anchors on unrelated 65-byte (0x41) struct multiplications elsewhere in banked code.
+func findModifiedAESCipher(code []byte) int {
+	const maxPairDist = 0x1000
+	for base := 0; base < len(code); {
+		rel := bytes.Index(code[base:], swtgManipulate41)
+		if rel < 0 {
+			return -1
+		}
+		idx := base + rel
+		win := code[max(0, idx-maxPairDist):min(len(code), idx+maxPairDist)]
+		if bytes.Contains(win, swtgManipulate29) {
+			return idx
+		}
+		base = idx + len(swtgManipulate41)
+	}
+	return -1
+}
+
+func detectOTPAlgo(data []byte, container ContainerKind, hdr *RuntimeHeader) (OTPAlgo, error) {
+	code, err := runtimeCodeBytes(data, container, hdr)
+	if err != nil {
+		return OTPAlgoNone, err
+	}
+	common, err := runtimeCommonCode(data, container, hdr)
+	if err != nil {
+		return OTPAlgoNone, err
+	}
+	// Preserve whole-image scanning for V1 16-byte NIST AES keys in case a V1 build embeds its key
+	// in the 4 KB bootloader or trailing flash outside the active runtime payload window.
 	if bytes.Contains(data, v1Key1) {
-		return OTPAlgoV1_1
+		return OTPAlgoV1_1, nil
 	}
 	if bytes.Contains(data, v1Key2) {
-		return OTPAlgoV1_2
+		return OTPAlgoV1_2, nil
 	}
-	// Look for Manipulate(state, 0x41) -> MOV B, #0x41; MUL AB (75 f0 41 a4)
-	// and Manipulate(state, 0x29) -> MOV B, #0x29; MUL AB (75 f0 29 a4)
-	if bytes.Contains(data, []byte{0x75, 0xf0, 0x41, 0xa4}) && bytes.Contains(data, []byte{0x75, 0xf0, 0x29, 0xa4}) {
-		return OTPAlgoV2_1
+	aesIdx := findModifiedAESCipher(code)
+	if aesIdx < 0 {
+		return OTPAlgoNone, nil
 	}
-	return OTPAlgoNone
+
+	// Scope key inspection to the OTP module surrounding swtgAES128EncryptBlock first, and check V2_1
+	// signatures and explicit shr=26 (0x0E) UID reads ahead of V2_2 so incidental strings cannot hijack V2_1.
+	const otpModuleRadius = 0x4000
+	otpMod := code[max(0, aesIdx-otpModuleRadius):min(len(code), aesIdx+otpModuleRadius)]
+	uidAlgo, hasUID := classifyV2UIDRead(common)
+
+	if containsAny(otpMod, v2Key1, v2Key1MOVX, v2Key1MOVXTemplate) {
+		return OTPAlgoV2_1, nil
+	}
+	if hasUID && uidAlgo == OTPAlgoV2_1 {
+		return OTPAlgoV2_1, nil
+	}
+	if containsAny(otpMod, v2Key2, v2Key2MOVX) {
+		return OTPAlgoV2_2, nil
+	}
+	if containsAny(code, v2Key1, v2Key1MOVX, v2Key1MOVXTemplate) {
+		return OTPAlgoV2_1, nil
+	}
+	if hasUID {
+		return uidAlgo, nil
+	}
+	if containsAny(code, v2Key2, v2Key2MOVX) {
+		return OTPAlgoV2_2, nil
+	}
+	return OTPAlgoV2_1, nil
 }
 
 func detectRTL837xChipID(data []byte) uint32 {

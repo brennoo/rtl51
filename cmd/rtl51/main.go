@@ -39,7 +39,7 @@ Commands:
   inspect [-json] <firmware.bin>       Inspect firmware layout, checksums, chip spec, and config
   checksum [-o out.bin] <firmware.bin> Verify or recalculate firmware header/payload checksums
   otp [-a v1-1|v1-2|v2-1|v2-2] <uid>   Generate SPI Flash Security Register (0x48) payload for UID
-  boot [options] <firmware.bin>        Boot and emulate a vanilla switch firmware image
+  boot [options] <firmware.bin>        Boot and emulate a switch firmware image
 `)
 }
 

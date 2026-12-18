@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+
+	"github.com/brennoo/rtl51/pkg/mcs51"
 )
 
 const (
@@ -120,6 +122,17 @@ func ActiveFlashSize(data []byte) int {
 	return len(data)
 }
 
+// payloadBlock3BodyLen returns the byte length of Payload Block 3 following its 20-byte
+// embedded RuntimeHeader. When headerLength is smaller than the fixed Block 1 + Block 2 +
+// Block 3 header prefix, it returns (0, false).
+func payloadBlock3BodyLen(headerLength uint32) (int, bool) {
+	n := int(headerLength) - (PayloadBlock1Length + PayloadBlock2Length + HeaderLength)
+	if n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 // CalcPayloadSum computes the 8-bit sum across Payload Blocks 1, 2, and 3 for a framed image.
 func CalcPayloadSum(data []byte, container ContainerKind, headerLength uint32) (uint32, error) {
 	b1Off := FullPayloadBlock1Offset
@@ -130,9 +143,9 @@ func CalcPayloadSum(data []byte, container ContainerKind, headerLength uint32) (
 		b2Off = UpdatePayloadBlock2Offset
 		b3Off = UpdatePayloadBlock3Offset
 	}
-	b3Len := int(headerLength) - (PayloadBlock1Length + PayloadBlock2Length + HeaderLength)
-	if b3Len < 0 || b3Off+HeaderLength+b3Len > len(data) {
-		return 0, fmt.Errorf("payload block 3 out of bounds (offset=0x%x, len=0x%x, size=0x%x)", b3Off, b3Len, len(data))
+	b3Len, ok := payloadBlock3BodyLen(headerLength)
+	if !ok || b3Off+HeaderLength+b3Len > len(data) {
+		return 0, fmt.Errorf("payload block 3 out of bounds (offset=0x%x, headerLen=0x%x, size=0x%x)", b3Off, headerLength, len(data))
 	}
 
 	sum := sum8(data[b1Off : b1Off+PayloadBlock1Length])
@@ -174,48 +187,68 @@ func resolveContainerWith(profiles []Profile, data []byte) (ContainerKind, *Runt
 	return ContainerUnknown, nil, fmt.Errorf("unrecognized image magic 0x%04x", le16)
 }
 
-// AssembleFullFlash lays out a standalone 3-block update image into a 2 MB full flash image
-// with minimal LJMP vector forwarding stubs and zero vendor NVRAM writes.
-func AssembleFullFlash(update []byte) ([]byte, error) {
+func validateUpdateLayout(update []byte) error {
 	outerHdr, err := ParseRuntimeHeader(update)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if int(outerHdr.Length)+HeaderLength != len(update) {
-		return nil, fmt.Errorf("update header length %d + %d != file size %d", outerHdr.Length, HeaderLength, len(update))
+		return fmt.Errorf("update header length %d + %d != file size %d", outerHdr.Length, HeaderLength, len(update))
 	}
 	if len(update) < UpdatePayloadBlock3Offset+HeaderLength {
-		return nil, fmt.Errorf("update image too short for payload blocks: need at least 0x%x bytes, have 0x%x",
+		return fmt.Errorf("update image too short for payload blocks: need at least 0x%x bytes, have 0x%x",
 			UpdatePayloadBlock3Offset+HeaderLength, len(update))
 	}
 	b3Len := len(update) - UpdatePayloadBlock3Offset
 	maxB3Len := ConfigMACOffset - FullPayloadBlock3Offset
 	if b3Len > maxB3Len {
-		return nil, fmt.Errorf("payload block 3 length 0x%x exceeds 0x%x available before the config region", b3Len, maxB3Len)
+		return fmt.Errorf("payload block 3 length 0x%x exceeds 0x%x available before the config region", b3Len, maxB3Len)
 	}
 	b3Hdr, err := ParseRuntimeHeader(update[UpdatePayloadBlock3Offset : UpdatePayloadBlock3Offset+HeaderLength])
 	if err != nil {
-		return nil, fmt.Errorf("invalid payload block 3 header at 0x%x: %w", UpdatePayloadBlock3Offset, err)
+		return fmt.Errorf("invalid payload block 3 header at 0x%x: %w", UpdatePayloadBlock3Offset, err)
 	}
 	if b3Hdr.Magic != outerHdr.Magic || b3Hdr.Reserved != outerHdr.Reserved {
-		return nil, fmt.Errorf("payload block 3 header (0x%08x/0x%08x) does not match outer header (0x%08x/0x%08x)",
+		return fmt.Errorf("payload block 3 header (0x%08x/0x%08x) does not match outer header (0x%08x/0x%08x)",
 			b3Hdr.Magic, b3Hdr.Reserved, outerHdr.Magic, outerHdr.Reserved)
 	}
 	if b3Hdr.Length != outerHdr.Length {
-		return nil, fmt.Errorf("payload block 3 header length 0x%x does not match outer header length 0x%x",
+		return fmt.Errorf("payload block 3 header length 0x%x does not match outer header length 0x%x",
 			b3Hdr.Length, outerHdr.Length)
+	}
+	return nil
+}
+
+// AssembleFullFlash lays out a standalone 3-block update image into a 2 MB full flash image
+// with minimal LJMP vector forwarding stubs and zero vendor NVRAM writes.
+func AssembleFullFlash(update []byte) ([]byte, error) {
+	if err := validateUpdateLayout(update); err != nil {
+		return nil, err
 	}
 
 	full := bytes.Repeat([]byte{0xFF}, 0x200000)
 	binary.LittleEndian.PutUint16(full[0:2], 0x4000)
 
-	// Synthesize minimal vector forwarding stubs at CODE 0x0000..0x002B (Flash 0x000002..0x00002D)
-	// that jump directly to the Runtime Kernel's vector table at CODE 0x1000..0x102B.
-	for _, vec := range []byte{0x00, 0x03, 0x0B, 0x13, 0x1B, 0x23, 0x2B} {
+	// Synthesize minimal vector forwarding stubs at CODE 0x0000..0x005B (Flash 0x000002..0x00005F)
+	// that jump directly to the Runtime Kernel's vector table at CODE 0x1000..0x105B
+	// (covering Reset, standard vectors INT0..TF2, and all 4 extended external interrupts INT2..INT5).
+	for _, vec := range []uint16{
+		mcs51.VecReset,
+		mcs51.VecExt0,
+		mcs51.VecTimer0,
+		mcs51.VecExt1,
+		mcs51.VecTimer1,
+		mcs51.VecSerial,
+		mcs51.VecTimer2,
+		mcs51.VecExt2,
+		mcs51.VecExt3,
+		mcs51.VecExt4,
+		mcs51.VecExt5,
+	} {
 		off := 2 + int(vec)
 		full[off] = 0x02 // LJMP 0x10xx
 		full[off+1] = 0x10
-		full[off+2] = vec
+		full[off+2] = byte(vec)
 	}
 
 	// Place PayloadBlock1 (Runtime Common 0x1000..0x3FFD) at 0x001002.

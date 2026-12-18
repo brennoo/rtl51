@@ -70,7 +70,10 @@ const (
 	VecTimer1 uint16 = 0x001B
 	VecSerial uint16 = 0x0023
 	VecTimer2 uint16 = 0x002B
-	VecExt2   uint16 = 0x0043 // INT3..INT5 follow at 0x4B, 0x53, 0x5B
+	VecExt2   uint16 = 0x0043
+	VecExt3   uint16 = 0x004B
+	VecExt4   uint16 = 0x0053
+	VecExt5   uint16 = 0x005B
 )
 
 // DW8051 control bits and timing.

@@ -40,7 +40,29 @@ type UpdateSeeder interface {
 	SeedExpandedNVRAM(full []byte, info ImageInfo) error
 }
 
-// FlashImage holds an in-memory flash buffer alongside provisioned SPI NOR UID, OTP, JEDEC ID, and SFDP contents.
+// FlashPatchKind classifies a pre-boot in-memory modification applied during FlashProvisioner.ProvisionFlash.
+type FlashPatchKind string
+
+const (
+	FlashPatchSignCheckPublicKey FlashPatchKind = "signcheck-public-key"
+	FlashPatchSignCheckSignature FlashPatchKind = "signcheck-signature"
+	FlashPatchRuntimeChecksum    FlashPatchKind = "runtime-header-checksum"
+)
+
+// FlashPatch describes a contiguous byte range in FlashImage.Data rewritten before boot.
+type FlashPatch struct {
+	Kind    FlashPatchKind `json:"kind"`
+	Offset  int            `json:"offset"`
+	Length  int            `json:"length"`
+	Summary string         `json:"summary"`
+}
+
+func (p FlashPatch) String() string {
+	return p.Summary
+}
+
+// FlashImage holds an in-memory flash buffer alongside provisioned SPI NOR UID, OTP, JEDEC ID, SFDP contents,
+// and structured descriptions of any pre-boot in-memory image patches applied during provisioning.
 // A nil JEDECID leaves FlashController to select its size-based Winbond default.
 type FlashImage struct {
 	Data    []byte
@@ -48,6 +70,26 @@ type FlashImage struct {
 	OTP     [1024]byte
 	JEDECID *[3]byte
 	SFDP    [256]byte
+	Patches []FlashPatch
+}
+
+func (img *FlashImage) applyPatch(offset int, replacement []byte, kind FlashPatchKind, summary string) error {
+	if offset < 0 || offset > len(img.Data) || len(replacement) > len(img.Data)-offset {
+		return fmt.Errorf("flash patch %s out of bounds (offset=0x%x, len=0x%x, size=0x%x)",
+			kind, offset, len(replacement), len(img.Data))
+	}
+	dst := img.Data[offset : offset+len(replacement)]
+	if bytes.Equal(dst, replacement) {
+		return nil
+	}
+	copy(dst, replacement)
+	img.Patches = append(img.Patches, FlashPatch{
+		Kind:    kind,
+		Offset:  offset,
+		Length:  len(replacement),
+		Summary: summary,
+	})
+	return nil
 }
 
 // FlashProvisioner prepares the initial SPI NOR flash buffer, UID, and OTP security sector for a firmware image.

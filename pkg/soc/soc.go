@@ -33,9 +33,11 @@ type NetHost interface {
 	ReadConfigIP() (ip [4]byte, dhcpPending bool, ok bool)
 }
 
-// FlashExporter snapshots the in-memory SPI NOR flash array.
+// FlashExporter snapshots the in-memory SPI NOR flash array and reports any
+// emulator-injected pre-boot image modifications present in that buffer.
 type FlashExporter interface {
 	FlashBytes() []byte
+	PreBootPatches() []string
 }
 
 // PcapCapturer attaches a per-port pcapng capture sink.
