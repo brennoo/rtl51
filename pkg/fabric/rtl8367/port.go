@@ -169,6 +169,9 @@ func (a *ASIC) readPHYOCP(phy uint8, ocpAddr uint16) uint16 {
 				a.bmsrLinkLatchedLow |= 1 << phy
 			}
 		}
+	} else if ocpAddr == OCPRTCTSRAMData {
+		sramAddr := a.PHYOCP[(uint32(phy)<<16)|uint32(OCPRTCTSRAMAddr)]
+		val = a.PHYRTCTSRAM[(uint32(phy)<<16)|uint32(sramAddr)]
 	} else {
 		val = a.PHYOCP[key]
 	}
@@ -200,6 +203,27 @@ func (a *ASIC) writePHYOCP(phy uint8, ocpAddr, val uint16) {
 			a.PHYOCP[statusKey] |= OCPPatchReadyBit
 		} else {
 			a.PHYOCP[statusKey] &^= OCPPatchReadyBit
+		}
+	case OCPRTCTSRAMData:
+		sramAddr := a.PHYOCP[(uint32(phy)<<16)|uint32(OCPRTCTSRAMAddr)]
+		a.PHYRTCTSRAM[(uint32(phy)<<16)|uint32(sramAddr)] = val
+	case OCPRTCTCtrl:
+		if val&0x0001 != 0 {
+			// Hardware RTCT: mark done (bit 15) and populate 4 pair status/length words at 0x802A/0x802C.
+			a.PHYOCP[key] = val | 0x8000
+			attached := a.isValidFrontPort(phy) && (a.attachedMask>>phy)&1 != 0
+			base := uint32(phy) << 16
+			for pair := range uint32(4) {
+				if attached {
+					a.PHYRTCTSRAM[base|0x802A+pair*4] = 0x0060 // Done | OK
+					a.PHYRTCTSRAM[base|0x802C+pair*4] = 0x0000
+				} else {
+					a.PHYRTCTSRAM[base|0x802A+pair*4] = 0x0048 // Done | Open
+					a.PHYRTCTSRAM[base|0x802C+pair*4] = 0x0021 // ~0.4 m open jack (1.25 cm/LSB)
+				}
+			}
+		} else {
+			a.PHYOCP[key] = val
 		}
 	default:
 		a.PHYOCP[key] = val

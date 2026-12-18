@@ -293,13 +293,16 @@ const (
 	IndrectAccessPHYNumMask = regmap.RTL8367IndrectAccessPHYNumMask
 	IndrectAccessOCP5_1Mask = regmap.RTL8367IndrectAccessOCP5_1Mask
 
-	OCPMIIBMCR   = regmap.RTL8367OCPMIIBMCR
-	OCPMIIBMSR   = regmap.RTL8367OCPMIIBMSR
-	OCPMIIPHYID1 = regmap.RTL8367OCPMIIPHYID1 // MII PHYID1 (0x001C)
-	OCPMIIPHYID2 = regmap.RTL8367OCPMIIPHYID2 // MII PHYID2 (0xC942)
-	OCPMIIANAR   = regmap.RTL8367OCPMIIANAR
-	OCPMIIGBCR   = regmap.RTL8367OCPMIIGBCR
-	OCPPHYStatus = regmap.RTL8367OCPPHYStatus // PHY status (3 = LAN_ON)
+	OCPMIIBMCR      = regmap.RTL8367OCPMIIBMCR
+	OCPMIIBMSR      = regmap.RTL8367OCPMIIBMSR
+	OCPMIIPHYID1    = regmap.RTL8367OCPMIIPHYID1 // MII PHYID1 (0x001C)
+	OCPMIIPHYID2    = regmap.RTL8367OCPMIIPHYID2 // MII PHYID2 (0xC942)
+	OCPMIIANAR      = regmap.RTL8367OCPMIIANAR
+	OCPMIIGBCR      = regmap.RTL8367OCPMIIGBCR
+	OCPPHYStatus    = regmap.RTL8367OCPPHYStatus // PHY status (3 = LAN_ON)
+	OCPRTCTCtrl     = regmap.RTL8367OCPRTCTCtrl
+	OCPRTCTSRAMAddr = regmap.RTL8367OCPRTCTSRAMAddr
+	OCPRTCTSRAMData = regmap.RTL8367OCPRTCTSRAMData
 
 	OCPPatchStatus   = regmap.RTL8367OCPPatchStatus
 	OCPPatchReadyBit = regmap.RTL8367OCPPatchReadyBit // 0x0040
@@ -334,11 +337,12 @@ type ASIC struct {
 	cpuPort       uint8
 	frontPortMask uint16
 
-	Regs    [0x10000]uint16
-	CVLAN   [4096][4]uint16
-	L2Table [LUTSRAMSize][6]uint16
-	PHYOCP  map[uint32]uint16 // key: (phy << 16) | ocpAddr
-	MIB     [mibMaxPorts][MIBPortStride]uint16
+	Regs        [0x10000]uint16
+	CVLAN       [4096][4]uint16
+	L2Table     [LUTSRAMSize][6]uint16
+	PHYOCP      map[uint32]uint16 // key: (phy << 16) | ocpAddr
+	PHYRTCTSRAM map[uint32]uint16 // key: (phy << 16) | sramAddr
+	MIB         [mibMaxPorts][MIBPortStride]uint16
 
 	highestL2Idx       int
 	l2LearnCnt         uint16
@@ -370,13 +374,6 @@ func (a *ASIC) Tracer() *soc.Tracer {
 }
 
 var rtl8367UnsupportedRegRules = []soc.UnsupportedRegRule{
-	{
-		Subsystem:    "rtl8367-mirror",
-		KeyExact:     "mirror-ctrl",
-		Start:        regmap.RTL8367RegMirrorCtrl2,
-		End:          regmap.RTL8367RegMirrorCtrl2,
-		IgnoreValues: []uint32{0, uint32(regmap.RTL8367MirrorCtrl2SDefault)},
-	},
 	{
 		Subsystem:    "rtl8367-qos",
 		KeyPrefix:    "qos-",
@@ -427,6 +424,7 @@ func NewASIC(chipID uint16) *ASIC {
 		cpuPort:       model.CPUPort,
 		frontPortMask: model.FrontPortMask,
 		PHYOCP:        make(map[uint32]uint16),
+		PHYRTCTSRAM:   make(map[uint32]uint16),
 	}
 	a.initDefaults()
 	return a
@@ -449,6 +447,7 @@ func (a *ASIC) Reset() {
 	clear(a.CVLAN[:])
 	a.ResetL2Table()
 	clear(a.PHYOCP)
+	clear(a.PHYRTCTSRAM)
 	clear(a.MIB[:])
 	a.portAdminDisabled = 0
 	a.initDefaults()
@@ -617,6 +616,32 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 	if a.OnRegWrite != nil {
 		a.OnRegWrite(reg, val)
 	}
+}
+
+// MirrorConfig returns the RTL8367 mirror destination port and RX/TX source port masks
+// from MIRROR_CTRL (0x121C) and MIRROR_CTRL3 (0x12FB).
+func (a *ASIC) MirrorConfig() (dstPort uint8, rxMask, txMask uint16) {
+	ctrl := a.Regs[regmap.RTL8367RegMirrorCtrl]
+	src := a.Regs[regmap.RTL8367RegMirrorSrcMask] & a.frontPortMask
+	if ctrl&0x0200 != 0 {
+		rxMask = src
+	}
+	if ctrl&0x0400 != 0 {
+		txMask = src
+	}
+	dstPort = uint8((ctrl >> 4) & 0x000F)
+	return dstPort, rxMask, txMask
+}
+
+// SwitchMAC returns the MAC programmed via RTL8367 switch MAC registers 0x1209..0x120B, if non-zero.
+func (a *ASIC) SwitchMAC() ([6]byte, bool) {
+	w0 := a.Regs[regmap.RTL8367RegSwitchMAC0]
+	w1 := a.Regs[regmap.RTL8367RegSwitchMAC1]
+	w2 := a.Regs[regmap.RTL8367RegSwitchMAC2]
+	if (w0 | w1 | w2) == 0 {
+		return [6]byte{}, false
+	}
+	return [6]byte{byte(w2 >> 8), byte(w2), byte(w1 >> 8), byte(w1), byte(w0 >> 8), byte(w0)}, true
 }
 
 func (a *ASIC) execIndirectPHY(ctrl uint16) {

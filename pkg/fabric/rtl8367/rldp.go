@@ -51,7 +51,7 @@ func (s *Switch) RLDPTick() []soc.Egress {
 		return nil
 	}
 	magic := s.asic.RLDPMagic()
-	looped, out, update := s.rldp.Tick(true, s.asic.RLDPPeriodMS(), s.asic.RLDPTxMask(), s.MAC, magic[:], s.cpuPort, maxFrontPorts)
+	looped, out, update := s.rldp.Tick(true, s.asic.RLDPPeriodMS(), s.asic.RLDPTxMask(), s.SwitchMAC(), magic[:], s.cpuPort, maxFrontPorts)
 	if update {
 		s.asic.Regs[RegRLDPLoopPortMask] = looped
 	}
@@ -63,7 +63,7 @@ func (s *Switch) rldpReceive(srcPort uint8, f *fabric.Frame) bool {
 		return false
 	}
 	magic := s.asic.RLDPMagic()
-	looped, consumed := s.rldp.Receive(true, srcPort, f, s.MAC, magic[:], s.frontMask)
+	looped, consumed := s.rldp.Receive(true, srcPort, f, s.SwitchMAC(), magic[:], s.frontMask)
 	if consumed {
 		s.asic.Regs[RegRLDPLoopPortMask] |= looped
 	}
