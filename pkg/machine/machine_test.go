@@ -2,6 +2,7 @@ package machine
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"slices"
 	"strings"
@@ -146,16 +147,21 @@ type fakeClockFabric struct {
 	cps         uint64
 	secondTicks int
 	cpuPort     uint8
+	onReset     func()
 }
 
 func (f *fakeClockFabric) Topology() fabric.Topology {
 	return fabric.Topology{Family: "fake", NumChipPorts: 4, CPUPort: f.cpuPort, FrontPortMask: 0x7}
 }
-func (f *fakeClockFabric) AttachCPU(*mcs51.CPU)                        {}
-func (f *fakeClockFabric) PumpIRQ(*mcs51.CPU)                          {}
-func (f *fakeClockFabric) CyclesPerSecond() uint64                     { return f.cps }
-func (f *fakeClockFabric) SecondTick() []soc.Egress                    { f.secondTicks++; return nil }
-func (f *fakeClockFabric) Reset()                                      {}
+func (f *fakeClockFabric) AttachCPU(*mcs51.CPU)     {}
+func (f *fakeClockFabric) PumpIRQ(*mcs51.CPU)       {}
+func (f *fakeClockFabric) CyclesPerSecond() uint64  { return f.cps }
+func (f *fakeClockFabric) SecondTick() []soc.Egress { f.secondTicks++; return nil }
+func (f *fakeClockFabric) Reset() {
+	if f.onReset != nil {
+		f.onReset()
+	}
+}
 func (f *fakeClockFabric) SetPortAttached(uint8, bool)                 {}
 func (f *fakeClockFabric) SetPortSpeed(uint8, soc.PortSpeed)           {}
 func (f *fakeClockFabric) IngressActive(uint8) bool                    { return true }
@@ -803,5 +809,82 @@ func TestMachineStopModeStepBatchTermination(t *testing.T) {
 	}
 	if snap := tracker.Snapshot(); len(snap) != 0 {
 		t.Fatalf("unexpected unsupported events in Stop Mode: %+v", snap)
+	}
+}
+
+func TestPcapEmulatedTimeDynamicClockAndSoftReset(t *testing.T) {
+	raw := bytes.Repeat([]byte{0x00}, 0x80000) // all NOPs so each CPU.Step() takes 1 cycle
+	raw[0], raw[1] = 0x00, 0x40
+	fc := soc.NewFlashController(soc.FlashMedia{Data: raw})
+	banker := soc.NewCodeBanker(fc)
+	cpu := mcs51.NewCPU(banker.ReadCode)
+	fake := &fakeClockFabric{cps: 100, cpuPort: 3}
+	m := &Machine{
+		CPU:     cpu,
+		Flash:   fc,
+		Banker:  banker,
+		UART:    soc.NewUARTConsole(nil),
+		Ports:   soc.NewPortMux(4, 3),
+		Fabric:  fake,
+		secRate: fake.CyclesPerSecond(),
+	}
+
+	var pcapBuf bytes.Buffer
+	b := board.Profile{Name: "test", FrontToChip: []uint8{0, 1, 2}}
+	sink, err := soc.NewPcapSink(&pcapBuf, nil, b, 4, 3)
+	if err != nil {
+		t.Fatalf("NewPcapSink: %v", err)
+	}
+	m.SetPcap(sink)
+
+	frame := make([]byte, 60)
+
+	// 50 cycles at 100 Hz -> 500_000 us. DrainIngress runs before StepBatch's CPU.Step().
+	m.StepBatch(50)
+	m.IngressFrame(0, frame)
+	m.StepBatch(1) // records at 500_000 us, then steps cycle 51 at 100 Hz (510_000 us).
+
+	// Switch to 200 Hz and step 100 cycles -> +500_000 us (total 1_010_000 us).
+	fake.cps = 200
+	m.StepBatch(100)
+	m.IngressFrame(0, frame)
+	m.StepBatch(1) // records at 1_010_000 us, then steps cycle 152 at 200 Hz (1_015_000 us).
+
+	// Soft reset switches clock to 50 Hz; emulated time must keep advancing monotonically.
+	fake.onReset = func() { fake.cps = 50 }
+	m.stateMu.Lock()
+	m.softReset()
+	m.stateMu.Unlock()
+
+	m.StepBatch(25) // +500_000 us -> 1_515_000 us.
+	m.IngressFrame(0, frame)
+	m.StepBatch(1) // records at 1_515_000 us.
+
+	if err := sink.Close(); err != nil {
+		t.Fatalf("sink.Close: %v", err)
+	}
+
+	var gotTS []uint64
+	pcapRaw := pcapBuf.Bytes()
+	for off := 0; off+8 <= len(pcapRaw); {
+		btype := binary.LittleEndian.Uint32(pcapRaw[off:])
+		blen := int(binary.LittleEndian.Uint32(pcapRaw[off+4:]))
+		if blen < 12 || off+blen > len(pcapRaw) {
+			t.Fatalf("invalid pcap block len %d at %d", blen, off)
+		}
+		if btype == 6 {
+			hi := binary.LittleEndian.Uint32(pcapRaw[off+12:])
+			lo := binary.LittleEndian.Uint32(pcapRaw[off+16:])
+			gotTS = append(gotTS, uint64(hi)<<32|uint64(lo))
+		}
+		off += blen
+	}
+
+	wantTS := []uint64{500_000, 1_010_000, 1_515_000}
+	if !slices.Equal(gotTS, wantTS) {
+		t.Fatalf("EPB timestamps = %v, want %v", gotTS, wantTS)
+	}
+	if got := m.EmulatedMicros(); got < 1_515_000 {
+		t.Fatalf("EmulatedMicros() = %d, want >= 1_515_000", got)
 	}
 }
