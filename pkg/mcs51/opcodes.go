@@ -162,10 +162,13 @@ func (c *CPU) Step() uint32 {
 	case 0x32: // RETI
 		c.irqInhibit = true
 		c.PopPC()
-		if (c.irqActiveMask & 0x02) != 0 {
-			c.irqActiveMask &^= 0x02
-		} else {
-			c.irqActiveMask &^= 0x01
+		switch {
+		case (c.irqActiveMask & irqPrioHighest) != 0:
+			c.irqActiveMask &^= irqPrioHighest
+		case (c.irqActiveMask & irqPrioHigh) != 0:
+			c.irqActiveMask &^= irqPrioHigh
+		default:
+			c.irqActiveMask &^= irqPrioLow
 		}
 	case 0x33: // RLC A
 		a := c.A()

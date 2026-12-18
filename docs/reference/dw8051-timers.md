@@ -68,16 +68,16 @@ Operating modes selected by `M1:M0`:
 ### Applicability to RTL837x
 
 - **Confirmed:** Vendor firmware (`TMOD = 0x11`) and `RTLPlayground` use Timer 0 in Mode 1 (`16-bit`, `CKCON.3 = 0` for `clk/12`, `ET0` vector `0x000B`) for periodic system ticks (`clock / 2400` = `5 ms` / `200 Hz` on `125 MHz` managed images; `clock / 600` = `20 ms` / `50 Hz` on `20.8 MHz` unmanaged images). Timer 1 is configured in Mode 1 by `TMOD = 0x11` with no ISR (`ET1` unused) and is never used as the UART baud source on inspected images (all 16 images clock UART0 from Timer 2 `T2CON = 0x34`).
-- **Not modeled:** External counter pins (`t0`, `t1`), overflow output pulses (`t0_out`, `t1_out`), and external pin gating (`GATE = 1` qualified by `int0_n` / `int1_n`).
+- **Modeled in `pkg/mcs51` (unused by switch images):** External counter pins (`PulseT0`, `PulseT1`) and external pin gating (`GATE = 1` qualified by `SetINT0Pin` / `SetINT1Pin`, with `PumpEX0IRQ` driving `SetINT0Pin(!pending)`). Overflow output pulses (`t0_out`, `t1_out`) remain unmodeled.
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.advanceTimers`, `CPU.tryDispatchPriorityLevel`)
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.advanceTimers`, `CPU.clockTimer0`, `CPU.clockTimer1`, `CPU.PulseT0`, `CPU.PulseT1`, `CPU.SetINT0Pin`, `CPU.SetINT1Pin`, `CPU.tryDispatchPriorityLevel`)
 - Relevant registers: `SFR_TCON` (`0x88`), `SFR_TMOD` (`0x89`), `SFR_TL0` (`0x8A`), `SFR_TL1` (`0x8B`), `SFR_TH0` (`0x8C`), `SFR_TH1` (`0x8D`)
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimersHoldInExternalCounterMode`, `TestTimer1AndInterruptPriorityPreemption`, `TestTimerTicksOncePerMachineCycle`, `TestTimerClocksFollowCKCON`, `TestAutoReloadTimersReloadOnEveryOverflow`, `TestIdleModePCONWakesOnInterrupt`, `TestTimer0Mode3AndTimer1Coexistence`, `TestTimerMode2BoundaryReloadsAndRolloverEdges`
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimersHoldInExternalCounterMode`, `TestExternalTimerCounterPinsAndGate`, `TestTimer1AndInterruptPriorityPreemption`, `TestTimerTicksOncePerMachineCycle`, `TestTimerClocksFollowCKCON`, `TestAutoReloadTimersReloadOnEveryOverflow`, `TestIdleModePCONWakesOnInterrupt`, `TestTimer0Mode3AndTimer1Coexistence`, `TestTimerMode2BoundaryReloadsAndRolloverEdges`
 
 ### References
 
@@ -85,8 +85,8 @@ Operating modes selected by `M1:M0`:
 
 ### Caveats
 
-- With no simulated edges on `t0` or `t1`, the external counters hold their value. In Timer 0 Mode 3, `C/T0` selects the clock for `TL0`. `TH0` uses the internal clock while `TR1 = 1`.
-- `GATE = 1` behaves as if the corresponding `int0_n` or `int1_n` input were held idle-high (deasserted).
+- With no simulated edges via `PulseT0` / `PulseT1`, external counters hold their value. In Timer 0 Mode 3, `C/T0` selects the clock for `TL0`; `TH0` uses the internal clock while `TR1 = 1`.
+- `int0_n` / `int1_n` default to idle-high until driven via `SetINT0Pin` / `SetINT1Pin` (or `soc.PumpEX0IRQ`).
 
 ---
 
@@ -109,20 +109,16 @@ Timer 2 is an optional 16-bit timer/counter (`timer2 = 1`) controlled by `T2CON`
 ### Applicability to RTL837x
 
 - **Confirmed:** Timer 2 (`timer2 = 1`) is present in RTL837x. All 16 images configure Timer 2 in Baud-Rate Generator Mode (`T2CON = 0x34`) to clock Serial Port 0 (`UART0`): vendor images compute `RCAP2 = 65536 - (sys_clk / (32 * baud))` at runtime (`0xFFBD` for `57,600` Bd at `125 MHz` or `9,600` Bd at `20.8 MHz`), while `RTLPlayground` writes literal `RCAP2 = 0xFFDF` (`@0x1F46: 75 cb ff 75 ca df`) for `115,200` Bd.
-- **Not modeled:** External pins `t2` (`C/T2 = 1`), `t2ex` (capture/reload trigger and `EXF2` edge detection), and `t2_out`.
+- **Modeled in `pkg/mcs51` (unused by switch images):** External pins `t2` (`PulseT2`) and `t2ex` (`TriggerT2EX` capture/reload and `EXF2` flagging); `t2_out` remains unmodeled.
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.advanceTimers`, `CPU.tryDispatchPriorityLevel`)
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.advanceTimers`, `CPU.clockTimer2`, `CPU.PulseT2`, `CPU.TriggerT2EX`, `CPU.tryDispatchPriorityLevel`)
 - Relevant registers/constants: `SFR_T2CON` (`0xC8`), `SFR_RCAP2L` (`0xCA`), `SFR_RCAP2H` (`0xCB`), `SFR_TL2` (`0xCC`), `SFR_TH2` (`0xCD`), `t2conCapture = 0x01`, `t2conBaudGen = 0x30`, `VecTimer2 = 0x002B`
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimer2AutoReloadToZero`, `TestTimerClocksFollowCKCON` (covers both normal `T2M` clocking and `T2CON = 0x34` `clk/2` baud-generator mode without setting `TF2`)
-- `TestTimer2OverflowModes` covers capture rollover with a nonzero latch, auto-reload, and both baud-clock overrides.
-- `TestTimersHoldInExternalCounterMode` covers Timer 2 with `C/T2 = 1` in capture, auto-reload, and baud-rate generator modes.
-- Needed:
-  - Timer 2 ISR vectoring on `TF2` and `EXF2` verifying neither flag is cleared automatically on ISR entry.
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestTimer2AutoReloadToZero`, `TestTimerClocksFollowCKCON` (covers both normal `T2M` clocking and `T2CON = 0x34` `clk/2` baud-generator mode without setting `TF2`), `TestTimer2OverflowModes` (capture rollover with a nonzero latch, auto-reload, and both baud-clock overrides), `TestTimersHoldInExternalCounterMode` (`C/T2 = 1` in capture, auto-reload, and baud-rate generator modes), `TestExternalTimerCounterPinsAndGate` (`PulseT2`, `TriggerT2EX` capture/reload/`EXF2`, and `VecTimer2` non-auto-clearing behavior)
 
 ### References
 
@@ -131,8 +127,7 @@ Timer 2 is an optional 16-bit timer/counter (`timer2 = 1`) controlled by `T2CON`
 
 ### Caveats
 
-- With no simulated edges on `t2`, Timer 2 holds its count when `C/T2 = 1`, including in baud-rate generator mode.
-- `EXF2` can trigger an interrupt when set by software. The emulator does not simulate capture or reload transitions on `t2ex`.
+- With no simulated edges via `PulseT2`, Timer 2 holds its count when `C/T2 = 1`, including in baud-rate generator mode.
 
 ---
 
