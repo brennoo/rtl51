@@ -373,9 +373,9 @@ var rtl8367UnsupportedRegRules = []soc.UnsupportedRegRule{
 	{
 		Subsystem:    "rtl8367-mirror",
 		KeyExact:     "mirror-ctrl",
-		Start:        regmap.RTL8367RegMirrorCtrl,
-		End:          regmap.RTL8367RegMirrorCtrl,
-		IgnoreValues: []uint32{0},
+		Start:        regmap.RTL8367RegMirrorCtrl2,
+		End:          regmap.RTL8367RegMirrorCtrl2,
+		IgnoreValues: []uint32{0, uint32(regmap.RTL8367MirrorCtrl2SDefault)},
 	},
 	{
 		Subsystem:    "rtl8367-qos",
@@ -491,7 +491,7 @@ func (a *ASIC) initDefaults() {
 		a.Regs[RegIGMPMLDCfg3] = regmap.RTL8367IGMPMLDCfg3Default
 		a.Regs[regmap.RTL8367RegSWC0] = regmap.RTL8367SWC0SDefault
 		a.Regs[RegLUTCfg] = regmap.RTL8367LUTCfgSDefault
-		a.Regs[regmap.RTL8367RegMirrorCtrl] = regmap.RTL8367MirrorCtrl2SDefault
+		a.Regs[regmap.RTL8367RegMirrorCtrl2] = regmap.RTL8367MirrorCtrl2SDefault
 	}
 	a.bmsrLinkLatchedLow = 0xFF
 

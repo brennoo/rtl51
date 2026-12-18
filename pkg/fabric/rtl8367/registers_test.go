@@ -440,8 +440,9 @@ func TestUnsupportedReporting(t *testing.T) {
 	a.SetPortAttached(0, true)
 	a.SetPortAttached(1, true)
 
-	// Negative checks: disabled defaults (0 for mirror/QoS/storm, 0xFFFF for rate limits) must stay silent.
+	// Negative checks: disabled/power-on defaults (0/0x0013 for mirror, 0 for QoS/storm, 0xFFFF for rate limits) must stay silent.
 	a.WriteReg16(0x09DA, 0x0000)
+	a.WriteReg16(0x09DA, 0x0013)
 	a.WriteReg16(0x0302, 0x0000)
 	a.WriteReg16(0x0901, 0x0000)
 	a.WriteReg16(0x1411, 0x0000)
@@ -537,6 +538,28 @@ func TestRTL8367SSiliconDefaultsIPMCAndLUT(t *testing.T) {
 	}
 	if out := sw.Ingress(0, mdns); len(out) == 0 {
 		t.Fatalf("224.0.0.251 should bypass via 0x1C15 bit 2 even with 0x1C05=0x0055")
+	}
+	// IGMP control frames set to Flood must not be dropped by IPMC bit 10 gating.
+	a.SetIGMPAction(0, fabric.IGMPv2, fabric.IGMPActionFlood)
+	igmpFlood := makeIGMPPacket([6]byte{0x01, 0x00, 0x5E, 0x01, 0x02, 0x03}, [6]byte{0x02, 0, 0, 0, 0, 1},
+		[4]byte{192, 168, 1, 10}, [4]byte{239, 1, 2, 3}, []byte{0x16, 0x00, 0x00, 0x00, 239, 1, 2, 3})
+	if out := sw.Ingress(0, igmpFlood); len(out) == 0 {
+		t.Fatalf("IGMP control frame with action Flood should not be dropped when 0x1C05 bit 10 is cleared")
+	}
+	// LUT-matched multicast groups still forward when bit 10 is cleared (bit 10 gates unknown multicast).
+	mcLUT := EncodeIPMCv4([4]byte{}, [4]byte{239, 1, 2, 4}, 1<<1)
+	for i := range uint16(6) {
+		a.WriteReg16(RegTableWriteData0+i, mcLUT[i])
+	}
+	a.WriteReg16(RegTableAccessCtrl, TableCmdWrite|TableTypeL2)
+	mcMatched := make([]byte, 64)
+	copy(mcMatched[0:6], []byte{0x01, 0x00, 0x5E, 0x01, 0x02, 0x04})
+	copy(mcMatched[6:12], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01})
+	mcMatched[12], mcMatched[13] = 0x08, 0x00
+	mcMatched[14] = 0x45
+	copy(mcMatched[30:34], []byte{239, 1, 2, 4})
+	if out := sw.Ingress(0, mcMatched); len(out) == 0 {
+		t.Fatalf("LUT-matched multicast group 239.1.2.4 should still forward when 0x1C05 bit 10 is cleared")
 	}
 	a.WriteReg16(RegIGMPPort0Ctrl, 0x7D55)
 	if out := sw.Ingress(0, mcData); len(out) == 0 {

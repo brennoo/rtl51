@@ -41,7 +41,7 @@ const (
 	RTL8367RegUnknL2MCBehavior1      uint16 = 0x08D5
 	RTL8367RegQoSPriSelBase          uint16 = 0x0900
 	RTL8367RegQoSPriSelEnd           uint16 = 0x0903
-	RTL8367RegMirrorCtrl             uint16 = 0x09DA
+	RTL8367RegMirrorCtrl2            uint16 = 0x09DA
 	RTL8367RegMSTI0Ctrl0             uint16 = 0x0A00
 	RTL8367RegMSTI0Ctrl1             uint16 = 0x0A01
 	RTL8367RegLUTPort0LearnLimit     uint16 = 0x0A20
