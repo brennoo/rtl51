@@ -148,8 +148,10 @@ Live Horaco RTL8372 register readouts (under stock `SWTG124AS-v1.9` + `C6_RF` ru
 | `0x63E8`/`63F8`/`63FC`/`6400` | `0x02000200`/`0x200`/`0x200`/`0x200` | `cpuBit` (`0x200`) | **Confirmed** — CPU port 9 UP, 10G Full, TX+RX pause on. |
 | `0x63F0` / `0x63F4` (`LINKS`/`89`) | `0x00CC0000` / `0x00000020` | `0` / `0x40` | **Uncertain** — silicon reads `0x63F0` nibble 4/5 = `0xC` and `0x63F4` = `0x20` on detached Horaco vs SDK `linkSpeed10G=0x4` on port 9 (`0x40`). |
 | `0x6720` / `0x603C` (`CPUTAG`) | `0x00000401` / `0x00000200` | `0x00000500` / `0` | **Inferred** *(cold reset)* — Horaco reflects post-OEM writes (`0x6720` bits `[9:8]` cleared by RMW, `0x603C` bit 9 set). |
-| `0x6724` / `0x6738` (`EXT_CPU`/`EGR_TAG`) | `0x0000000F` / `0x0000003F` | `0x0000000F` / `0x000FFFFF` | **Confirmed** — `0x6724=0xF` unwritten by OEM; `0x6738` clears valid ports `3..9` from `0xFFFFF`. |
-| `0x7844`–`0x7860` (NIC regs) | `0x03FE`/`0x02FF`/`0x0400201B`/`0x1` | `0x06FF`/`0x04FF`/`0x0000201E`/`0` | **Confirmed** *(cold post-loader)* — `0x07FE`/`0x04FF`/`0x0000201B` observed before OEM runtime shrinks bounds. |
+| `0x6724` (`EXT_CPU_CTRL`) | `0x0000000F` | `0x0000000F` | **Confirmed** — unwritten by OEM. |
+| `0x6738` (`EGR_TAG`) | `0x0000003F` | `0x000FFFFF` | **Inferred** *(cold reset)* — untouched ports `0..2` remain `0x3F` after OEM clears ports `3..9`, consistent with reset `0xFFFFF`. |
+| `0x7848` (`NIC_RX_BUFF_CTRL`) | `0x02FF` (post-loader `0x04FF`) | `0x04FF` | **Confirmed** *(post-loader)* — matches cold post-bootloader readout `0x04FF` before OEM runtime shrinks bounds to `0x02FF` (pre-loader silicon reset unprobed). |
+| `0x7844` / `0x785C` / `0x7860` (NIC TX/RX ctrl) | `0x03FE` / `0x0400201B` / `0x1` (post-loader `0x07FE` / `0x0400201B` / `0x1`) | `0x06FF` / `0x0000201E` / `0` | **Inferred** *(cold reset / emulator convention)* — emulator differs from observed post-loader hardware values (`0x06FF` TX ring bound vs post-loader `0x07FE`; `0x0000201E` and `0` model pre-bootloader disabled RX/TX inferred from RMW before bootloader enables RX/TX and sets `0x0400201B`/`0x1`). |
 | `0x7F60` (`BOND_INFO`) | `0x00000FFE` | `0x2` (8372) / `0x3` (8373) | **Inferred** — board strap vs SDK `chip_mode` used by `HRRF_V200@0x96BCC` / `SWTG024AS@0x16C3`. |
 
 ---

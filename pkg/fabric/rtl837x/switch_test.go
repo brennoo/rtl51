@@ -1691,20 +1691,21 @@ func TestSwitchL2SVLAndBit29(t *testing.T) {
 	if idx := a.findL2(svlKey[0], svlKey[1]); idx < 0 || a.L2Table[idx][1]&regmap.RTL837xL2Word1IVLBit != 0 {
 		t.Fatalf("SVL learning did not write bit29=0 entry: idx=%d rec=%08X", idx, a.L2Table[max(0, idx)])
 	}
-	if _, p := lookup(a, macA, 10); p != 0 {
-		t.Fatalf("IVL lookup unexpectedly matched SVL entry on port %d", p)
+	if idx, p := lookup(a, macA, 10); idx >= 0 {
+		t.Fatalf("IVL lookup unexpectedly matched SVL entry at idx=%d on port %d", idx, p)
 	}
 
 	// Unicast to macA in VLAN 20 (same FID 3, SVL) forwards directly to port 1 without flooding.
 	if got := egressMask(sw.Ingress(2, eth(macA, macB, 20, 0x0800))); got != 1<<1 {
 		t.Fatalf("SVL unicast across VLAN 10->20 (FID 3) = 0x%03X, want port 1 only", got)
 	}
-	// Different FID (VLAN 30, FID 4) and IVL VLAN (VLAN 40) do not hit FID 3's SVL entry and flood instead.
-	if got := egressMask(sw.Ingress(2, eth(macA, macB, 30, 0x0800))); got == 1<<1 {
-		t.Fatalf("FID 4 VLAN 30 hit FID 3 SVL entry")
+	// Different FID (VLAN 30, FID 4) and IVL VLAN (VLAN 40) miss FID 3's SVL entry and flood to all other VLAN members.
+	wantFlood := uint16(allMbr) &^ (1 << 2)
+	if got := egressMask(sw.Ingress(2, eth(macA, macB, 30, 0x0800))); got != wantFlood {
+		t.Fatalf("FID 4 VLAN 30 egress = 0x%03X, want unknown-unicast flood 0x%03X", got, wantFlood)
 	}
-	if got := egressMask(sw.Ingress(2, eth(macA, macB, 40, 0x0800))); got == 1<<1 {
-		t.Fatalf("IVL VLAN 40 hit FID 3 SVL entry")
+	if got := egressMask(sw.Ingress(2, eth(macA, macB, 40, 0x0800))); got != wantFlood {
+		t.Fatalf("IVL VLAN 40 egress = 0x%03X, want unknown-unicast flood 0x%03X", got, wantFlood)
 	}
 
 	// LUT read method 0 (including nonzero bits [27:20] on SVL key), method 1, method 3, and method 7.
@@ -1726,12 +1727,21 @@ func TestSwitchL2SVLAndBit29(t *testing.T) {
 		t.Fatalf("SVL method 7 (SPA=1) = 0x%08X, want hit at %d", out, svlIdx)
 	}
 
-	// SVL L2MC entry (bit 29 = 0) is valid even with mask = 0, forwards via Switch, and walks via methods 4 and 6.
+	// SVL L2MC entry (bit 29 = 0) is valid even with mask = 0 (dropping instead of flooding), forwards via Switch, and walks via methods 4 and 6.
 	group := [6]byte{0x01, 0x00, 0x5E, 0x11, 0x22, 0x33}
-	mcZero := EncodeL2Multicast([6]byte{0x01, 0x00, 0x5E, 0x11, 0x22, 0x34}, 0, 3, false, 0)
+	groupZero := [6]byte{0x01, 0x00, 0x5E, 0x11, 0x22, 0x34}
+	groupUnknown := [6]byte{0x01, 0x00, 0x5E, 0x11, 0x22, 0x35}
+	mcZero := EncodeL2Multicast(groupZero, 0, 3, false, 0)
 	mcZeroIdx := writeL2(t, a, 0, mcZero)
 	if out := readL2(a, 1, uint32(mcZeroIdx)); out&(1<<12) == 0 {
 		t.Fatalf("SVL L2MC (bit29=0, mask=0) invalid on method 1: 0x%08X", out)
+	}
+	wantMCFlood := uint16(allMbr) &^ (1 << 1)
+	if got := egressMask(sw.Ingress(1, eth(groupUnknown, macA, 20, 0x0800))); got != wantMCFlood {
+		t.Fatalf("unknown multicast in VLAN 20 egress = 0x%03X, want flood 0x%03X", got, wantMCFlood)
+	}
+	if out := sw.Ingress(1, eth(groupZero, macA, 20, 0x0800)); len(out) != 0 {
+		t.Fatalf("SVL L2MC (bit29=0, mask=0) in VLAN 20 egressed %+v, want drop (no flood fallback)", out)
 	}
 	mcRec := EncodeL2Multicast(group, 0, 3, false, (1<<5)|(1<<6))
 	mcIdx := writeL2(t, a, 0, mcRec)
