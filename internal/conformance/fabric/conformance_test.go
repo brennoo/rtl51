@@ -29,7 +29,7 @@ func prepareRTL837xVendorL2(f fabric.Fabric) {
 	topo := rf.Topology()
 	allPorts := uint32(topo.FrontPortMask) | (uint32(1) << topo.CPUPort)
 
-	a.VLANTable[1] = allPorts | (allPorts << 10)
+	a.VLANTable[1] = regmap.RTL837xVLANTableIVLBit | allPorts | (allPorts << 10)
 	a.Regs[rtl837x.RegVLANCtrl] = 1 << 2
 	a.Regs[rtl837x.RegVLANPortIgrFltr] = allPorts
 	for p := range uint16(5) {
@@ -84,7 +84,7 @@ func readRTL837xPortLink(f fabric.Fabric, port uint8) fabricconf.PortLinkState {
 		Speed:      spd,
 		FullDuplex: a.Regs[rtl837x.RegLinksDuplex]&bit != 0,
 		TXPause:    a.Regs[rtl837x.RegLinksPause]&bit != 0,
-		RXPause:    a.Regs[rtl837x.RegLinksPause]&(bit<<16) != 0,
+		RXPause:    a.Regs[rtl837x.RegLinksRXPause]&bit != 0,
 	}
 }
 
@@ -125,7 +125,7 @@ func readRTL8367PortLink(f fabric.Fabric, port uint8) fabricconf.PortLinkState {
 
 func configureRTL837xVLAN(f fabric.Fabric, vid, mbr, untag uint16) {
 	a := f.(*rtl837x.Fabric).ASIC
-	a.VLANTable[vid&0x0FFF] = uint32(mbr&0x3FF) | (uint32(untag&0x3FF) << 10)
+	a.VLANTable[vid&0x0FFF] = regmap.RTL837xVLANTableIVLBit | uint32(mbr&0x3FF) | (uint32(untag&0x3FF) << 10)
 }
 
 func setRTL837xPortVLAN(f fabric.Fabric, port uint8, pvid uint16, aft fabric.AcceptFrameType, ingressFilter bool) {
@@ -233,9 +233,9 @@ func setRTL837xPortLearnLimit(f fabric.Fabric, port uint8, limit uint16, dropOnO
 	a := f.(*rtl837x.Fabric).ASIC
 	a.Regs[rtl837x.RegL2PortLearnLimit+4*uint16(port)] = uint32(limit)
 	if dropOnOver {
-		a.Regs[rtl837x.RegL2PortLimitAct] = 0
+		a.Regs[rtl837x.RegL2PortLimitAct] = regmap.RTL837xL2LimitActDrop
 	} else {
-		a.Regs[rtl837x.RegL2PortLimitAct] = 1
+		a.Regs[rtl837x.RegL2PortLimitAct] = regmap.RTL837xL2LimitActForward
 	}
 }
 

@@ -17,7 +17,7 @@ var specRTL837x = Spec{
 		FeaturePortLinkIRQ:   {Status: StatusSupported, Notes: "Reg 0x5F84/0x5F34/0x5F30 EX0 (int0_n) link-change IRQ (level & edge)"},
 		FeatureNICDMA:        {Status: StatusSupported, Notes: "Configurable RX/TX rings (0x7844/0x7848), enables/filters (0x785C/0x7860), 0x8899 v4 tag ctrl/reason (0x6720/0x603C), 0x6724 trap target, RX flags, split TX offloads, EX1"},
 		FeaturePHYMDIO:       {Status: StatusSupported, Notes: "Clause 45 copper PHY + SerDes indirect/direct pages"},
-		FeatureSoftReset:     {Status: StatusSupported, Notes: "RegReset chip reset (bit 0) and NIC reset (bit 2)"},
+		FeatureSoftReset:     {Status: StatusSupported, Notes: "RegReset (0x0024, default 0x0F80) chip reboot (bit 0), NIC reset (bit 2), DW8051 halt (bit 4), and switchcore+CPU reboot (bit 5)"},
 		FeatureMIB:           {Status: StatusSupported, Notes: "Per-port byte/pkt/discard MIB counters via RegStatGet"},
 		FeatureVLAN:          {Status: StatusSupported, Notes: "4K VLAN table, PVID, AFT, VID0_TYPE (0x4E14), ingress filter, egress tag modes (0x6738)"},
 		FeaturePortIsolation: {Status: StatusSupported, Notes: "RegPortIsolation per-port egress masks and per-port FE/Giga max frame length (0x1250)"},

@@ -100,9 +100,10 @@ func TestAttachDetachLinkState(t *testing.T) {
 		a.Regs[rtl837x.RegLinks] != 0 ||
 		a.Regs[rtl837x.RegLinks89] != linkSpeed10G<<4 ||
 		a.Regs[rtl837x.RegLinksDuplex] != 1<<rtl837x.CPUPort ||
-		a.Regs[rtl837x.RegLinksPause] != 0 {
-		t.Fatalf("power-on link regs: Sts=0x%08X Links=0x%08X Links89=0x%08X Duplex=0x%08X Pause=0x%08X",
-			a.Regs[rtl837x.RegLinksSts], a.Regs[rtl837x.RegLinks], a.Regs[rtl837x.RegLinks89], a.Regs[rtl837x.RegLinksDuplex], a.Regs[rtl837x.RegLinksPause])
+		a.Regs[rtl837x.RegLinksPause] != 1<<rtl837x.CPUPort ||
+		a.Regs[rtl837x.RegLinksRXPause] != 1<<rtl837x.CPUPort {
+		t.Fatalf("power-on link regs: Sts=0x%08X Links=0x%08X Links89=0x%08X Duplex=0x%08X TXPause=0x%08X RXPause=0x%08X",
+			a.Regs[rtl837x.RegLinksSts], a.Regs[rtl837x.RegLinks], a.Regs[rtl837x.RegLinks89], a.Regs[rtl837x.RegLinksDuplex], a.Regs[rtl837x.RegLinksPause], a.Regs[rtl837x.RegLinksRXPause])
 	}
 
 	for _, p := range []uint8{4, 8} {

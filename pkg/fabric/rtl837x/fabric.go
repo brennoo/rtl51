@@ -61,7 +61,12 @@ func New(cfg fabric.Config, cb fabric.Callbacks) (*Fabric, error) {
 	asic.OnRegRead = nic.HandleASICRead
 	asic.OnRegWrite = nic.HandleASICWrite
 	asic.OnNICReset = nic.Reset
+	asic.OnSwitchReset = func() {
+		nic.Reset()
+		sw.Reset()
+	}
 	asic.OnSoftReset = cb.OnSoftReset
+	asic.OnCPUHalt = cb.OnCPUHalt
 	nic.OnTXFrame = cb.OnCPUTX
 	nic.SwitchMAC = func() [6]byte { return sw.MAC }
 

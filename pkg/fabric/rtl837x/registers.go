@@ -94,7 +94,8 @@ const (
 	RegLinks           = regmap.RTL837xLinks           // speed nibble per port (ports 0..7)
 	RegLinks89         = regmap.RTL837xLinks89         // speed nibble per port (ports 8..9)
 	RegLinksDuplex     = regmap.RTL837xLinksDuplex     // bit p: full duplex [assumed]; LACP only runs on set ports [PROBE]
-	RegLinksPause      = regmap.RTL837xLinksPause      // bits 9:0 TX pause status, bits 25:16 RX pause status [PROBE]
+	RegLinksPause      = regmap.RTL837xLinksPause      // bits 9:0 TX pause status [SILICON]
+	RegLinksRXPause    = regmap.RTL837xLinksRXPause    // bits 9:0 RX pause status [SILICON]
 	RegNICBuffSizeCtrl = regmap.RTL837xNICBuffSizeCtrl // bits 10:0 TXSTOP_ADDR (inclusive last 8B TX slot)
 	RegNICRXBuffCtrl   = regmap.RTL837xNICRXBuffCtrl   // bits 10:0 RXSTOP_ADDR (inclusive last 8B RX slot)
 	RegNICRXCmd        = regmap.RTL837xNICRXCmd
@@ -118,10 +119,13 @@ const (
 	NICIntRXIE = regmap.RTL837xNICIntRXIE
 )
 
-// RegReset (0x0024) self-clearing software reset trigger bits [SDK/PROBE].
+// RegReset (0x0024) reset defaults and self-clearing software reset trigger bits [SDK/SILICON].
 const (
-	ResetChipBit   = regmap.RTL837xResetChipBit // full chip / SoC soft reset (SW_CHIP_RST / RESET_SOC_BIT)
-	ResetNICBit    = regmap.RTL837xResetNICBit  // CPU NIC DMA ring reset (SW_NIC_RST / RESET_NIC_BIT)
+	ResetDefault   = regmap.RTL837xResetDefault
+	ResetChipBit   = regmap.RTL837xResetChipBit   // bit 0: full chip / SoC soft reset (SW_CHIP_RST / RESET_SOC_BIT)
+	ResetNICBit    = regmap.RTL837xResetNICBit    // bit 2: CPU NIC DMA ring reset (SW_NIC_RST / RESET_NIC_BIT)
+	Reset8051Bit   = regmap.RTL837xReset8051Bit   // bit 4: DW8051 halt until chip reset or power-cycle [SILICON]
+	ResetSwitchBit = regmap.RTL837xResetSwitchBit // bit 5: full switchcore + DW8051 reboot through bootloader [SILICON]
 	ClkCtrlDefault = regmap.RTL837xClkCtrlDefault
 	IntrGlbLinkBit = regmap.RTL837xIntrGlbLinkBit
 )
@@ -216,10 +220,12 @@ type ASIC struct {
 	unsupported     soc.UnsupportedReporter
 	cyclesPerSecond atomic.Uint64
 
-	OnRegWrite  func(reg uint16, val uint32)
-	OnRegRead   func(reg uint16) (uint32, bool)
-	OnSoftReset func()
-	OnNICReset  func()
+	OnRegWrite    func(reg uint16, val uint32)
+	OnRegRead     func(reg uint16) (uint32, bool)
+	OnSoftReset   func()
+	OnCPUHalt     func()
+	OnSwitchReset func()
+	OnNICReset    func()
 }
 
 var rtl837xUnsupportedRegRules = []soc.UnsupportedRegRule{
@@ -294,27 +300,32 @@ func (a *ASIC) Reset() {
 }
 
 func (a *ASIC) initDefaults() {
+	// Silicon-verified identity and clock defaults (Horaco RTL8372 console probe):
+	// 0x0004 = chipID (0x83720000), 0x000C = 0x00200000 (locked; 0x202A6818 when bits [19:16] = 0xA),
+	// 0x0024 = 0x00000F80 (persistent strap/config bits [11:7]), 0x6040 = 0x00001101 (125 MHz).
 	a.Regs[RegModelNameInfo] = a.chipID
 	a.Regs[RegClkCtrl] = ClkCtrlDefault
 	a.cyclesPerSecond.Store(CyclesPerSecondFromClkCtrl(ClkCtrlDefault))
-	// RTL8373_CHIP_INFO_ADDR (0x000C): RL_VID (bits 31:28) = 2 (Rev C), RL_ID = 0x6818
-	a.Regs[RegChipInfo] = 0x20006818
-	// Deterministic non-zero chip UUID, lot number, and RNG seed for RTLPlayground LAA MAC & session IDs.
+	a.Regs[RegChipInfo] = regmap.RTL837xChipInfoDefault
+	a.Regs[RegReset] = ResetDefault
+	// Board-dependent / synthetic defaults (Horaco silicon: 0x0010=0x61B81615, 0x0014=0x53315054 "S1PT",
+	// 0x107C/0x1080 = live PRNG, 0x7F60 = 0x0FFE board strap).
 	a.Regs[RegChipUUID] = 0x52544C51
 	a.Regs[RegChipLotNo] = a.chipID >> 16
 	a.rngState = 0x52544C51
 	a.Regs[RegRandNum0] = a.rngState
 	a.Regs[RegRandNum1] = a.rngState ^ 0xA5A55A5A
-	// RTL8373_BOND_INFO_ADDR (0x7F60): chip_mode = 0x2 for RTL8372/8372N, 0x3 for RTL8373/8373N.
+	// RTL8373_BOND_INFO_ADDR (0x7F60): chip_mode = 0x2 for RTL8372/8372N, 0x3 for RTL8373/8373N [SDK/firmware].
 	if chip.ModelRTL8372.Matches(a.chipID) {
 		a.Regs[RegBondInfo] = 0x00000002
 	} else {
 		a.Regs[RegBondInfo] = 0x00000003
 	}
-	// Forwarding hardware power-on defaults: all ports STP-forwarding across 16 MSTIs, unisolated,
-	// full L2 learn capacity, all-port flood masks, RLDP TX mask, and 0x0FFFFFFF max L2 frame length.
+	// Forwarding defaults confirmed on Horaco silicon (0x4F80=1, 0x5384+4*p=0x1040, 0x1250+(p<<8)=0x0FFFFFFF,
+	// 0x5310..0x534C=0xFFFFF, 0x536C=0x3FF, 0x50C0..0x50E4=0x3FF/0x3F8, 0x1078=0x3FF, 0x6738=0xFFFFF pre-OEM):
+	// unprobed cold-reset flood masks 0x5360..0x5368/0x5370 default to chip ports (OEM clears CPU bit to 0x1F8).
 	ports := uint32(ChipPortMask(a.chipID))
-	a.Regs[RegL2PortLimitAct] = 1
+	a.Regs[RegL2PortLimitAct] = regmap.RTL837xL2LimitActDefault
 	var mstpDefault uint32
 	for p := range uint16(CPUPort + 1) {
 		if ports>>p&1 == 0 {
@@ -335,19 +346,22 @@ func (a *ASIC) initDefaults() {
 	}
 	a.Regs[RegRLDPTXPortMask] = regmap.RTL837xRLDPTXPortMaskDefault
 	a.Regs[RegVLANPortEgrTag] = regmap.RTL837xVLANPortEgrTagDefault
-	// GPIO Inputs: all high (reset button not pressed, SFP MOD_DEF0 high = no module or ready)
+	// GPIO Inputs: all high (reset button not pressed, SFP MOD_DEF0 high; board-dependent on silicon).
 	a.Regs[RegGPIOIn0] = 0xFFFFFFFF
 	a.Regs[RegGPIOIn1] = 0xFFFFFFFF
-	// Temperature sensor (~42 C)
+	// Temperature sensor (~42 C; unprobed synthetic vs Horaco 0x0340=0x00020FEB).
 	a.Regs[RegTMResult] = 0x00002A00
-	// Port link states: front ports start link-down until attached via Attach;
-	// only the CPU port (9) starts permanently up at 10G Full [SDK].
+	// Port link states confirmed on Horaco silicon: front ports down until attached; CPU port 9 permanently up
+	// at 10G Full with TX/RX pause enabled (0x63E8=0x02000200, 0x63F8=0x200, 0x63FC=0x200, 0x6400=0x200).
 	const cpuBit = uint32(1) << CPUPort
 	a.Regs[RegLinksSts] = cpuBit | cpuBit<<16
 	a.Regs[RegLinks] = 0
 	a.Regs[RegLinks89] = linkSpeed10G << (4 * (CPUPort - 8))
 	a.Regs[RegLinksDuplex] = cpuBit
-	a.Regs[RegLinksPause] = 0
+	a.Regs[RegLinksPause] = cpuBit
+	a.Regs[RegLinksRXPause] = cpuBit
+	// CPU tag & trap defaults: 0x6038=0x8899, 0x6724=0xF, 0x50BC=0x00020007 confirmed on Horaco silicon;
+	// 0x603C=0 and 0x6720=0x0500 bits [9:8] inferred cold-reset defaults before OEM init.
 	a.Regs[RegIGMPTrapCtrl] = regmap.RTL837xIGMPTrapDefault
 	a.Regs[RegCPUTagTPIDCtrl] = regmap.RTL837xCPUTagTPIDDefault
 	a.Regs[RegCPUTagAwareCtrl] = 0
@@ -554,8 +568,12 @@ func (a *ASIC) ReadReg(reg uint16) uint32 {
 		}
 	}
 	if reg == RegChipInfo {
-		// Always preserve RL_VID=2 (Rev C) in bits 31:28 and RL_ID=0x6818 in bits 15:0
-		return (a.Regs[RegChipInfo] & 0x0FFF0000) | 0x20006818
+		// Horaco RTL8372 silicon: 0x000C defaults to 0x00200000, echoes bits [19:16], and exposes
+		// RL_VID=2 (Rev C) + RL_ID=0x6818 (0x202A6818) only while bits [19:16] == 0xA.
+		if (a.Regs[RegChipInfo]&regmap.RTL837xChipInfoEnableMask)>>regmap.RTL837xChipInfoEnableShift == regmap.RTL837xChipInfoUnlockKey {
+			return regmap.RTL837xChipInfoUnlocked
+		}
+		return (a.Regs[RegChipInfo] & regmap.RTL837xChipInfoEnableMask) | regmap.RTL837xChipInfoDefault
 	}
 	return a.Regs[reg]
 }
@@ -579,22 +597,35 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 
 	switch reg {
 	case RegReset:
-		// All bits in 0x0024 (ResetChipBit bit 0, ResetNICBit bit 2, etc.) are self-clearing reset triggers.
-		a.Regs[RegReset] = 0
-		switch {
-		case val&ResetChipBit != 0:
+		// Persist non-trigger bits (e.g. [11:7] = 0x0F80) and self-clear only software reset trigger bits.
+		a.Regs[RegReset] = val &^ regmap.RTL837xResetTriggerMask
+		if val&(ResetChipBit|ResetSwitchBit) != 0 {
 			if a.OnSoftReset != nil {
 				a.OnSoftReset()
 			} else {
 				a.Reset()
-				if a.OnNICReset != nil {
-					a.OnNICReset()
+				a.runSwitchOrNICResetCallbacks()
+				if a.cpu != nil {
+					a.cpu.Reset()
 				}
 			}
-		case val&ResetNICBit != 0:
+			if val&ResetSwitchBit != 0 {
+				a.emitResetTrace("switch-reset")
+			}
+			break
+		}
+		if val&ResetNICBit != 0 {
 			a.initNICDefaults()
 			if a.OnNICReset != nil {
 				a.OnNICReset()
+			}
+			a.emitResetTrace("nic-reset")
+		}
+		if val&Reset8051Bit != 0 {
+			if a.OnCPUHalt != nil {
+				a.OnCPUHalt()
+			} else if a.cpu != nil {
+				a.cpu.Halt()
 			}
 		}
 
@@ -752,6 +783,24 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 
 	if a.OnRegWrite != nil {
 		a.OnRegWrite(reg, val)
+	}
+}
+
+func (a *ASIC) runSwitchOrNICResetCallbacks() {
+	if a.OnSwitchReset != nil {
+		a.OnSwitchReset()
+	} else if a.OnNICReset != nil {
+		a.OnNICReset()
+	}
+}
+
+func (a *ASIC) emitResetTrace(op string) {
+	if tr := a.tracer.Load(); tr.Enabled(soc.TraceReset) {
+		tr.EmitCPU(soc.TraceReset, a.cpu, soc.TraceEvent{
+			Op:     op,
+			Target: "rtl837x",
+			Detail: "reg=0x0024",
+		})
 	}
 }
 

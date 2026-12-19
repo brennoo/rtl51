@@ -729,7 +729,8 @@ func TestSwitchL2Counters(t *testing.T) {
 }
 
 func TestSwitchLearnLimit(t *testing.T) {
-	for _, act := range []uint32{0, 1} {
+	// RegL2PortLimitAct[1:0]: 0 = forward, 1 = drop, 2 = trap to CPU.
+	for _, act := range []uint32{regmap.RTL837xL2LimitActForward, regmap.RTL837xL2LimitActDrop, regmap.RTL837xL2LimitActTrap} {
 		sw, a := newVendorSwitch(t, chip8373)
 		a.Regs[RegL2PortLimitAct] = act
 		a.Regs[RegL2PortLearnLimit+4*1] = 1
@@ -738,12 +739,23 @@ func TestSwitchLearnLimit(t *testing.T) {
 		if i, _ := lookup(a, macB, 1); i >= 0 {
 			t.Fatalf("act %d: learned past the port limit", act)
 		}
-		if forwarded := out != nil; forwarded != (act == 1) {
-			t.Fatalf("act %d: over-limit frame forwarded = %v", act, forwarded)
+		switch act {
+		case regmap.RTL837xL2LimitActForward:
+			if egressMask(out) == 0 || egressMask(out) == cpuMask {
+				t.Fatalf("act %d: over-limit frame not flooded, got %+v", act, out)
+			}
+		case regmap.RTL837xL2LimitActDrop:
+			if out != nil {
+				t.Fatalf("act %d: over-limit frame not dropped, got %+v", act, out)
+			}
+		case regmap.RTL837xL2LimitActTrap:
+			if egressMask(out) != cpuMask {
+				t.Fatalf("act %d: over-limit frame not trapped to CPU, got %+v", act, out)
+			}
 		}
 		wantLearnCounts(t, a, map[uint16]uint32{1: 1})
 
-		// SRAM full: CAM is never allocated.
+		// SRAM + CAM full: honors RegL2PortLimitAct.
 		for i := range a.L2Table {
 			if !a.isL2EntryValid(i) {
 				a.putL2(i, EncodeL2Unicast([6]byte{0x02, 0x10, 0, 0, byte(i >> 8), byte(i)}, 1, 5, true, 7))
@@ -753,8 +765,19 @@ func TestSwitchLearnLimit(t *testing.T) {
 		if i, _ := lookup(a, macC, 1); i >= 0 {
 			t.Fatalf("act %d: learned into a full table", act)
 		}
-		if forwarded := out != nil; forwarded != (act == 1) {
-			t.Fatalf("act %d: frame with a full table forwarded = %v", act, forwarded)
+		switch act {
+		case regmap.RTL837xL2LimitActForward:
+			if egressMask(out) == 0 || egressMask(out) == cpuMask {
+				t.Fatalf("act %d: full-table frame not flooded, got %+v", act, out)
+			}
+		case regmap.RTL837xL2LimitActDrop:
+			if out != nil {
+				t.Fatalf("act %d: full-table frame not dropped, got %+v", act, out)
+			}
+		case regmap.RTL837xL2LimitActTrap:
+			if egressMask(out) != cpuMask {
+				t.Fatalf("act %d: full-table frame not trapped to CPU, got %+v", act, out)
+			}
 		}
 	}
 }
@@ -1302,15 +1325,15 @@ func TestL2HardwareHashAndBucketCollisions(t *testing.T) {
 	if a.Regs[RegTblData0]&(1<<12) != 0 {
 		t.Fatalf("write after 4 SRAM + 64 CAM full unexpectedly succeeded: 0x%08X", a.Regs[RegTblData0])
 	}
-	// Frame ingress when SRAM bucket + all 64 CAM slots are full honors RegL2PortLimitAct (0 = drop, 1 = forward).
+	// Frame ingress when SRAM bucket + all 64 CAM slots are full honors RegL2PortLimitAct (1 = drop, 0 = forward).
 	macFull := collMAC(l2Ways + l2CAMSize)
-	a.Regs[RegL2PortLimitAct] = 0
+	a.Regs[RegL2PortLimitAct] = regmap.RTL837xL2LimitActDrop
 	if out := sw.Ingress(5, eth(bcast, macFull, -1, 0x0806)); out != nil {
-		t.Fatalf("bucket+CAM full with act=0 forwarded: %+v", out)
+		t.Fatalf("bucket+CAM full with act=1 (drop) forwarded: %+v", out)
 	}
-	a.Regs[RegL2PortLimitAct] = 1
+	a.Regs[RegL2PortLimitAct] = regmap.RTL837xL2LimitActForward
 	if out := sw.Ingress(5, eth(bcast, macFull, -1, 0x0806)); out == nil {
-		t.Fatal("bucket+CAM full with act=1 dropped")
+		t.Fatal("bucket+CAM full with act=0 (forward) dropped")
 	}
 
 	// ENTRY_CLR (bit 18) clears CAM slot 4096 (0x43000) and SRAM way 1, allowing reclamation in order.
@@ -1437,12 +1460,12 @@ func TestSwitchMSTPAll16Instances(t *testing.T) {
 		a.SetPortAttached(p, true)
 	}
 	allMbr := uint32(0x3FF)
-	a.VLANTable[10] = (3 << 20) | allMbr  // MSTI 3
-	a.VLANTable[20] = (15 << 20) | allMbr // MSTI 15
-	a.Regs[RegMSTPState+4*3] &^= 3 << 2   // port 1 Disabled on MSTI 3
-	a.Regs[RegMSTPState+4*3] |= 1 << 2    // port 1 Blocking on MSTI 3
-	a.Regs[RegMSTPState+4*15] &^= 3 << 2  // port 1 Disabled on MSTI 15
-	a.Regs[RegMSTPState+4*15] |= 2 << 2   // port 1 Learning on MSTI 15
+	a.VLANTable[10] = regmap.RTL837xVLANTableIVLBit | (3 << 20) | allMbr  // MSTI 3
+	a.VLANTable[20] = regmap.RTL837xVLANTableIVLBit | (15 << 20) | allMbr // MSTI 15
+	a.Regs[RegMSTPState+4*3] &^= 3 << 2                                   // port 1 Disabled on MSTI 3
+	a.Regs[RegMSTPState+4*3] |= 1 << 2                                    // port 1 Blocking on MSTI 3
+	a.Regs[RegMSTPState+4*15] &^= 3 << 2                                  // port 1 Disabled on MSTI 15
+	a.Regs[RegMSTPState+4*15] |= 2 << 2                                   // port 1 Learning on MSTI 15
 
 	// Port 1 forwards on VLAN 1 (MSTI 0), blocks VLAN 10 (MSTI 3), and learns-only on VLAN 20 (MSTI 15).
 	if out := sw.Ingress(1, eth(bcast, macA, 1, 0x0806)); len(out) == 0 {
@@ -1647,5 +1670,92 @@ func TestSwitchVID0Type(t *testing.T) {
 	}
 	if _, p := lookup(a, macA, 0); p != 1 {
 		t.Fatalf("VID0_TYPE=1 did not learn under VID 0 (port %d)", p)
+	}
+}
+
+func TestSwitchL2SVLAndBit29(t *testing.T) {
+	sw, a := newVendorSwitch(t, chip8373)
+	for p := range uint8(CPUPort) {
+		a.SetPortAttached(p, true)
+	}
+	allMbr := uint32(0x3FF)
+	// VLAN 10 & 20 share FID=3 with SVL (bit 25 = 0); VLAN 30 has FID=4 (SVL); VLAN 40 has IVL (bit 25 = 1).
+	a.VLANTable[10] = (3 << 20) | allMbr
+	a.VLANTable[20] = (3 << 20) | allMbr
+	a.VLANTable[30] = (4 << 20) | allMbr
+	a.VLANTable[40] = regmap.RTL837xVLANTableIVLBit | (3 << 20) | allMbr
+
+	// Learn macA on port 1 in SVL VLAN 10 (FID 3).
+	sw.Ingress(1, eth(bcast, macA, 10, 0x0806))
+	svlKey := EncodeL2UnicastSVL(macA, 3, 0, false, 0)
+	if idx := a.findL2(svlKey[0], svlKey[1]); idx < 0 || a.L2Table[idx][1]&regmap.RTL837xL2Word1IVLBit != 0 {
+		t.Fatalf("SVL learning did not write bit29=0 entry: idx=%d rec=%08X", idx, a.L2Table[max(0, idx)])
+	}
+	if _, p := lookup(a, macA, 10); p != 0 {
+		t.Fatalf("IVL lookup unexpectedly matched SVL entry on port %d", p)
+	}
+
+	// Unicast to macA in VLAN 20 (same FID 3, SVL) forwards directly to port 1 without flooding.
+	if got := egressMask(sw.Ingress(2, eth(macA, macB, 20, 0x0800))); got != 1<<1 {
+		t.Fatalf("SVL unicast across VLAN 10->20 (FID 3) = 0x%03X, want port 1 only", got)
+	}
+	// Different FID (VLAN 30, FID 4) and IVL VLAN (VLAN 40) do not hit FID 3's SVL entry and flood instead.
+	if got := egressMask(sw.Ingress(2, eth(macA, macB, 30, 0x0800))); got == 1<<1 {
+		t.Fatalf("FID 4 VLAN 30 hit FID 3 SVL entry")
+	}
+	if got := egressMask(sw.Ingress(2, eth(macA, macB, 40, 0x0800))); got == 1<<1 {
+		t.Fatalf("IVL VLAN 40 hit FID 3 SVL entry")
+	}
+
+	// LUT read method 0 (including nonzero bits [27:20] on SVL key), method 1, method 3, and method 7.
+	svlIdx := a.findL2(svlKey[0], svlKey[1])
+	a.Regs[RegTblDataInA] = svlKey[0]
+	a.Regs[RegTblDataInB] = svlKey[1] | (0x10 << 16) // upper bits [27:20] ignored for SVL
+	if out := readL2(a, 0, 0); out&(1<<12) == 0 || int(out&0xFFF) != svlIdx {
+		t.Fatalf("SVL method 0 lookup = 0x%08X, want hit at %d", out, svlIdx)
+	}
+	if out := readL2(a, 1, uint32(svlIdx)); out&(1<<12) == 0 || int(out&0xFFF) != svlIdx {
+		t.Fatalf("SVL method 1 lookup = 0x%08X, want hit at %d", out, svlIdx)
+	}
+	if out := readL2(a, 3, uint32(svlIdx)); out&(1<<12) == 0 || int(out&0xFFF) != svlIdx {
+		t.Fatalf("SVL method 3 (NEXT_L2UC) = 0x%08X, want hit at %d", out, svlIdx)
+	}
+	a.Regs[RegTblData0] = (7 << 14) | (1 << regmap.RTL837xTblData0PortNumShift)
+	a.WriteReg(RegTblCtrl, tblCmd(uint32(svlIdx), 0x04, false))
+	if out := a.Regs[RegTblData0]; out&(1<<12) == 0 || int(out&0xFFF) != svlIdx {
+		t.Fatalf("SVL method 7 (SPA=1) = 0x%08X, want hit at %d", out, svlIdx)
+	}
+
+	// SVL L2MC entry (bit 29 = 0) is valid even with mask = 0, forwards via Switch, and walks via methods 4 and 6.
+	group := [6]byte{0x01, 0x00, 0x5E, 0x11, 0x22, 0x33}
+	mcZero := EncodeL2Multicast([6]byte{0x01, 0x00, 0x5E, 0x11, 0x22, 0x34}, 0, 3, false, 0)
+	mcZeroIdx := writeL2(t, a, 0, mcZero)
+	if out := readL2(a, 1, uint32(mcZeroIdx)); out&(1<<12) == 0 {
+		t.Fatalf("SVL L2MC (bit29=0, mask=0) invalid on method 1: 0x%08X", out)
+	}
+	mcRec := EncodeL2Multicast(group, 0, 3, false, (1<<5)|(1<<6))
+	mcIdx := writeL2(t, a, 0, mcRec)
+	if got := egressMask(sw.Ingress(1, eth(group, macA, 20, 0x0800))); got != (1<<5)|(1<<6) {
+		t.Fatalf("SVL L2MC forward in VLAN 20 (FID 3) = 0x%03X, want 0x060", got)
+	}
+	if out := readL2(a, 4, uint32(mcIdx)); out&(1<<12) == 0 || out&0xFFF != mcIdx {
+		t.Fatalf("SVL L2MC method 4 = 0x%08X, want hit at %d", out, mcIdx)
+	}
+	if out := readL2(a, 6, uint32(mcIdx)); out&(1<<12) == 0 || out&0xFFF != mcIdx {
+		t.Fatalf("SVL L2MC method 6 = 0x%08X, want hit at %d", out, mcIdx)
+	}
+
+	// FlushByVID skips SVL entries; FlushByFID removes them.
+	a.Regs[RegL2FlushMode] = 1 // ByPortVID
+	a.Regs[RegL2FlushXID] = 3
+	a.WriteReg(RegL2FlushCtrl, 0x10000|(1<<1))
+	if !a.isL2EntryValid(svlIdx) {
+		t.Fatal("FlushByVID removed SVL entry")
+	}
+	a.Regs[RegL2FlushMode] = 2 // ByPortFID
+	a.Regs[RegL2FlushXID] = 3 << 16
+	a.WriteReg(RegL2FlushCtrl, 0x10000|(1<<1))
+	if a.isL2EntryValid(svlIdx) {
+		t.Fatal("FlushByFID did not remove SVL entry")
 	}
 }

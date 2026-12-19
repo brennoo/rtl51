@@ -22,8 +22,11 @@ func TestPowerOnLinkState(t *testing.T) {
 		if got := a.Regs[RegLinksDuplex]; got != 1<<CPUPort {
 			t.Fatalf("chip 0x%08X: RegLinksDuplex = 0x%08X, want 0x%08X", chipID, got, uint32(1<<CPUPort))
 		}
-		if got := a.Regs[RegLinksPause]; got != 0 {
-			t.Fatalf("chip 0x%08X: RegLinksPause = 0x%08X, want 0", chipID, got)
+		if got := a.Regs[RegLinksPause]; got != 1<<CPUPort {
+			t.Fatalf("chip 0x%08X: RegLinksPause = 0x%08X, want 0x%08X", chipID, got, uint32(1<<CPUPort))
+		}
+		if got := a.Regs[RegLinksRXPause]; got != 1<<CPUPort {
+			t.Fatalf("chip 0x%08X: RegLinksRXPause = 0x%08X, want 0x%08X", chipID, got, uint32(1<<CPUPort))
 		}
 	}
 
@@ -36,7 +39,7 @@ func TestPowerOnLinkState(t *testing.T) {
 		if a72.Regs[RegLinksSts]&(1<<p|1<<(16+p)) != 0 {
 			t.Fatalf("RTL8372 absent port %d came up: RegLinksSts=0x%08X", p, a72.Regs[RegLinksSts])
 		}
-		if a72.Regs[RegLinks]&(0xF<<(4*p)) != 0 || a72.Regs[RegLinksDuplex]&(1<<p) != 0 || a72.Regs[RegLinksPause]&(1<<p|1<<(16+p)) != 0 {
+		if a72.Regs[RegLinks]&(0xF<<(4*p)) != 0 || a72.Regs[RegLinksDuplex]&(1<<p) != 0 || a72.Regs[RegLinksPause]&(1<<p|1<<(16+p)) != 0 || a72.Regs[RegLinksRXPause]&(1<<p) != 0 {
 			t.Fatalf("RTL8372 absent port %d polluted status regs", p)
 		}
 	}
@@ -56,9 +59,9 @@ func TestCopperPHYConfigReflection(t *testing.T) {
 			t.Fatalf("link up = %v, want %v (RegLinksSts=0x%08X)", up, wantUp, a.Regs[RegLinksSts])
 		}
 		if !wantUp {
-			if a.Regs[RegLinksSts]&(bit|bit<<16) != 0 || a.Regs[RegLinks]>>(4*p)&0xF != 0 || a.Regs[RegLinksDuplex]&bit != 0 || a.Regs[RegLinksPause]&(bit|bit<<16) != 0 {
-				t.Fatalf("link-down port %d left stale bits: Sts=0x%08X Links=0x%08X Duplex=0x%08X Pause=0x%08X",
-					p, a.Regs[RegLinksSts], a.Regs[RegLinks], a.Regs[RegLinksDuplex], a.Regs[RegLinksPause])
+			if a.Regs[RegLinksSts]&(bit|bit<<16) != 0 || a.Regs[RegLinks]>>(4*p)&0xF != 0 || a.Regs[RegLinksDuplex]&bit != 0 || a.Regs[RegLinksPause]&(bit|bit<<16) != 0 || a.Regs[RegLinksRXPause]&bit != 0 {
+				t.Fatalf("link-down port %d left stale bits: Sts=0x%08X Links=0x%08X Duplex=0x%08X TXPause=0x%08X RXPause=0x%08X",
+					p, a.Regs[RegLinksSts], a.Regs[RegLinks], a.Regs[RegLinksDuplex], a.Regs[RegLinksPause], a.Regs[RegLinksRXPause])
 			}
 			return
 		}
@@ -70,10 +73,13 @@ func TestCopperPHYConfigReflection(t *testing.T) {
 		}
 		wantPause := uint32(0)
 		if wantFlow {
-			wantPause = bit | bit<<16
+			wantPause = bit
 		}
 		if got := a.Regs[RegLinksPause] & (bit | bit<<16); got != wantPause {
-			t.Fatalf("pause bits = 0x%08X, want 0x%08X", got, wantPause)
+			t.Fatalf("TX pause bits = 0x%08X, want 0x%08X", got, wantPause)
+		}
+		if got := a.Regs[RegLinksRXPause] & bit; got != wantPause {
+			t.Fatalf("RX pause bits = 0x%08X, want 0x%08X", got, wantPause)
 		}
 	}
 
@@ -130,11 +136,14 @@ func TestCopperPHYConfigReflection(t *testing.T) {
 	a.writePHY(uint32(p), 7, 0x0010, 0x0C00)
 	checkPort(true, linkSpeed1000M, true, true)
 
-	// Asymmetric pause alone (0x0800) enables TX pause only (bit) while keeping RX pause (bit<<16) clear.
+	// Asymmetric pause alone (0x0800) enables TX pause only in 0x63FC while keeping 0x63FC[25:16] and 0x6400 RX pause clear.
 	a.writePHY(uint32(p), 7, 0x0010, 0x0800)
 	bit := uint32(1) << p
 	if got := a.Regs[RegLinksPause] & (bit | bit<<16); got != bit {
-		t.Fatalf("asymmetric pause bits = 0x%08X, want TX-only 0x%08X", got, bit)
+		t.Fatalf("asymmetric TX pause bits = 0x%08X, want TX-only 0x%08X", got, bit)
+	}
+	if got := a.Regs[RegLinksRXPause] & bit; got != 0 {
+		t.Fatalf("asymmetric RX pause bits = 0x%08X, want 0", got)
 	}
 
 	// RTL8372 port 3 supports 5G/10GBASE-T while ports 4..7 cap at 2.5G even if 0x1180 is broadcast.
@@ -194,8 +203,8 @@ func TestSFPSerDesConfigReflection(t *testing.T) {
 	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed100M {
 		t.Fatalf("SDS 1 100BASE-FX speed = 0x%X, want 0x%X", got, linkSpeed100M)
 	}
-	if a.Regs[RegLinksPause]&(1<<8|1<<24) != (1<<8 | 1<<24) {
-		t.Fatalf("SDS 1 100M flow control not set: 0x%08X", a.Regs[RegLinksPause])
+	if a.Regs[RegLinksPause]&(1<<8|1<<24) != (1<<8) || a.Regs[RegLinksRXPause]&(1<<8) != (1<<8) {
+		t.Fatalf("SDS 1 100M flow control not set: TX=0x%08X RX=0x%08X", a.Regs[RegLinksPause], a.Regs[RegLinksRXPause])
 	}
 
 	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|sdsMode1000BaseX<<5)
@@ -203,8 +212,8 @@ func TestSFPSerDesConfigReflection(t *testing.T) {
 	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed1000M {
 		t.Fatalf("SDS 1 1000BASE-X speed = 0x%X, want 0x%X", got, linkSpeed1000M)
 	}
-	if a.Regs[RegLinksPause]&(1<<8|1<<24) != (1<<8 | 1<<24) {
-		t.Fatalf("SDS 1 1000M flow control not set: 0x%08X", a.Regs[RegLinksPause])
+	if a.Regs[RegLinksPause]&(1<<8|1<<24) != (1<<8) || a.Regs[RegLinksRXPause]&(1<<8) != (1<<8) {
+		t.Fatalf("SDS 1 1000M flow control not set: TX=0x%08X RX=0x%08X", a.Regs[RegLinksPause], a.Regs[RegLinksRXPause])
 	}
 
 	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|sdsMode2500BaseX<<5)
@@ -212,8 +221,8 @@ func TestSFPSerDesConfigReflection(t *testing.T) {
 	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed2500M {
 		t.Fatalf("SDS 1 2500BASE-X speed = 0x%X, want 0x%X", got, linkSpeed2500M)
 	}
-	if a.Regs[RegLinksPause]&(1<<8|1<<24) != 0 {
-		t.Fatalf("SDS 1 2500M flow control not cleared: 0x%08X", a.Regs[RegLinksPause])
+	if a.Regs[RegLinksPause]&(1<<8|1<<24) != 0 || a.Regs[RegLinksRXPause]&(1<<8) != 0 {
+		t.Fatalf("SDS 1 2500M flow control not cleared: TX=0x%08X RX=0x%08X", a.Regs[RegLinksPause], a.Regs[RegLinksRXPause])
 	}
 
 	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|sdsMode10GBaseR<<5)
@@ -221,8 +230,8 @@ func TestSFPSerDesConfigReflection(t *testing.T) {
 	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed10G {
 		t.Fatalf("SDS 1 10GBASE-R speed = 0x%X, want 0x%X", got, linkSpeed10G)
 	}
-	if a.Regs[RegLinksPause]&(1<<8|1<<24) != (1<<8 | 1<<24) {
-		t.Fatalf("SDS 1 10G flow control not set: 0x%08X", a.Regs[RegLinksPause])
+	if a.Regs[RegLinksPause]&(1<<8|1<<24) != (1<<8) || a.Regs[RegLinksRXPause]&(1<<8) != (1<<8) {
+		t.Fatalf("SDS 1 10G flow control not set: TX=0x%08X RX=0x%08X", a.Regs[RegLinksPause], a.Regs[RegLinksRXPause])
 	}
 
 	// Disable SDS 0 (port 3).

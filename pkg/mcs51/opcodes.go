@@ -54,8 +54,8 @@ func (c *CPU) Step() uint32 {
 	before := c.Cycles
 	c.irqInhibit = false
 	pcon := c.SFR[SFR_PCON-0x80]
-	if (pcon & pconStop) != 0 {
-		// DW8051 Stop Mode (PCON.1): CPU core and on-chip timers remain halted until Reset().
+	if c.inStopMode() {
+		// DW8051 Stop Mode (PCON.1) or external Halt(): CPU core and on-chip timers remain halted until Reset().
 		// Advance CPU.Cycles by 1 so cycle-bounded callers (StepBatch, -max-cycles, pacing) remain monotonic.
 		c.Cycles++
 		return 1

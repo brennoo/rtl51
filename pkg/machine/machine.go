@@ -116,6 +116,7 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 	}
 	fab, err := desc.FabricCtor(fabCfg, fabric.Callbacks{
 		OnSoftReset: m.softReset,
+		OnCPUHalt:   m.cpuHalt,
 		OnCPUTX:     m.handleCPUTX,
 	})
 	if err != nil {
@@ -183,6 +184,17 @@ func (m *Machine) softReset() {
 			Op:     "soft-reset",
 			Target: string(m.Fabric.Topology().Family),
 			Detail: fmt.Sprintf("reset_count=%d", n),
+		})
+	}
+}
+
+func (m *Machine) cpuHalt() {
+	m.CPU.Halt()
+	if m.Tracer.Enabled(soc.TraceReset) {
+		m.Tracer.EmitCPU(soc.TraceReset, m.CPU, soc.TraceEvent{
+			Op:     "cpu-halt",
+			Target: string(m.Fabric.Topology().Family),
+			Detail: "reg=0x0024",
 		})
 	}
 }

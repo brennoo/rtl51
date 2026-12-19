@@ -2855,3 +2855,38 @@ func TestInterruptLatencyClk12PrescalerAndMasking(t *testing.T) {
 		t.Fatalf("PFI with EA=0: dt=%d PC=0x%04X, want dt=%d PC=0x%04X", dt, cpu.PC, 1+vectorCycles, VecPFI)
 	}
 }
+
+func TestCPUHaltAndReset(t *testing.T) {
+	cpu := newIRQTestCPU(0x04, 0x04, 0x04) // INC A
+	cpu.SetRawSFR(SFR_CKCON, ckconReset|ckconT0M)
+	cpu.SetRawSFR(SFR_TMOD, 0x01)
+	cpu.SetRawSFR(SFR_TL0, 0x10)
+	cpu.SetRawSFR(SFR_TCON, 0x10) // TR0=1
+
+	cpu.Step() // PC: 0x80 -> 0x81, A=1, TL0=0x11
+	pcBeforeHalt := cpu.PC
+	tl0BeforeHalt := cpu.RawSFR(SFR_TL0)
+
+	cpu.Halt()
+	if !cpu.Halted() || cpu.RawSFR(SFR_PCON)&pconStop != 0 {
+		t.Fatalf("after Halt(): Halted=%v PCON=0x%02X", cpu.Halted(), cpu.RawSFR(SFR_PCON))
+	}
+
+	cyclesBefore := cpu.Cycles
+	for range 5 {
+		if dt := cpu.Step(); dt != 1 {
+			t.Fatalf("halted Step() dt = %d, want 1", dt)
+		}
+	}
+	if cpu.PC != pcBeforeHalt || cpu.A() != 1 || cpu.RawSFR(SFR_TL0) != tl0BeforeHalt {
+		t.Fatalf("halted CPU advanced state: PC=0x%04X A=%d TL0=0x%02X", cpu.PC, cpu.A(), cpu.RawSFR(SFR_TL0))
+	}
+	if cpu.Cycles != cyclesBefore+5 {
+		t.Fatalf("halted Cycles = %d, want %d", cpu.Cycles, cyclesBefore+5)
+	}
+
+	cpu.Reset()
+	if cpu.Halted() || cpu.PC != VecReset {
+		t.Fatalf("after Reset(): Halted=%v PC=0x%04X", cpu.Halted(), cpu.PC)
+	}
+}

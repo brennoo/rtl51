@@ -29,7 +29,7 @@ const (
 	RegRMACfg             = regmap.RTL837xRMACfg         // bit 3: LLDP_EN
 	RegTrkMbrCtrl         = regmap.RTL837xTrkMbrCtrl     // TRK_MBR_CTRL + 4*group (4 groups), member chip ports
 	RegTrkHashCtrl        = regmap.RTL837xTrkHashCtrl    // TRK_HASH_CTRL + 4*group, bits 6:0: SPA SMAC DMAC SIP DIP SPORT DPORT
-	RegL2PortLimitAct     = regmap.RTL837xL2PortLimitAct // bit 0: over-limit frames are forwarded (RP; the SDK maps 1 to drop)
+	RegL2PortLimitAct     = regmap.RTL837xL2PortLimitAct // bits 1:0: over-limit action (0=forward, 1=drop, 2=trap to CPU) [SDK/C6_RF@0x04DCE5]
 	RegPortIsolation      = regmap.RTL837xPortIsolation  // + 4*port, allowed egress ports
 	RegIGMPPortCtrl       = regmap.RTL837xIGMPPortCtrl   // + 4*port, 2-bit ops: IGMPv1/v2/v3 at 0/2/4, MLDv1/v2 at 6/8
 	RegMSTPState          = regmap.RTL837xMSTPState      // + 4*msti (MSTI 0..15), 2 bits/port
@@ -106,6 +106,11 @@ func (s *Switch) vlan(vid uint16) (members, untag uint16) {
 
 func (s *Switch) vlanMSTI(vid uint16) uint8 {
 	return uint8((s.asic.VLANTable[vid&0x0FFF] >> 20) & 0x0F)
+}
+
+func (s *Switch) vlanLearning(vid uint16) (fid uint8, ivl bool) {
+	v := s.asic.VLANTable[vid&0x0FFF]
+	return uint8((v >> 20) & 0x0F), v&regmap.RTL837xVLANTableIVLBit != 0
 }
 
 // stpState reads MSTI msti (0..15); the CPU always forwards (firmware leaves its bits 00) [PROBE].
@@ -259,7 +264,17 @@ func (s *Switch) ingressForward(port uint8, raw []byte, fp *fabric.Frame) []Egre
 		s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "vlan-aft-or-igr-filter", "", nil)
 		return nil
 	}
-	if !s.learn(port, &f, vid) {
+	allow, trap := s.learn(port, &f, vid)
+	if trap {
+		out := s.trap(&f, port, TrapReasonFwd)
+		if len(out) == 0 {
+			s.emitExplain(port, raw, &f, vid, 0, fabric.ActionDrop, "learn-limit-cpu-drop", "", nil)
+			return nil
+		}
+		s.emitExplain(port, raw, &f, vid, uint16(1)<<out[0].Port, fabric.ActionTrap, "", "learn-limit", out)
+		return out
+	}
+	if !allow {
 		s.emitExplain(port, raw, &f, vid, 0, fabric.ActionDrop, "learn-limit", "", nil)
 		return nil
 	}
@@ -472,35 +487,43 @@ func (s *Switch) classify(p uint8, f *fabric.Frame, filter bool) (uint16, bool) 
 	return vid, true
 }
 
-// learn upserts (SA, VID) -> p with age 7, never over a static entry [RS] and never for the switch's
-// own MAC (so a looped CPU frame can't hijack unicast traffic away from CPUPort). It returns false when
-// the port's learn limit or a full SRAM makes RegL2PortLimitAct drop the frame [RP].
-func (s *Switch) learn(p uint8, f *fabric.Frame, vid uint16) bool {
+// learn upserts (SA, VID/FID) -> p with age 7, never over a static entry [RS] and never for the switch's
+// own MAC (so a looped CPU frame can't hijack unicast traffic away from CPUPort). When the port's learn
+// limit or full SRAM+CAM prevents learning, RegL2PortLimitAct[1:0] selects forward (0), drop (1), or trap (2).
+func (s *Switch) learn(p uint8, f *fabric.Frame, vid uint16) (allow, trap bool) {
 	sa := [6]byte(f.Src())
 	if !fabric.IsLearnableSourceMAC(sa, s.MAC) {
-		return true
+		return true, false
 	}
 	a := s.asic
-	rec := EncodeL2Unicast(sa, vid, p, false, 7)
+	fid, ivl := s.vlanLearning(vid)
+	rec := encodeL2UnicastScoped(sa, vid, fid, ivl, p, false, 7)
 	idx := a.findL2(rec[0], rec[1])
 	if idx >= 0 {
 		old := a.L2Table[idx]
 		if l2KindOf(old) != l2Unicast || (old[2]>>16)&1 != 0 {
-			return true
+			return true, false
 		}
 		if q := l2EntryPort(old); q == p || s.trunkOf(q)>>p&1 != 0 {
 			// Refresh the age; a move within one trunk keeps the entry where it is [assumed].
-			a.putL2(idx, EncodeL2Unicast(sa, vid, q, false, 7))
-			return true
+			a.putL2(idx, encodeL2UnicastScoped(sa, vid, fid, ivl, q, false, 7))
+			return true, false
 		}
 	} else {
 		idx = a.freeL2SlotFor(rec[0], rec[1])
 	}
 	if idx < 0 || s.reg(RegL2PortLearnCnt+4*uint16(p))&0x1FFF >= s.reg(RegL2PortLearnLimit+4*uint16(p))&0x1FFF {
-		return s.reg(RegL2PortLimitAct)&1 != 0
+		switch s.reg(RegL2PortLimitAct) & regmap.RTL837xL2LimitActMask {
+		case regmap.RTL837xL2LimitActForward:
+			return true, false
+		case regmap.RTL837xL2LimitActTrap:
+			return false, true
+		default:
+			return false, false
+		}
 	}
 	a.putL2(idx, rec) // new entry, or a station move off another port
-	return true
+	return true, false
 }
 
 // forward decides the egress set of a classified frame from p; limit is the ALLOW=1 pmask or excludes the CPU.
@@ -633,13 +656,14 @@ func (s *Switch) rldpReceive(p uint8, f *fabric.Frame) bool {
 	return consumed
 }
 
-// ucastLookup finds a known unicast destination (IVL key MAC+VID).
+// ucastLookup finds a known unicast destination (IVL key MAC+VID or SVL key MAC+FID).
 func (s *Switch) ucastLookup(f *fabric.Frame, vid uint16) (uint8, bool) {
 	dst := [6]byte(f.Dst())
 	if dst[0]&1 != 0 {
 		return 0, false
 	}
-	k := EncodeL2Unicast(dst, vid, 0, false, 0)
+	fid, ivl := s.vlanLearning(vid)
+	k := encodeL2UnicastScoped(dst, vid, fid, ivl, 0, false, 0)
 	rec, ok := s.lookupKind(k[0], k[1], l2Unicast)
 	return l2EntryPort(rec), ok
 }
@@ -664,7 +688,8 @@ func (s *Switch) mcastLookup(f *fabric.Frame, vid uint16) (uint16, bool) {
 	if s.reg(RegL2Ctrl)&(1<<3) != 0 && ipv4Mapped {
 		want, keyB = l3Multicast, binary.BigEndian.Uint32(f.Body[18:22])&0x0FFFFFFF|1<<28
 	} else {
-		k := EncodeL2Unicast(dst, vid, 0, false, 0)
+		fid, ivl := s.vlanLearning(vid)
+		k := encodeL2UnicastScoped(dst, vid, fid, ivl, 0, false, 0)
 		keyA, keyB = k[0], k[1]
 	}
 	rec, ok := s.lookupKind(keyA, keyB, want)
