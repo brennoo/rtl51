@@ -447,3 +447,493 @@ func TestSwitchAdminDisabledDropsTraffic(t *testing.T) {
 		t.Fatalf("unicast to re-enabled port 1 = 0x%03X, want port 1", got)
 	}
 }
+
+func writeSDSIndacs(a *ASIC, sdsID, page, reg uint32, val uint16) {
+	a.WriteReg(RegSDSIndacsWD, uint32(val))
+	a.WriteReg(RegSDSIndacsCmd, 0xC000|(reg<<7)|(page<<1)|sdsID)
+}
+
+func readSDSIndacs(a *ASIC, sdsID, page, reg uint32) uint16 {
+	a.WriteReg(RegSDSIndacsCmd, 0x8000|(reg<<7)|(page<<1)|sdsID)
+	return uint16(a.Regs[RegSDSIndacsRD])
+}
+
+func TestSerDesStatusTracksAttachmentAndPowerDown(t *testing.T) {
+	sw, a := newVendorSwitch(t, chip8372)
+	a.WriteReg(RegSMIPortMask, 0xF0)
+	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|(sdsMode10GBaseR<<5))
+
+	checkSDSRegs := func(sdsID uint32, want1G, want10G, wantSig uint16) {
+		t.Helper()
+		checks := []struct {
+			name string
+			page uint32
+			reg  uint32
+			want uint16
+		}{
+			{"1G(0x01:0x1D)", sds1GStatusPage, sds1GStatusReg, want1G},
+			{"10G(0x05:0x00)", sds10GStatusPage, sds10GStatusReg, want10G},
+			{"Sig(0x1F:0x15)", sdsSigStatusPage, sdsSigStatusReg, wantSig},
+		}
+		for _, c := range checks {
+			if got := a.ReadSDS(byte((c.page<<1)|sdsID), byte(c.reg)); got != c.want {
+				t.Fatalf("SDS %d ReadSDS %s = 0x%04X, want 0x%04X", sdsID, c.name, got, c.want)
+			}
+			if got := readSDSIndacs(a, sdsID, c.page, c.reg); got != c.want {
+				t.Fatalf("SDS %d Indacs %s = 0x%04X, want 0x%04X", sdsID, c.name, got, c.want)
+			}
+		}
+	}
+
+	// Power-on detached state: no link/sync/signal and RXIDLE=1.
+	checkSDSRegs(0, 0, 0, sdsSigRXIdle)
+	checkSDSRegs(1, 0, 0, sdsSigRXIdle)
+
+	// Attaching ports 3 and 8 across 1G/2.5G modes sets 0x01:0x1D (not 0x05:0x00); 10G/USXGMII/QXGMII sets 0x05:0x00 (not 0x01:0x1D).
+	for _, tc := range []struct {
+		name    string
+		reg7B20 uint32
+		want1G  uint16
+		want10G uint16
+	}{
+		{"1000BASE-X", sdsMode1000BaseX | (sdsMode1000BaseX << 5), sds1GLinkUpVal, 0},
+		{"2500BASE-X", sdsMode2500BaseX | (sdsMode2500BaseX << 5), sds1GLinkUpVal, 0},
+		{"SGMII", sdsModeSGMII | (sdsModeSGMII << 5), sds1GLinkUpVal, 0},
+		{"HSGMII", sdsModeHSGMII | (sdsModeHSGMII << 5), sds1GLinkUpVal, 0},
+		{"100BASE-FX", sdsMode100BaseFX | (sdsMode100BaseFX << 5), sds1GLinkUpVal, 0},
+		{"10GBASE-R", sdsMode10GBaseR | (sdsMode10GBaseR << 5), 0, sds10GLinkUpVal},
+		{"QXGMII", sdsModeUSXGMII | (sdsSubModeQXGMII << sds0SubModeShift) | (sdsModeUSXGMII << 5) | (sdsSubModeQXGMII << sds1SubModeShift), 0, sds10GLinkUpVal},
+	} {
+		a.WriteReg(RegSDSModeSel, tc.reg7B20)
+		a.SetPortAttached(3, true)
+		a.SetPortAttached(8, true)
+		checkSDSRegs(0, tc.want1G, tc.want10G, sdsSigNSQ)
+		checkSDSRegs(1, tc.want1G, tc.want10G, sdsSigNSQ)
+
+		a.SetPortAttached(3, false)
+		a.SetPortAttached(8, false)
+		checkSDSRegs(0, 0, 0, sdsSigRXIdle)
+		checkSDSRegs(1, 0, 0, sdsSigRXIdle)
+	}
+
+	// sdsModeOff (0x1F) while attached drops link and status registers.
+	a.SetPortAttached(3, true)
+	a.SetPortAttached(8, true)
+	a.SetPortAttached(4, true)
+	a.WriteReg(RegSDSModeSel, sdsModeOff|(sdsMode10GBaseR<<5))
+	checkSDSRegs(0, 0, 0, sdsSigRXIdle)
+	checkSDSRegs(1, 0, sds10GLinkUpVal, sdsSigNSQ)
+
+	// Writes to RO status registers snap back to live state via syncSDSStatus.
+	a.WriteSDS(byte((sds1GStatusPage<<1)|1), byte(sds1GStatusReg), 0xFFFF)
+	checkSDSRegs(1, 0, sds10GLinkUpVal, sdsSigNSQ)
+
+	// Restore SDS 0 and exercise page 0x20 reg 0x00 force bits via WriteSDS and RegSDSIndacsCmd.
+	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|(sdsMode10GBaseR<<5))
+	checkSDSRegs(0, 0, sds10GLinkUpVal, sdsSigNSQ)
+
+	// Forced RX off via WriteSDS drops port 8 link, status, AdminEnabledMask, and traffic.
+	a.WriteSDS(byte((sdsPowerCtrlPage<<1)|1), byte(sdsPowerCtrlReg), 0x0010)
+	if a.AdminEnabledMask()>>8&1 != 0 || a.Regs[RegLinksSts]&(1<<8|1<<24) != 0 {
+		t.Fatalf("SDS 1 forced RX off did not drop link: mask=0x%03X sts=0x%08X", a.AdminEnabledMask(), a.Regs[RegLinksSts])
+	}
+	checkSDSRegs(1, 0, 0, sdsSigRXIdle)
+	if out := sw.Ingress(8, eth(bcast, macA, -1, 0x0806)); out != nil {
+		t.Fatalf("forced RX off port 8 forwarded ingress: %v", out)
+	}
+
+	// Forced RX on restores port 8.
+	a.WriteSDS(byte((sdsPowerCtrlPage<<1)|1), byte(sdsPowerCtrlReg), 0x0030)
+	if a.AdminEnabledMask()>>8&1 == 0 || a.Regs[RegLinksSts]&(1<<8|1<<24) != (1<<8|1<<24) {
+		t.Fatalf("SDS 1 forced RX on did not restore link: mask=0x%03X sts=0x%08X", a.AdminEnabledMask(), a.Regs[RegLinksSts])
+	}
+	checkSDSRegs(1, 0, sds10GLinkUpVal, sdsSigNSQ)
+
+	// Forced PD via RegSDSIndacsCmd drops port 3; forced PU restores it.
+	writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x00C0)
+	if a.AdminEnabledMask()>>3&1 != 0 || a.Regs[RegLinksSts]&(1<<3|1<<19) != 0 {
+		t.Fatalf("SDS 0 forced PD did not drop link: mask=0x%03X sts=0x%08X", a.AdminEnabledMask(), a.Regs[RegLinksSts])
+	}
+	checkSDSRegs(0, 0, 0, sdsSigRXIdle)
+	writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x0040)
+	checkSDSRegs(0, 0, sds10GLinkUpVal, sdsSigNSQ)
+
+	// Forced clock off via RegSDSIndacsCmd drops port 8; forced clock on and release (0x0000) restore it.
+	writeSDSIndacs(a, 1, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x0400)
+	if a.AdminEnabledMask()>>8&1 != 0 || a.Regs[RegLinksSts]&(1<<8|1<<24) != 0 {
+		t.Fatalf("SDS 1 forced clock off did not drop link: mask=0x%03X sts=0x%08X", a.AdminEnabledMask(), a.Regs[RegLinksSts])
+	}
+	checkSDSRegs(1, 0, 0, sdsSigRXIdle)
+	writeSDSIndacs(a, 1, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x0C00)
+	checkSDSRegs(1, 0, sds10GLinkUpVal, sdsSigNSQ)
+	writeSDSIndacs(a, 1, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x0000)
+	checkSDSRegs(1, 0, sds10GLinkUpVal, sdsSigNSQ)
+	if out := sw.Ingress(8, eth(bcast, macA, -1, 0x0806)); out == nil {
+		t.Fatalf("port 8 did not resume traffic after power-down release")
+	}
+}
+
+func TestSerDesSGMIIHSGMIIQXGMIIModes(t *testing.T) {
+	a := NewASIC(chip8372)
+	a.WriteReg(RegSMIPortMask, 0xF0)
+	a.SetPortAttached(8, true)
+
+	// SGMII (0x02): defaults to 1000M, honors 10/100/1000M peer speeds, caps 2500M at 1000M, and uses 0x02:0x04 flow control.
+	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|(sdsModeSGMII<<5))
+	writeSDSIndacs(a, 1, 0x02, 0x04, 0x0180)
+	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed1000M {
+		t.Fatalf("SGMII auto speed = 0x%X, want 1000M", got)
+	}
+	if a.Regs[RegLinksPause]&(1<<8) == 0 || a.Regs[RegLinksRXPause]&(1<<8) == 0 {
+		t.Fatalf("SGMII flow control not set: TX=0x%08X RX=0x%08X", a.Regs[RegLinksPause], a.Regs[RegLinksRXPause])
+	}
+	for _, tc := range []struct {
+		peer PortSpeed
+		want uint32
+	}{
+		{Speed10M, linkSpeed10M},
+		{Speed100M, linkSpeed100M},
+		{Speed1000M, linkSpeed1000M},
+		{Speed2500M, linkSpeed1000M},
+	} {
+		a.SetPortPeerSpeed(8, tc.peer)
+		if got := a.Regs[RegLinks89] & 0xF; got != tc.want {
+			t.Fatalf("SGMII peer %v speed = 0x%X, want 0x%X", tc.peer, got, tc.want)
+		}
+	}
+
+	// HSGMII (0x12): resolves to 2500M and uses 0x02:0x04 flow control.
+	a.SetPortPeerSpeed(8, SpeedAuto)
+	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|(sdsModeHSGMII<<5))
+	writeSDSIndacs(a, 1, 0x02, 0x04, 0x0000)
+	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed2500M {
+		t.Fatalf("HSGMII speed = 0x%X, want 2500M", got)
+	}
+	if a.Regs[RegLinksPause]&(1<<8) != 0 || a.Regs[RegLinksRXPause]&(1<<8) != 0 {
+		t.Fatalf("HSGMII flow control not cleared: TX=0x%08X RX=0x%08X", a.Regs[RegLinksPause], a.Regs[RegLinksRXPause])
+	}
+	writeSDSIndacs(a, 1, 0x02, 0x04, 0x0180)
+	if a.Regs[RegLinksPause]&(1<<8) == 0 || a.Regs[RegLinksRXPause]&(1<<8) == 0 {
+		t.Fatalf("HSGMII flow control not set: TX=0x%08X RX=0x%08X", a.Regs[RegLinksPause], a.Regs[RegLinksRXPause])
+	}
+
+	// QXGMII (mode 0x0D + submode 0x02 in bits [20:16]): auto -> 2500M, 1G peer -> 1000M, 10G peer capped at 2500M.
+	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|(sdsModeUSXGMII<<5)|(sdsSubModeQXGMII<<sds1SubModeShift))
+	writeSDSIndacs(a, 1, 0x1F, 0x0B, 0x000C)
+	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed2500M {
+		t.Fatalf("QXGMII auto speed = 0x%X, want 2500M", got)
+	}
+	if a.Regs[RegLinksPause]&(1<<8) == 0 || a.Regs[RegLinksRXPause]&(1<<8) == 0 {
+		t.Fatalf("QXGMII flow control not set: TX=0x%08X RX=0x%08X", a.Regs[RegLinksPause], a.Regs[RegLinksRXPause])
+	}
+	a.SetPortPeerSpeed(8, Speed1000M)
+	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed1000M {
+		t.Fatalf("QXGMII 1G peer speed = 0x%X, want 1000M", got)
+	}
+	a.SetPortPeerSpeed(8, Speed10G)
+	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed2500M {
+		t.Fatalf("QXGMII 10G peer speed = 0x%X, want 2500M cap", got)
+	}
+
+	// USXGMII (mode 0x0D + submode 0x00): auto -> 10G, 5G peer -> 5G.
+	a.SetPortPeerSpeed(8, SpeedAuto)
+	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|(sdsModeUSXGMII<<5)|(sdsSubModeUSXGMII<<sds1SubModeShift))
+	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed10G {
+		t.Fatalf("USXGMII auto speed = 0x%X, want 10G", got)
+	}
+	a.SetPortPeerSpeed(8, Speed5G)
+	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed5G {
+		t.Fatalf("USXGMII 5G peer speed = 0x%X, want 5G", got)
+	}
+
+	// QXGMII on lane 0 (RTL8372 port 3, submode 0x02 in bits [14:10]) must take the SerDes path,
+	// while USXGMII (submode 0x00) on lane 0 continues to take the copper PHY path.
+	a.SetPortAttached(3, true)
+	a.WriteReg(RegSDSModeSel, sdsModeUSXGMII|(sdsSubModeQXGMII<<sds0SubModeShift)|(sdsMode10GBaseR<<5))
+	if _, isSDS := a.portSDSID(3); !isSDS {
+		t.Fatal("lane 0 QXGMII took copper PHY path instead of SerDes")
+	}
+	writeSDSIndacs(a, 0, 0x1F, 0x0B, 0x000C)
+	if got := (a.Regs[RegLinks] >> (4 * 3)) & 0xF; got != linkSpeed2500M {
+		t.Fatalf("lane 0 QXGMII auto speed = 0x%X, want 2500M", got)
+	}
+	if a.Regs[RegLinksPause]&(1<<3) == 0 || a.Regs[RegLinksRXPause]&(1<<3) == 0 {
+		t.Fatalf("lane 0 QXGMII flow control not set: TX=0x%08X RX=0x%08X", a.Regs[RegLinksPause], a.Regs[RegLinksRXPause])
+	}
+	a.SetPortPeerSpeed(3, Speed1000M)
+	if got := (a.Regs[RegLinks] >> (4 * 3)) & 0xF; got != linkSpeed1000M {
+		t.Fatalf("lane 0 QXGMII 1G peer speed = 0x%X, want 1000M", got)
+	}
+	a.SetPortPeerSpeed(3, Speed10G)
+	if got := (a.Regs[RegLinks] >> (4 * 3)) & 0xF; got != linkSpeed2500M {
+		t.Fatalf("lane 0 QXGMII 10G peer speed = 0x%X, want 2500M cap", got)
+	}
+	a.WriteReg(RegSDSModeSel, sdsModeUSXGMII|(sdsSubModeUSXGMII<<sds0SubModeShift)|(sdsMode10GBaseR<<5))
+	if _, isSDS := a.portSDSID(3); isSDS {
+		t.Fatal("lane 0 USXGMII took SerDes path instead of copper PHY")
+	}
+}
+
+func TestExternalRTL8221BSelectBits(t *testing.T) {
+	a := NewASIC(chip8372)
+	a.WriteReg(RegSMIPortMask, 0xF0)
+	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|(sdsMode10GBaseR<<5))
+	a.SetPortAttached(3, true)
+	a.SetPortAttached(8, true)
+
+	// Without bits 21/22, both ports 3 and 8 are SerDes SFP ports.
+	if got := a.ReadSMI(3, 1, 3); got != phyIDInternal {
+		t.Fatalf("default port 3 PHY ID = 0x%04X, want 0x%04X", got, phyIDInternal)
+	}
+	if got := a.ReadSMI(8, 1, 3); got != phyIDInternal {
+		t.Fatalf("default port 8 PHY ID = 0x%04X, want 0x%04X", got, phyIDInternal)
+	}
+	if _, ok := a.readSFP(sfpAddrID, 3, 0); !ok {
+		t.Fatal("port 3 SFP I2C did not answer before bit 21 set")
+	}
+
+	// Bit 21 selects external RTL8221B on port 3 without affecting port 8.
+	a.WriteReg(RegSDSModeSel, sds0ExtPHYBit|sdsMode10GBaseR|(sdsMode10GBaseR<<5))
+	for _, dev := range []uint8{1, 3, 7, 30} {
+		if got := a.ReadSMI(3, dev, 2); got != phyOUIRealtek {
+			t.Fatalf("port 3 MMD %d OUI = 0x%04X, want 0x%04X", dev, got, phyOUIRealtek)
+		}
+		if got := a.ReadSMI(3, dev, 3); got != phyIDRTL8221B {
+			t.Fatalf("port 3 MMD %d PHY ID = 0x%04X, want 0x%04X", dev, got, phyIDRTL8221B)
+		}
+	}
+	// Non-ID MMDs (e.g., dev 0, dev 2, dev 31) must not be overridden with RTL8221B ID.
+	a.writePHY(3, 31, 3, 0x1357)
+	if got := a.ReadSMI(3, 31, 3); got != 0x1357 {
+		t.Fatalf("port 3 MMD 31 reg 3 = 0x%04X, want 0x1357 (not overridden)", got)
+	}
+	if got := a.ReadSMI(3, 0, 2); got != 0 {
+		t.Fatalf("port 3 MMD 0 reg 2 = 0x%04X, want 0", got)
+	}
+	if got := a.ReadSMI(8, 1, 3); got != phyIDInternal {
+		t.Fatalf("port 8 PHY ID = 0x%04X after bit 21 only, want 0x%04X", got, phyIDInternal)
+	}
+	if _, ok := a.readSFP(sfpAddrID, 3, 0); ok {
+		t.Fatal("port 3 SFP I2C answered while external RTL8221B selected")
+	}
+	if got := a.ReadSMI(3, 31, 0xA434); got == 0 {
+		t.Fatal("port 3 PHYSR (0xA434) returned 0 with external RTL8221B selected")
+	}
+	// External RTL8221B caps at 2.5G even if 10G is advertised.
+	a.writePHY(3, 7, 0x0000, 0x1200)
+	a.writePHY(3, 7, 0x0020, 0x1180)
+	if got := (a.Regs[RegLinks] >> (4 * 3)) & 0xF; got != linkSpeed2500M {
+		t.Fatalf("port 3 RTL8221B speed = 0x%X, want 2.5G", got)
+	}
+	// sdsModeOff (0x1F) on SDS 0 with bit 21 set (e.g. SWTG115AS 0x0020035F) keeps external RTL8221B port 3 up.
+	a.WriteReg(RegSDSModeSel, sds0ExtPHYBit|sdsModeOff|(sdsMode10GBaseR<<5))
+	if a.AdminEnabledMask()>>3&1 == 0 || a.Regs[RegLinksSts]&(1<<3|1<<19) != (1<<3|1<<19) {
+		t.Fatalf("port 3 RTL8221B disabled by sdsModeOff: mask=0x%03X sts=0x%08X", a.AdminEnabledMask(), a.Regs[RegLinksSts])
+	}
+	// SerDes forced power-down (page 0x20 reg 0x00) still drops external RTL8221B link and PHYSR.
+	for _, pdVal := range []uint16{0x0010, 0x00C0, 0x0400} {
+		writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, pdVal)
+		if a.AdminEnabledMask()>>3&1 != 0 || a.Regs[RegLinksSts]&(1<<3|1<<19) != 0 {
+			t.Fatalf("SDS 0 forced PD 0x%04X did not drop ext PHY port 3: mask=0x%03X sts=0x%08X", pdVal, a.AdminEnabledMask(), a.Regs[RegLinksSts])
+		}
+		if got := a.ReadSMI(3, 31, 0xA434); got != 0 {
+			t.Fatalf("SDS 0 forced PD 0x%04X left ext PHY port 3 PHYSR = 0x%04X, want 0", pdVal, got)
+		}
+	}
+	writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x0000)
+	if a.AdminEnabledMask()>>3&1 == 0 || a.ReadSMI(3, 31, 0xA434) == 0 {
+		t.Fatalf("ext PHY port 3 did not recover after SDS 0 PD release")
+	}
+
+	// Bit 22 selects external RTL8221B on port 8.
+	a.WriteReg(RegSDSModeSel, sds0ExtPHYBit|sds1ExtPHYBit|sdsMode10GBaseR|(sdsMode10GBaseR<<5))
+	if got := a.ReadSMI(8, 1, 3); got != phyIDRTL8221B {
+		t.Fatalf("port 8 MMD 1 PHY ID = 0x%04X, want 0x%04X", got, phyIDRTL8221B)
+	}
+	if _, ok := a.readSFP(sfpAddrID, 4, 0); ok {
+		t.Fatal("port 8 SFP I2C answered while external RTL8221B selected")
+	}
+	a.writePHY(8, 7, 0x0000, 0x1200)
+	a.writePHY(8, 7, 0x0020, 0x1180)
+	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed2500M {
+		t.Fatalf("port 8 RTL8221B speed = 0x%X, want 2.5G", got)
+	}
+	if got := a.ReadSMI(8, 31, 0xA434); got != 0x021C {
+		t.Fatalf("port 8 RTL8221B PHYSR = 0x%04X, want 0x021C", got)
+	}
+	writeSDSIndacs(a, 1, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x00C0)
+	if a.AdminEnabledMask()>>8&1 != 0 || a.Regs[RegLinksSts]&(1<<8|1<<24) != 0 || a.ReadSMI(8, 31, 0xA434) != 0 {
+		t.Fatalf("SDS 1 forced PD did not drop ext PHY port 8: mask=0x%03X sts=0x%08X physr=0x%04X",
+			a.AdminEnabledMask(), a.Regs[RegLinksSts], a.ReadSMI(8, 31, 0xA434))
+	}
+	writeSDSIndacs(a, 1, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x0000)
+	if a.AdminEnabledMask()>>8&1 == 0 || a.ReadSMI(8, 31, 0xA434) != 0x021C {
+		t.Fatalf("ext PHY port 8 did not recover after SDS 1 PD release")
+	}
+
+	// Clearing bits 21 and 22 reverts ports 3 and 8 back to SerDes SFP ports.
+	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|(sdsMode10GBaseR<<5))
+	if got := a.ReadSMI(3, 1, 3); got != phyIDInternal {
+		t.Fatalf("restored port 3 PHY ID = 0x%04X, want 0x%04X", got, phyIDInternal)
+	}
+	if got := a.ReadSMI(8, 1, 3); got != phyIDInternal {
+		t.Fatalf("restored port 8 PHY ID = 0x%04X, want 0x%04X", got, phyIDInternal)
+	}
+	if got := a.ReadSMI(8, 31, 0xA434); got != 0 {
+		t.Fatalf("restored SerDes port 8 PHYSR = 0x%04X, want 0", got)
+	}
+
+	// RTL8372 port 3 in USXGMII mode (bit 21 clear, SMI port 3 bit clear) depends on SDS 0 transport,
+	// so SDS 0 forced power-down must drop link, AdminEnabledMask, PHYSR, and SDS 0 status.
+	a.WriteReg(RegSMIPortMask, 0xF0)
+	a.WriteReg(RegSDSModeSel, sdsModeUSXGMII|(sdsMode10GBaseR<<5))
+	if a.AdminEnabledMask()>>3&1 == 0 || a.ReadSMI(3, 31, 0xA434) == 0 {
+		t.Fatalf("USXGMII port 3 not up before forced PD: mask=0x%03X physr=0x%04X",
+			a.AdminEnabledMask(), a.ReadSMI(3, 31, 0xA434))
+	}
+	writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x00C0)
+	if a.AdminEnabledMask()>>3&1 != 0 || a.Regs[RegLinksSts]&(1<<3|1<<19) != 0 || a.ReadSMI(3, 31, 0xA434) != 0 {
+		t.Fatalf("USXGMII port 3 stayed up under SDS 0 forced PD: mask=0x%03X sts=0x%08X physr=0x%04X",
+			a.AdminEnabledMask(), a.Regs[RegLinksSts], a.ReadSMI(3, 31, 0xA434))
+	}
+	if got := readSDSIndacs(a, 0, sds10GStatusPage, sds10GStatusReg); got != 0 {
+		t.Fatalf("SDS 0 10G status = 0x%04X under forced PD, want 0", got)
+	}
+	if got := readSDSIndacs(a, 0, sdsSigStatusPage, sdsSigStatusReg); got != sdsSigRXIdle {
+		t.Fatalf("SDS 0 sig status = 0x%04X under forced PD, want 0x%04X", got, sdsSigRXIdle)
+	}
+	writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x0000)
+	if a.AdminEnabledMask()>>3&1 == 0 || a.Regs[RegLinksSts]&(1<<3|1<<19) != (1<<3|1<<19) || a.ReadSMI(3, 31, 0xA434) == 0 {
+		t.Fatalf("USXGMII port 3 did not recover after SDS 0 PD release: mask=0x%03X sts=0x%08X physr=0x%04X",
+			a.AdminEnabledMask(), a.Regs[RegLinksSts], a.ReadSMI(3, 31, 0xA434))
+	}
+	if got := readSDSIndacs(a, 0, sds10GStatusPage, sds10GStatusReg); got != sds10GLinkUpVal {
+		t.Fatalf("SDS 0 10G status = 0x%04X after PD release, want 0x%04X", got, sds10GLinkUpVal)
+	}
+	if got := readSDSIndacs(a, 0, sdsSigStatusPage, sdsSigStatusReg); got != sdsSigNSQ {
+		t.Fatalf("SDS 0 sig status = 0x%04X after PD release, want 0x%04X", got, sdsSigNSQ)
+	}
+
+	// Legacy SMI-direct copper port (RegSMIPortMask bit set, bit 21 clear) must NOT be affected
+	// by SDS 0 forced power-down regardless of whether SDS 0 mode is off or stale USXGMII.
+	a.WriteReg(RegSMIPortMask, 0xF8)
+	for _, sds0Mode := range []uint32{sdsModeOff, sdsModeUSXGMII} {
+		a.WriteReg(RegSDSModeSel, sds0Mode|(sdsMode10GBaseR<<5))
+		writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x00C0)
+		if a.AdminEnabledMask()>>3&1 == 0 || a.Regs[RegLinksSts]&(1<<3|1<<19) != (1<<3|1<<19) {
+			t.Fatalf("legacy SMI copper port 3 (sds0Mode=0x%02X) dropped by SDS 0 forced PD: mask=0x%03X sts=0x%08X",
+				sds0Mode, a.AdminEnabledMask(), a.Regs[RegLinksSts])
+		}
+		writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x0000)
+	}
+}
+
+func TestPHYStatusRegister0xA434(t *testing.T) {
+	a := NewASIC(chip8372)
+	a.WriteReg(RegSMIPortMask, 0xF8)
+	a.WriteReg(RegSDSModeSel, sdsModeUSXGMII|(sdsMode10GBaseR<<5))
+
+	// Absent port 0, detached port 4, and SerDes port 8 all read 0.
+	a.SetPortAttached(0, true)
+	a.SetPortAttached(8, true)
+	for _, p := range []uint8{0, 4, 8} {
+		if got := a.ReadSMI(p, 31, 0xA434); got != 0 {
+			t.Fatalf("port %d PHYSR = 0x%04X, want 0", p, got)
+		}
+	}
+
+	a.SetPortAttached(4, true)
+	a.SetPortAttached(3, true)
+
+	// Forced speeds and duplexes on port 4.
+	a.writePHY(4, 7, 0x0000, 0x0000)
+	for _, tc := range []struct {
+		name string
+		pma  uint16
+		bmcr uint16
+		want uint16
+	}{
+		{"10M Half", 0x0000, 0x0000, 0x0004},
+		{"10M Full", 0x0000, 0x0100, 0x000C},
+		{"100M Half", 0x2000, 0x0000, 0x0014},
+		{"100M Full", 0x2000, 0x0100, 0x001C},
+	} {
+		a.writePHY(4, 1, 0x0000, tc.pma)
+		a.writePHY(4, 31, 0xA400, tc.bmcr)
+		if got := a.ReadSMI(4, 31, 0xA434); got != tc.want {
+			t.Fatalf("%s PHYSR = 0x%04X, want 0x%04X", tc.name, got, tc.want)
+		}
+	}
+
+	// Half-duplex ignores ANAR pause bits even if retained.
+	a.writePHY(4, 7, 0x0010, 0x0C00)
+	a.writePHY(4, 1, 0x0000, 0x2000)
+	a.writePHY(4, 31, 0xA400, 0x0000)
+	if got := a.ReadSMI(4, 31, 0xA434); got != 0x0014 {
+		t.Fatalf("100M Half with stale ANAR pause PHYSR = 0x%04X, want 0x0014", got)
+	}
+
+	// Auto-negotiated 1000M / 2.5G and pause variants on port 4.
+	a.writePHY(4, 7, 0x0000, 0x1200)
+	a.writePHY(4, 7, 0x0020, 0x0000)
+	a.writePHY(4, 31, 0xA412, 0x0200)
+	a.writePHY(4, 7, 0x0010, 0x0000)
+	if got := a.ReadSMI(4, 31, 0xA434); got != 0x002C {
+		t.Fatalf("1000M Full no-pause PHYSR = 0x%04X, want 0x002C", got)
+	}
+	a.writePHY(4, 7, 0x0010, 0x0400) // sym pause -> TX+RX
+	if got := a.ReadSMI(4, 31, 0xA434); got != 0x00EC {
+		t.Fatalf("1000M Full sym-pause PHYSR = 0x%04X, want 0x00EC", got)
+	}
+	a.writePHY(4, 7, 0x0010, 0x0800) // asym pause -> TX only
+	if got := a.ReadSMI(4, 31, 0xA434); got != 0x006C {
+		t.Fatalf("1000M Full asym-pause PHYSR = 0x%04X, want 0x006C", got)
+	}
+
+	a.writePHY(4, 7, 0x0010, 0x0000)
+	a.writePHY(4, 7, 0x0020, 0x0080)
+	if got := a.ReadSMI(4, 31, 0xA434); got != 0x021C {
+		t.Fatalf("2.5G Full PHYSR = 0x%04X, want 0x021C", got)
+	}
+
+	// 5G and 10G Full on RTL8372 USXGMII copper port 3.
+	a.writePHY(3, 7, 0x0000, 0x1200)
+	a.writePHY(3, 7, 0x0020, 0x0100)
+	if got := a.ReadSMI(3, 31, 0xA434); got != 0x022C {
+		t.Fatalf("5G Full PHYSR = 0x%04X, want 0x022C", got)
+	}
+	a.writePHY(3, 7, 0x0020, 0x1180)
+	if got := a.ReadSMI(3, 31, 0xA434); got != 0x020C {
+		t.Fatalf("10G Full PHYSR = 0x%04X, want 0x020C", got)
+	}
+
+	// Power-down clears PHYSR; AN mismatch clears PHYSR.
+	a.writePHY(4, 31, 0xA610, 0x2858)
+	if got := a.ReadSMI(4, 31, 0xA434); got != 0 {
+		t.Fatalf("powered-down PHYSR = 0x%04X, want 0", got)
+	}
+	a.writePHY(4, 31, 0xA610, 0x2058)
+	a.writePHY(4, 31, 0xA412, 0x0000)
+	a.SetPortPeerSpeed(4, Speed1000M)
+	if got := a.ReadSMI(4, 31, 0xA434); got != 0 {
+		t.Fatalf("AN-mismatch PHYSR = 0x%04X, want 0", got)
+	}
+	a.SetPortPeerSpeed(4, SpeedAuto)
+	if got := a.ReadSMI(4, 31, 0xA434); got != 0x021C {
+		t.Fatalf("restored 2.5G PHYSR = 0x%04X, want 0x021C", got)
+	}
+
+	// Verify SFR ExecReadSMI reads 0xA434 accurately.
+	code := []byte{0x75, SFR_EXEC_GO, ExecReadSMI}
+	cpu := mcs51.NewCPU(func(pc uint16) byte { return code[pc] })
+	a.AttachSFRs(cpu)
+	cpu.SetRawSFR(SFR_SMI_DEV, 0xFA) // MMD 31
+	cpu.SetRawSFR(SFR_SMI_REG_H, 0xA4)
+	cpu.SetRawSFR(SFR_SMI_REG_L, 0x34)
+	cpu.SetRawSFR(SFR_DATA_16, 4)
+	cpu.Step()
+	gotSFR := uint16(cpu.RawSFR(SFR_DATA_8))<<8 | uint16(cpu.RawSFR(SFR_DATA_0))
+	if gotSFR != 0x021C {
+		t.Fatalf("SFR ExecReadSMI 0xA434 = 0x%04X, want 0x021C", gotSFR)
+	}
+}

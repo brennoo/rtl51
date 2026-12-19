@@ -375,15 +375,20 @@ func (a *ASIC) initDefaults() {
 	// - dev=31, reg=0xB800 -> 0x0040 (patch_rdy == 1<<6 so RL6818_pwr_on_patch doesn't spin)
 	for phy := range uint32(16) {
 		for _, dev := range []uint32{1, 7, 30, 31} {
-			a.PHYRegs[(phy<<24)|(dev<<16)|0x0002] = 0x001C
-			a.PHYRegs[(phy<<24)|(dev<<16)|0x0003] = 0xC849
+			a.PHYRegs[(phy<<24)|(dev<<16)|0x0002] = phyOUIRealtek
+			a.PHYRegs[(phy<<24)|(dev<<16)|0x0003] = phyIDInternal
 		}
 		a.PHYRegs[(phy<<24)|(31<<16)|0xA600] = 0x0003
 		a.PHYRegs[(phy<<24)|(31<<16)|0xB800] = 0x0040
-		// SerDes link status OK (SYNC_OK = bit 0, LINK_OK = bit 12)
-		a.SDSRegs[(phy<<16)|(0x05<<8)|0x00] = 0x1001
-		a.SDSRegs[(phy<<16)|(0x1F<<8)|0x15] = 0x0080 // RXIDLE=1, NSQ=0
+		// Internal RTL8224 PHY-embedded SDS links (keys >= 2) remain ready by default;
+		// switchcore lanes 0 and 1 track attachment via syncSDSStatus below.
+		if phy >= 2 {
+			a.SDSRegs[(phy<<16)|(0x05<<8)|0x00] = sds10GLinkUpVal
+			a.SDSRegs[(phy<<16)|(0x1F<<8)|0x15] = sdsSigRXIdle // RXIDLE=1, NSQ=0
+		}
 	}
+	a.syncSDSStatus(0)
+	a.syncSDSStatus(1)
 
 	// Pre-populate 4-port IEEE 802.3af/at/bt I2C PSE controller registers:
 	a.PSERegs[0x0C] = 0x91 // Device ID expected by POE_MSG_GET_DEV_ALIVE (0xCB86)
@@ -421,17 +426,21 @@ func (a *ASIC) initNICDefaults() {
 	a.Regs[RegNICIntMsk] = 0
 }
 
+func (a *ASIC) readSDS(sdsID, page, reg uint32) uint16 {
+	return a.SDSRegs[((sdsID&1)<<16)|(page<<8)|reg]
+}
+
 // ReadSDS reads a 16-bit SerDes register addressed by raw SFR_SDS_PAGE and SFR_SDS_REG values.
 func (a *ASIC) ReadSDS(sdsPage, sdsReg byte) uint16 {
-	sdsKey := (uint32(sdsPage)&1)<<16 | (uint32(sdsPage)>>1)<<8 | uint32(sdsReg)
-	return a.SDSRegs[sdsKey]
+	return a.readSDS(uint32(sdsPage)&1, uint32(sdsPage)>>1, uint32(sdsReg))
 }
 
 // WriteSDS writes a 16-bit SerDes register and refreshes the corresponding lane link status.
 func (a *ASIC) WriteSDS(sdsPage, sdsReg byte, val uint16) {
-	sdsKey := (uint32(sdsPage)&1)<<16 | (uint32(sdsPage)>>1)<<8 | uint32(sdsReg)
+	sdsID := uint32(sdsPage) & 1
+	sdsKey := (sdsID << 16) | (uint32(sdsPage)>>1)<<8 | uint32(sdsReg)
 	a.SDSRegs[sdsKey] = val
-	a.refreshSDSLane(uint32(sdsPage))
+	a.refreshSDSLane(sdsID)
 }
 
 // ReadSMI reads a 16-bit Clause 45 / MDIO PHY register via the SMI backend contract.
@@ -454,7 +463,22 @@ func (a *ASIC) AttachSFRs(cpu *mcs51.CPU) {
 	soc.AttachRegBus32(cpu, a)
 }
 
+func isClause45IDDev(dev uint32) bool {
+	return dev == 1 || dev == 3 || dev == 7 || dev == 30
+}
+
 func (a *ASIC) readPHY(phyID, dev, reg uint32) uint16 {
+	if dev == 31 && reg == phyRegPHYSR {
+		return a.synthesizePHYSR(phyID)
+	}
+	if phyID < CPUPort && a.hasExtRTL8221B(uint8(phyID)) && isClause45IDDev(dev) {
+		if reg == 0x0002 {
+			return phyOUIRealtek
+		}
+		if reg == 0x0003 {
+			return phyIDRTL8221B
+		}
+	}
 	// Handle indirect PHY SRAM reads via dev=31, reg=0xA438 (addr in 0xA436)
 	if dev == 31 && reg == 0xA438 {
 		sramAddr := uint32(a.PHYRegs[(phyID<<24)|(31<<16)|0xA436])
@@ -467,7 +491,7 @@ func (a *ASIC) readPHY(phyID, dev, reg uint32) uint16 {
 	}
 	// If reading MMD30 reg 0x000D or unknown PHY ID register, return 0xC849 so rtl8221b check skips
 	if reg == 0x0003 || (dev == 30 && reg == 0x0000) {
-		return 0xC849
+		return phyIDInternal
 	}
 	return 0
 }
@@ -643,7 +667,7 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 				a.SDSRegs[key] = uint16(a.Regs[RegSDSIndacsWD])
 				a.refreshSDSLane(sdsID)
 			} else {
-				a.Regs[RegSDSIndacsRD] = uint32(a.SDSRegs[key])
+				a.Regs[RegSDSIndacsRD] = uint32(a.readSDS(sdsID, page, sdsReg))
 			}
 			a.Regs[RegSDSIndacsCmd] = val &^ 0x8000
 		}

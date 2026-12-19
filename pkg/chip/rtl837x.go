@@ -16,7 +16,7 @@ var specRTL837x = Spec{
 		FeatureDynamicClock:  {Status: StatusSupported, Notes: "Reg 0x6040[5:4] clock divider (125 / 62.5 / 31.25 / 20.8 MHz)"},
 		FeaturePortLinkIRQ:   {Status: StatusSupported, Notes: "Reg 0x5F84/0x5F34/0x5F30 EX0 (int0_n) link-change IRQ (level & edge)"},
 		FeatureNICDMA:        {Status: StatusSupported, Notes: "Configurable RX/TX rings (0x7844/0x7848), enables/filters (0x785C/0x7860), 0x8899 v4 tag ctrl/reason (0x6720/0x603C), 0x6724 trap target, RX flags, split TX offloads, EX1"},
-		FeaturePHYMDIO:       {Status: StatusSupported, Notes: "Clause 45 copper PHY + SerDes indirect/direct pages"},
+		FeaturePHYMDIO:       {Status: StatusSupported, Notes: "Clause 45 copper PHY + PHYSR (0xA434), external RTL8221B via 0x7B20[22:21], SerDes status pages (0x01:0x1D, 0x05:0x00, 0x1F:0x15), forced power-down (0x20:0x00), SGMII/HSGMII/QXGMII/USXGMII"},
 		FeatureSoftReset:     {Status: StatusSupported, Notes: "RegReset (0x0024, default 0x0F80) chip reboot (bit 0), NIC reset (bit 2), DW8051 halt (bit 4), and switchcore+CPU reboot (bit 5)"},
 		FeatureMIB:           {Status: StatusSupported, Notes: "Per-port byte/pkt/discard MIB counters via RegStatGet"},
 		FeatureVLAN:          {Status: StatusSupported, Notes: "4K VLAN table, PVID, AFT, VID0_TYPE (0x4E14), ingress filter, egress tag modes (0x6738)"},
