@@ -31,10 +31,16 @@ func L2HashBucket(keyA, keyB uint32) int {
 	return int((k ^ (k >> 10) ^ (k >> 20) ^ (k >> 30) ^ (k >> 40) ^ (k >> 50)) & (l2NumBuckets - 1))
 }
 
-// EncodeL2Unicast packs an RTL8373 96-bit L2 unicast LUT entry ([3]uint32 for 0x5CCC..0x5CD4).
-func EncodeL2Unicast(mac [6]byte, vid uint16, port uint8, isStatic bool, age uint8) [3]uint32 {
+func l2ScopeBits(vid uint16, fid uint8, ivl bool) uint32 {
+	if ivl {
+		return regmap.RTL837xL2Word1IVLBit | ((uint32(vid) & 0x0FFF) << 16)
+	}
+	return uint32(fid&0x0F) << 16
+}
+
+func encodeL2UnicastScoped(mac [6]byte, vid uint16, fid uint8, ivl bool, port uint8, isStatic bool, age uint8) [3]uint32 {
 	w0 := (uint32(mac[2]) << 24) | (uint32(mac[3]) << 16) | (uint32(mac[4]) << 8) | uint32(mac[5])
-	w1 := ((uint32(port) & 0x03) << 30) | (1 << 29) | ((uint32(vid) & 0x0FFF) << 16) | (uint32(mac[0]) << 8) | uint32(mac[1])
+	w1 := ((uint32(port) & 0x03) << 30) | l2ScopeBits(vid, fid, ivl) | (uint32(mac[0]) << 8) | uint32(mac[1])
 	w2 := ((uint32(age) & 0x07) << 2) | ((uint32(port) >> 2) & 0x03)
 	if isStatic {
 		w2 |= (1 << 16)
@@ -42,8 +48,26 @@ func EncodeL2Unicast(mac [6]byte, vid uint16, port uint8, isStatic bool, age uin
 	return [3]uint32{w0, w1, w2}
 }
 
-// l2Kind classifies a LUT record [RP][RS]. Unicast and L2MC: A = MAC[2..5], B = MAC[0..1] | VID<<16 |
-// valid<<29 | port/mask[1:0]<<30. Unicast C = static<<16 | age<<2 | port[3:2]; multicast C[7:0] = mask[9:2].
+// EncodeL2Unicast packs an RTL8373 96-bit IVL L2 unicast LUT entry ([3]uint32 for 0x5CCC..0x5CD4).
+func EncodeL2Unicast(mac [6]byte, vid uint16, port uint8, isStatic bool, age uint8) [3]uint32 {
+	return encodeL2UnicastScoped(mac, vid, 0, true, port, isStatic, age)
+}
+
+// EncodeL2UnicastSVL packs an RTL8373 96-bit SVL L2 unicast LUT entry keyed by (MAC, FID).
+func EncodeL2UnicastSVL(mac [6]byte, fid uint8, port uint8, isStatic bool, age uint8) [3]uint32 {
+	return encodeL2UnicastScoped(mac, 0, fid, false, port, isStatic, age)
+}
+
+// EncodeL2Multicast packs an RTL8373 96-bit IVL or SVL L2 multicast LUT entry.
+func EncodeL2Multicast(mac [6]byte, vid uint16, fid uint8, ivl bool, mask uint16) [3]uint32 {
+	w0 := (uint32(mac[2]) << 24) | (uint32(mac[3]) << 16) | (uint32(mac[4]) << 8) | uint32(mac[5])
+	w1 := ((uint32(mask) & 0x03) << 30) | l2ScopeBits(vid, fid, ivl) | (uint32(mac[0]) << 8) | uint32(mac[1])
+	w2 := uint32((mask >> 2) & 0xFF)
+	return [3]uint32{w0, w1, w2}
+}
+
+// l2Kind classifies a LUT record [RP][RS]. Unicast and L2MC: A = MAC[2..5], B = MAC[0..1] | (VID|FID)<<16 |
+// ivl<<29 | port/mask[1:0]<<30. Unicast C = static<<16 | age<<2 | port[3:2]; multicast C[7:0] = mask[9:2].
 // L3MC: A = SIP, B[27:0] = DIP, bit 28 set and bit 29 clear.
 type l2Kind uint8
 
@@ -63,14 +87,12 @@ func l2KindOf(rec [3]uint32) l2Kind {
 	return l2Unicast
 }
 
-// l2RecValid: unicast needs a key and a nonzero age or the static bit; multicast entries have no age and
-// are valid on bit 29 (L2MC) or bit 28 (L3MC) [RP][RS].
+// l2RecValid: unicast needs a key and a nonzero age or the static bit; multicast entries (both IVL and SVL,
+// where bit 29 selects IVL/SVL rather than validity) are valid regardless of bit 29 [SILICON].
 func l2RecValid(rec [3]uint32) bool {
 	switch l2KindOf(rec) {
-	case l3Multicast:
+	case l3Multicast, l2Multicast:
 		return true
-	case l2Multicast:
-		return rec[1]&(1<<29) != 0
 	}
 	if rec[0] == 0 && (rec[1]&0xFFFF) == 0 {
 		return false
@@ -206,8 +228,17 @@ func (a *ASIC) flushL2(pmask uint32) {
 		if !l2RecValid(rec) || l2KindOf(rec) != l2Unicast {
 			continue
 		}
-		vid := uint16((rec[1] >> 16) & 0x0FFF)
-		fid := uint8((a.VLANTable[vid] >> 20) & 0x0F)
+		var vid uint16
+		var fid uint8
+		if rec[1]&regmap.RTL837xL2Word1IVLBit != 0 {
+			vid = uint16((rec[1] >> 16) & 0x0FFF)
+			fid = uint8((a.VLANTable[vid] >> 20) & 0x0F)
+		} else {
+			if filter.Mode == fabric.FlushByPortVID {
+				continue
+			}
+			fid = uint8((rec[1] >> 16) & 0x0F)
+		}
 		if filter.Matches(l2EntryPort(rec), (rec[2]>>16)&1 != 0, vid, fid) {
 			a.putL2(i, [3]uint32{})
 		}

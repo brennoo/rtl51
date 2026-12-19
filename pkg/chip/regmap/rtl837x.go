@@ -83,6 +83,7 @@ const (
 	RTL837xLinks89            uint16 = 0x63F4
 	RTL837xLinksDuplex        uint16 = 0x63F8
 	RTL837xLinksPause         uint16 = 0x63FC
+	RTL837xLinksRXPause       uint16 = 0x6400
 	RTL837xCPUTagCtrl         uint16 = 0x6720
 	RTL837xExtCPUCtrl         uint16 = 0x6724
 	RTL837xVLANPortEgrTag     uint16 = 0x6738
@@ -105,15 +106,26 @@ const (
 
 // RTL837x NIC interrupt, software reset, and clock control register bits.
 const (
-	RTL837xNICIntRXIS      uint32 = 1 << 1
-	RTL837xNICIntRXIE      uint32 = 1 << 1
-	RTL837xResetChipBit    uint32 = 1 << 0
-	RTL837xResetNICBit     uint32 = 1 << 2
-	RTL837xClkCtrlDefault  uint32 = 0x00001101
-	RTL837xClkCtrlSelShift        = 4
-	RTL837xClkCtrlSelMask  uint32 = 0x3
-	RTL837xIntrGlbLinkBit  uint32 = 1 << 1
-	RTL837xIntrLinkPortMsk uint32 = 0x03FF
+	RTL837xNICIntRXIS       uint32 = 1 << 1
+	RTL837xNICIntRXIE       uint32 = 1 << 1
+	RTL837xResetChipBit     uint32 = 1 << 0
+	RTL837xResetNICBit      uint32 = 1 << 2
+	RTL837xReset8051Bit     uint32 = 1 << 4
+	RTL837xResetSwitchBit   uint32 = 1 << 5
+	RTL837xResetDefault     uint32 = 0x00000F80
+	RTL837xResetTriggerMask uint32 = RTL837xResetChipBit | RTL837xResetNICBit | RTL837xReset8051Bit | RTL837xResetSwitchBit
+
+	// CHIP_INFO (0x000C) unlock constants [SILICON/SDK]
+	RTL837xChipInfoDefault     uint32 = 0x00200000
+	RTL837xChipInfoEnableShift        = 16
+	RTL837xChipInfoEnableMask  uint32 = 0x000F0000
+	RTL837xChipInfoUnlockKey   uint32 = 0x0A
+	RTL837xChipInfoUnlocked    uint32 = 0x202A6818
+	RTL837xClkCtrlDefault      uint32 = 0x00001101
+	RTL837xClkCtrlSelShift            = 4
+	RTL837xClkCtrlSelMask      uint32 = 0x3
+	RTL837xIntrGlbLinkBit      uint32 = 1 << 1
+	RTL837xIntrLinkPortMsk     uint32 = 0x03FF
 
 	// IGMP_TRAP_CTRL (0x50BC)
 	RTL837xIGMPTrapIntCPUBit uint32 = 1 << 16
@@ -175,6 +187,14 @@ const (
 	RTL837xMSTPInstanceCount                 = 16
 	RTL837xL2CtrlIPMCBit              uint32 = 1 << 3
 	RTL837xL2CtrlLinkDownAgeoutDisBit uint32 = 1 << 4
+	RTL837xL2LimitActMask             uint32 = 0x3
+	RTL837xL2LimitActForward          uint32 = 0
+	RTL837xL2LimitActDrop             uint32 = 1
+	RTL837xL2LimitActTrap             uint32 = 2
+	RTL837xL2LimitActDefault          uint32 = RTL837xL2LimitActDrop
+	RTL837xVLANTableIVLBit            uint32 = 1 << 25
+	RTL837xL2Word1L3MCBit             uint32 = 1 << 28
+	RTL837xL2Word1IVLBit              uint32 = 1 << 29
 	RTL837xTblData0EntryClrBit        uint32 = 1 << 18
 	RTL837xTblData0PortNumShift              = 19
 	RTL837xTblData0PortNumMask        uint32 = 0x0F

@@ -51,7 +51,7 @@ func newRTL837xInstance(t *testing.T, model chip.ModelSpec, portA, portB uint8) 
 	f := m.Fabric.(*rtl837x.Fabric)
 	seedVLAN1 := func() {
 		allPorts := uint32(model.FrontPortMask) | (uint32(1) << model.CPUPort)
-		f.ASIC.VLANTable[1] = allPorts | (allPorts << 10)
+		f.ASIC.VLANTable[1] = regmap.RTL837xVLANTableIVLBit | allPorts | (allPorts << 10)
 		f.ASIC.Regs[rtl837x.RegVLANCtrl] = 1 << 2
 		f.ASIC.Regs[rtl837x.RegVLANPortIgrFltr] = allPorts
 		for p := range uint16(5) {

@@ -26,6 +26,7 @@ type Config struct {
 // Callbacks wires asynchronous/synchronous switchcore events back into the owning machine.
 type Callbacks struct {
 	OnSoftReset func()
+	OnCPUHalt   func()
 	OnCPUTX     func(eth []byte, tag soc.CPUTag, hasTag bool)
 }
 

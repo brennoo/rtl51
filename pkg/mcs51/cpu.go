@@ -187,6 +187,7 @@ type CPU struct {
 	int0Low bool
 	int1Low bool
 	pfiPin  bool
+	halted  bool // latched by external CPU-halt control (e.g. RTL837x RegReset bit 4) until Reset()
 }
 
 // NewCPU creates and resets a DW8051 CPU instance.
@@ -203,7 +204,7 @@ func (c *CPU) Reset() {
 	c.PC = VecReset
 	c.irqActiveMask, c.irqInhibit, c.clk12 = 0, false, 0
 	c.serial0TXRemaining, c.stepCycles = 0, 0
-	c.int0Low, c.int1Low, c.pfiPin = false, false, false
+	c.int0Low, c.int1Low, c.pfiPin, c.halted = false, false, false, false
 	c.SFR = sfrSetMask
 	c.SFR[SFR_SP-0x80] = 0x07
 	c.SFR[SFR_P0-0x80] = 0xFF
@@ -266,8 +267,19 @@ func (c *CPU) SetINT1Pin(high bool) {
 	c.int1Low = !high
 }
 
+// Halt places the CPU core in an external halted state (identical to Stop mode without mutating PCON.1)
+// until Reset() is called.
+func (c *CPU) Halt() {
+	c.halted = true
+}
+
+// Halted reports whether the CPU core is externally halted via Halt().
+func (c *CPU) Halted() bool {
+	return c.halted
+}
+
 func (c *CPU) inStopMode() bool {
-	return (c.SFR[SFR_PCON-0x80] & pconStop) != 0
+	return c.halted || (c.SFR[SFR_PCON-0x80]&pconStop) != 0
 }
 
 // SetPFI drives the active-high external power-fail interrupt input (EICON.4 PFI).

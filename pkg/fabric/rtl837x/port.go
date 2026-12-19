@@ -147,8 +147,8 @@ func (a *ASIC) portSDSID(p uint8) (uint32, bool) {
 }
 
 // refreshPortStatus updates RegLinksSts, RegLinks/RegLinks89, RegLinksDuplex, RegLinksPause,
-// and portAdminDisabled for front chip port p from its attachment state, simulated peer speed,
-// and firmware-programmed PHY/SerDes configuration.
+// RegLinksRXPause, and portAdminDisabled for front chip port p from its attachment state, simulated
+// peer speed, and firmware-programmed PHY/SerDes configuration.
 func (a *ASIC) refreshPortStatus(port uint8) {
 	if !isFrontPort(port) {
 		return
@@ -165,7 +165,8 @@ func (a *ASIC) refreshPortStatus(port uint8) {
 		a.Regs[RegLinksSts] &^= bit | bit<<16
 		a.Regs[spdReg] &^= 0xF << shift
 		a.Regs[RegLinksDuplex] &^= bit
-		a.Regs[RegLinksPause] &^= bit | bit<<16
+		a.Regs[RegLinksPause] &^= bit
+		a.Regs[RegLinksRXPause] &^= bit
 		return
 	}
 
@@ -205,19 +206,21 @@ func (a *ASIC) refreshPortStatus(port uint8) {
 		} else {
 			a.Regs[RegLinksDuplex] &^= bit
 		}
-		a.Regs[RegLinksPause] &^= bit | bit<<16
+		a.Regs[RegLinksPause] &^= bit
+		a.Regs[RegLinksRXPause] &^= bit
 		if fullDuplex {
 			if txPause {
 				a.Regs[RegLinksPause] |= bit
 			}
 			if rxPause {
-				a.Regs[RegLinksPause] |= bit << 16
+				a.Regs[RegLinksRXPause] |= bit
 			}
 		}
 	} else {
 		a.Regs[RegLinksSts] &^= bit | bit<<16
 		a.Regs[RegLinksDuplex] &^= bit
-		a.Regs[RegLinksPause] &^= bit | bit<<16
+		a.Regs[RegLinksPause] &^= bit
+		a.Regs[RegLinksRXPause] &^= bit
 		if prevUp {
 			a.flushLinkDownPort(port)
 		}

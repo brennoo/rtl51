@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
@@ -271,8 +272,18 @@ func TestASICPowerOnDefaultsAndRNG(t *testing.T) {
 			t.Fatalf("RegMSTPState[msti=%d] = 0x%08X, want 0x000FFFC0", msti, got)
 		}
 	}
-	if a.Regs[RegL2PortLimitAct] != 1 {
-		t.Fatalf("RegL2PortLimitAct = %d, want 1", a.Regs[RegL2PortLimitAct])
+	if a.Regs[RegReset] != ResetDefault {
+		t.Fatalf("RegReset = 0x%08X, want 0x%08X", a.Regs[RegReset], ResetDefault)
+	}
+	if got := a.ReadReg(RegChipInfo); got != regmap.RTL837xChipInfoDefault {
+		t.Fatalf("locked RegChipInfo = 0x%08X, want 0x%08X", got, regmap.RTL837xChipInfoDefault)
+	}
+	if a.Regs[RegL2PortLimitAct] != regmap.RTL837xL2LimitActDefault {
+		t.Fatalf("RegL2PortLimitAct = %d, want %d", a.Regs[RegL2PortLimitAct], regmap.RTL837xL2LimitActDefault)
+	}
+	if a.Regs[RegLinksPause] != 1<<CPUPort || a.Regs[RegLinksRXPause] != 1<<CPUPort {
+		t.Fatalf("pause defaults = (TX=0x%08X, RX=0x%08X), want 0x%08X",
+			a.Regs[RegLinksPause], a.Regs[RegLinksRXPause], uint32(1<<CPUPort))
 	}
 	if a.Regs[RegL2BCFloodMsk] != 0x3F8 {
 		t.Fatalf("RegL2BCFloodMsk = 0x%08X, want 0x3F8", a.Regs[RegL2BCFloodMsk])
@@ -319,22 +330,76 @@ func TestASICPowerOnDefaultsAndRNG(t *testing.T) {
 	}
 }
 
+func TestChipInfoUnlockSequence(t *testing.T) {
+	a := NewASIC(chip8372)
+	if got := a.ReadReg(RegChipInfo); got != 0x00200000 {
+		t.Fatalf("initial RegChipInfo = 0x%08X, want 0x00200000", got)
+	}
+	// Non-0xA writes echo bits [19:16] while keeping chip ID bits masked.
+	a.WriteReg(RegChipInfo, 0x00050000)
+	if got := a.ReadReg(RegChipInfo); got != 0x00250000 {
+		t.Fatalf("RegChipInfo after 0x50000 = 0x%08X, want 0x00250000", got)
+	}
+	// Writing 0xA to bits [19:16] unlocks 0x202A6818; clearing bits [19:16] relocks to 0x00200000.
+	a.WriteReg(RegChipInfo, 0x000A0000)
+	if got := a.ReadReg(RegChipInfo); got != 0x202A6818 {
+		t.Fatalf("unlocked RegChipInfo = 0x%08X, want 0x202A6818", got)
+	}
+	a.WriteReg(RegChipInfo, 0x00000000)
+	if got := a.ReadReg(RegChipInfo); got != 0x00200000 {
+		t.Fatalf("relocked RegChipInfo = 0x%08X, want 0x00200000", got)
+	}
+}
+
 func TestStandaloneASICResetBits(t *testing.T) {
 	a := NewASIC(chip8372)
-	var nicResets int
+	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+	a.AttachSFRs(cpu)
+	var nicResets, cpuHalts, swResets, softResets int
 	a.OnNICReset = func() { nicResets++ }
+	a.OnCPUHalt = func() { cpuHalts++ }
+	a.OnSwitchReset = func() { swResets++ }
 
 	a.VLANTable[2] = 0xFF
 	a.MIB[3][MIBTxGoodCnt] = 10
-	a.WriteReg(RegReset, ResetNICBit)
-	if nicResets != 1 || a.VLANTable[2] != 0xFF || a.MIB[3][MIBTxGoodCnt] != 10 {
-		t.Fatalf("standalone ResetNICBit: nicResets=%d vlan=%X mib=%d", nicResets, a.VLANTable[2], a.MIB[3][MIBTxGoodCnt])
+	// Non-trigger bits (e.g., [11:7] = 0x0F80 or 0x0A80) persist while trigger bits self-clear.
+	a.WriteReg(RegReset, 0x0A80|ResetNICBit)
+	if a.Regs[RegReset] != 0x0A80 {
+		t.Fatalf("RegReset after NIC reset = 0x%08X, want 0x0A80", a.Regs[RegReset])
+	}
+	if nicResets != 1 || cpuHalts != 0 || swResets != 0 || a.VLANTable[2] != 0xFF || a.MIB[3][MIBTxGoodCnt] != 10 {
+		t.Fatalf("standalone ResetNICBit: nic=%d halt=%d sw=%d vlan=%X mib=%d",
+			nicResets, cpuHalts, swResets, a.VLANTable[2], a.MIB[3][MIBTxGoodCnt])
 	}
 
+	// Bit 4 invokes OnCPUHalt without wiping switchcore state or bits [11:7].
+	a.WriteReg(RegReset, 0x0A80|Reset8051Bit)
+	if a.Regs[RegReset] != 0x0A80 || cpuHalts != 1 || swResets != 0 || a.VLANTable[2] != 0xFF {
+		t.Fatalf("standalone Reset8051Bit: reg=0x%08X halt=%d sw=%d vlan=%X",
+			a.Regs[RegReset], cpuHalts, swResets, a.VLANTable[2])
+	}
+	// With OnCPUHalt nil, standalone ASIC halts the attached CPU directly.
+	a.OnCPUHalt = nil
+	cpu.PC = 0x1234
+	a.WriteReg(RegReset, 0x0A80|Reset8051Bit)
+	if !cpu.Halted() || cpu.PC != 0x1234 {
+		t.Fatalf("standalone Reset8051Bit nil OnCPUHalt: halted=%v PC=0x%04X", cpu.Halted(), cpu.PC)
+	}
+
+	// Bit 5 resets switchcore state, invokes OnSwitchReset, and resets attached CPU (clearing Halt).
+	a.WriteReg(RegReset, 0x0A80|ResetSwitchBit)
+	if a.Regs[RegReset] != ResetDefault || swResets != 1 || cpu.Halted() || cpu.PC != 0 ||
+		a.VLANTable[2] != 0 || a.MIB[3][MIBTxGoodCnt] != 0 {
+		t.Fatalf("standalone ResetSwitchBit: reg=0x%08X sw=%d halted=%v PC=0x%04X vlan=%X mib=%d",
+			a.Regs[RegReset], swResets, cpu.Halted(), cpu.PC, a.VLANTable[2], a.MIB[3][MIBTxGoodCnt])
+	}
+
+	// When OnSoftReset is wired (as in Machine), both bit 0 and bit 5 delegate to full reboot.
+	a.OnSoftReset = func() { softResets++ }
+	a.WriteReg(RegReset, ResetSwitchBit)
 	a.WriteReg(RegReset, ResetChipBit)
-	if nicResets != 2 || a.VLANTable[2] != 0 || a.MIB[3][MIBTxGoodCnt] != 0 || a.Regs[RegModelNameInfo] != chip8372 {
-		t.Fatalf("standalone ResetChipBit: nicResets=%d vlan=%X mib=%d chip=0x%08X",
-			nicResets, a.VLANTable[2], a.MIB[3][MIBTxGoodCnt], a.Regs[RegModelNameInfo])
+	if softResets != 2 {
+		t.Fatalf("wired OnSoftReset count = %d, want 2", softResets)
 	}
 }
 

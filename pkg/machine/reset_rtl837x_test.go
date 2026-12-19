@@ -208,8 +208,8 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 				t.Fatal("Flash.Data NVRAM edit was not preserved across chip reset")
 			}
 
-			if f.ASIC.Regs[rtl837x.RegReset] != 0 {
-				t.Fatalf("RegReset = 0x%08X, want 0", f.ASIC.Regs[rtl837x.RegReset])
+			if f.ASIC.Regs[rtl837x.RegReset] != rtl837x.ResetDefault {
+				t.Fatalf("RegReset = 0x%08X, want 0x%08X", f.ASIC.Regs[rtl837x.RegReset], rtl837x.ResetDefault)
 			}
 			if f.ASIC.Regs[rtl837x.RegModelNameInfo] != tc.chipID || f.ASIC.Regs[rtl837x.RegBondInfo] != tc.wantBond {
 				t.Fatalf("chip identity = (0x%08X, 0x%08X), want (0x%08X, 0x%08X)",
@@ -320,6 +320,108 @@ func TestSFRBankRetLIFOStack(t *testing.T) {
 	}
 	if m.Banker.StackDepth() != 0 {
 		t.Fatalf("bankStack after trampoline return = %d, want 0", m.Banker.StackDepth())
+	}
+}
+
+func TestRegResetBit4HaltsCPUAndBit5Reboots(t *testing.T) {
+	// Program at 0x0010 writes RegReset followed by sentinel INC IRAM[0x40] (0x05 0x40) + SJMP $.
+	// 0x0000 also parks in SJMP $ so post-reboot PC == 0 is clean.
+	code := make([]byte, 0x40)
+	code[0], code[1] = 0x80, 0xFE
+	prog := append(assembleRegWrite32(rtl837x.RegReset, 0x0A80|rtl837x.Reset8051Bit), 0x05, 0x40, 0x80, 0xFE)
+	copy(code[0x10:], prog)
+
+	m := newSyntheticRTL837xMachine(t, chip.IDRTL8372, code)
+	f := m.Fabric.(*rtl837x.Fabric)
+	m.Attach(4)
+	m.SetPortSpeed(4, soc.Speed1000M)
+
+	// 1. Writing ResetNICBit with non-trigger bits 0x0A80 persists 0x0A80 and resets only NIC.
+	f.ASIC.WriteReg(rtl837x.RegReset, 0x0A80|rtl837x.ResetNICBit)
+	if got := f.ASIC.Regs[rtl837x.RegReset]; got != 0x0A80 {
+		t.Fatalf("RegReset after NIC reset = 0x%08X, want 0x0A80", got)
+	}
+
+	// 2. Bit 4 (Reset8051Bit) halts the DW8051 until a full chip reset, preserving switchcore and NIC state.
+	m.CPU.PC = 0x0010
+	m.CPU.IRAM[0x40] = 0x5A
+	m.CPU.XDATA[0x2222] = 0x7E
+	m.CPU.SetRawSFR(mcs51.SFR_PSBANK, 4)
+	m.CPU.WriteDirect(soc.SFR_BANK_RET, 3)
+
+	f.ASIC.VLANTable[7] = 0x0207E3F8
+	rec := rtl837x.EncodeL2Unicast([6]byte{0x02, 0, 0, 0, 0, 0x44}, 7, 4, false, 7)
+	f.ASIC.Regs[rtl837x.RegTblDataInA], f.ASIC.Regs[rtl837x.RegTblDataInB], f.ASIC.Regs[rtl837x.RegTblDataInC] = rec[0], rec[1], rec[2]
+	f.ASIC.WriteReg(rtl837x.RegTblCtrl, (0x04<<8)|0x03)
+	f.ASIC.MIB[4][rtl837x.MIBRxGoodCnt] = 17
+	f.ASIC.Regs[rtl837x.RegSecCounter] = 33
+	f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
+	bcast := bytes.Repeat([]byte{0xFF}, 60)
+	copy(bcast[6:12], []byte{0x02, 0, 0, 0, 0, 0x0A})
+	bcast[12], bcast[13] = 0x08, 0x06
+	f.NIC.InjectRXFrame(bcast, 4)
+
+	m.StepBatch(7) // executes the 7 instructions of assembleRegWrite32; bit 4 halts before INC IRAM[0x40]
+	pcAtHalt := m.CPU.PC
+	cyclesAtHalt := m.Cycles()
+
+	// Stepping further must leave PC and IRAM[0x40] frozen while keeping Cycles monotonic.
+	m.StepBatch(20)
+	if !m.CPU.Halted() || m.CPU.RawSFR(mcs51.SFR_PCON)&0x02 != 0 || m.ResetCount() != 0 {
+		t.Fatalf("bit 4 halt state wrong: halted=%v PCON=0x%02X resets=%d",
+			m.CPU.Halted(), m.CPU.RawSFR(mcs51.SFR_PCON), m.ResetCount())
+	}
+	if m.CPU.PC != pcAtHalt || m.CPU.IRAM[0x40] != 0x5A || m.Cycles() != cyclesAtHalt+20 {
+		t.Fatalf("halted CPU did not freeze PC/IRAM or advance Cycles: PC=0x%04X (want 0x%04X) IRAM=0x%02X Cycles=%d (want %d)",
+			m.CPU.PC, pcAtHalt, m.CPU.IRAM[0x40], m.Cycles(), cyclesAtHalt+20)
+	}
+	if f.ASIC.Regs[rtl837x.RegReset] != 0x0A80 {
+		t.Fatalf("bit 4 clobbered RegReset non-trigger bits: 0x%08X, want 0x0A80", f.ASIC.Regs[rtl837x.RegReset])
+	}
+	if f.ASIC.VLANTable[7] != 0x0207E3F8 || f.ASIC.Regs[rtl837x.RegL2LearnCnt] != 1 ||
+		f.ASIC.MIB[4][rtl837x.MIBRxGoodCnt] != 17 || f.ASIC.Regs[rtl837x.RegSecCounter] != 33 ||
+		f.NIC.Core().RXQueueLen() != 1 {
+		t.Fatal("bit 4 altered switchcore or NIC state")
+	}
+
+	// Full chip reset (bit 0) clears the halt and reboots CPU + switchcore.
+	f.ASIC.WriteReg(rtl837x.RegReset, rtl837x.ResetChipBit)
+	if m.CPU.Halted() || m.CPU.PC != 0 || m.ResetCount() != 1 {
+		t.Fatalf("chip reset after bit 4 halt: halted=%v PC=0x%04X resets=%d",
+			m.CPU.Halted(), m.CPU.PC, m.ResetCount())
+	}
+
+	// 3. Bit 5 (ResetSwitchBit) triggers a full switchcore + DW8051 reboot through PC=0x0000.
+	m.CPU.PC = 0x0010
+	m.CPU.IRAM[0x40] = 0x6B
+	m.CPU.XDATA[0x2222] = 0x8F
+	m.CPU.SetRawSFR(mcs51.SFR_PSBANK, 6)
+	m.CPU.WriteDirect(soc.SFR_BANK_RET, 2)
+	f.ASIC.VLANTable[7] = 0x0207E3F8
+	f.ASIC.Regs[rtl837x.RegTblDataInA], f.ASIC.Regs[rtl837x.RegTblDataInB], f.ASIC.Regs[rtl837x.RegTblDataInC] = rec[0], rec[1], rec[2]
+	f.ASIC.WriteReg(rtl837x.RegTblCtrl, (0x04<<8)|0x03)
+	f.ASIC.MIB[4][rtl837x.MIBRxGoodCnt] = 29
+	f.ASIC.Regs[rtl837x.RegSecCounter] = 44
+	f.NIC.InjectRXFrame(bcast, 4)
+
+	rebootProg := append(assembleRegWrite32(rtl837x.RegReset, rtl837x.ResetSwitchBit), 0x05, 0x40, 0x80, 0xFE)
+	copy(m.Flash.Data[2+0x10:], rebootProg)
+	copy(m.Banker.CommonCode[0x10:], rebootProg)
+
+	m.StepBatch(7)
+
+	if m.CPU.Halted() || m.CPU.PC != 0 || m.CPU.IRAM[0x40] != 0 || m.CPU.XDATA[0x2222] != 0 ||
+		m.CPU.RawSFR(mcs51.SFR_PSBANK) != 1 || m.Banker.StackDepth() != 0 || m.ResetCount() != 2 {
+		t.Fatalf("bit 5 did not perform full CPU reboot: halted=%v PC=0x%04X IRAM=0x%02X XDATA=0x%02X PSBANK=%d stack=%d resets=%d",
+			m.CPU.Halted(), m.CPU.PC, m.CPU.IRAM[0x40], m.CPU.XDATA[0x2222], m.CPU.RawSFR(mcs51.SFR_PSBANK), m.Banker.StackDepth(), m.ResetCount())
+	}
+	if f.ASIC.Regs[rtl837x.RegReset] != rtl837x.ResetDefault {
+		t.Fatalf("RegReset after bit 5 = 0x%08X, want 0x%08X", f.ASIC.Regs[rtl837x.RegReset], rtl837x.ResetDefault)
+	}
+	if f.ASIC.VLANTable[7] != 0 || f.ASIC.Regs[rtl837x.RegL2LearnCnt] != 0 ||
+		f.ASIC.MIB[4][rtl837x.MIBRxGoodCnt] != 0 || f.ASIC.Regs[rtl837x.RegSecCounter] != 0 ||
+		f.NIC.Core().RXQueueLen() != 0 {
+		t.Fatal("bit 5 did not reset switchcore and NIC state")
 	}
 }
 
