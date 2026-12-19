@@ -158,6 +158,21 @@ func (a *ASIC) hasExtRTL8221B(port uint8) bool {
 	}
 }
 
+// copperPortSDSLane reports the SerDes lane backing a copper port (external RTL8221B or RTL8372
+// port 3 USXGMII 10GBASE-T), returning false for legacy SMI-direct copper ports.
+func (a *ASIC) copperPortSDSLane(port uint8) (uint32, bool) {
+	if a.hasExtRTL8221B(port) {
+		return portToSDSLane(port)
+	}
+	if a.isRTL8372Port3(port) {
+		mode, submode := a.sdsModeAndSubMode(0)
+		if mode == sdsModeUSXGMII && submode != sdsSubModeQXGMII {
+			return 0, true
+		}
+	}
+	return 0, false
+}
+
 func (a *ASIC) sdsModeAndSubMode(sdsID uint32) (mode, submode uint32) {
 	v := a.Regs[RegSDSModeSel]
 	if sdsID&1 == 1 {
@@ -462,10 +477,8 @@ func (a *ASIC) resolveCopperConfig(port uint8) fabric.LinkResult {
 	mgAdv := a.PHYRegs[(phy<<24)|(7<<16)|0x0020]
 
 	var sdsPowerDown bool
-	if a.hasExtRTL8221B(port) {
-		if sdsID, ok := portToSDSLane(port); ok {
-			sdsPowerDown = sdsForcedPowerDown(a.SDSRegs[(sdsID<<16)|(sdsPowerCtrlPage<<8)|sdsPowerCtrlReg])
-		}
+	if sdsID, ok := a.copperPortSDSLane(port); ok {
+		sdsPowerDown = sdsForcedPowerDown(a.SDSRegs[(sdsID<<16)|(sdsPowerCtrlPage<<8)|sdsPowerCtrlReg])
 	}
 
 	maxSpeed := Speed2500M

@@ -783,6 +783,37 @@ func TestExternalRTL8221BSelectBits(t *testing.T) {
 		t.Fatalf("restored SerDes port 8 PHYSR = 0x%04X, want 0", got)
 	}
 
+	// RTL8372 port 3 in USXGMII mode (bit 21 clear, SMI port 3 bit clear) depends on SDS 0 transport,
+	// so SDS 0 forced power-down must drop link, AdminEnabledMask, PHYSR, and SDS 0 status.
+	a.WriteReg(RegSMIPortMask, 0xF0)
+	a.WriteReg(RegSDSModeSel, sdsModeUSXGMII|(sdsMode10GBaseR<<5))
+	if a.AdminEnabledMask()>>3&1 == 0 || a.ReadSMI(3, 31, 0xA434) == 0 {
+		t.Fatalf("USXGMII port 3 not up before forced PD: mask=0x%03X physr=0x%04X",
+			a.AdminEnabledMask(), a.ReadSMI(3, 31, 0xA434))
+	}
+	writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x00C0)
+	if a.AdminEnabledMask()>>3&1 != 0 || a.Regs[RegLinksSts]&(1<<3|1<<19) != 0 || a.ReadSMI(3, 31, 0xA434) != 0 {
+		t.Fatalf("USXGMII port 3 stayed up under SDS 0 forced PD: mask=0x%03X sts=0x%08X physr=0x%04X",
+			a.AdminEnabledMask(), a.Regs[RegLinksSts], a.ReadSMI(3, 31, 0xA434))
+	}
+	if got := readSDSIndacs(a, 0, sds10GStatusPage, sds10GStatusReg); got != 0 {
+		t.Fatalf("SDS 0 10G status = 0x%04X under forced PD, want 0", got)
+	}
+	if got := readSDSIndacs(a, 0, sdsSigStatusPage, sdsSigStatusReg); got != sdsSigRXIdle {
+		t.Fatalf("SDS 0 sig status = 0x%04X under forced PD, want 0x%04X", got, sdsSigRXIdle)
+	}
+	writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x0000)
+	if a.AdminEnabledMask()>>3&1 == 0 || a.Regs[RegLinksSts]&(1<<3|1<<19) != (1<<3|1<<19) || a.ReadSMI(3, 31, 0xA434) == 0 {
+		t.Fatalf("USXGMII port 3 did not recover after SDS 0 PD release: mask=0x%03X sts=0x%08X physr=0x%04X",
+			a.AdminEnabledMask(), a.Regs[RegLinksSts], a.ReadSMI(3, 31, 0xA434))
+	}
+	if got := readSDSIndacs(a, 0, sds10GStatusPage, sds10GStatusReg); got != sds10GLinkUpVal {
+		t.Fatalf("SDS 0 10G status = 0x%04X after PD release, want 0x%04X", got, sds10GLinkUpVal)
+	}
+	if got := readSDSIndacs(a, 0, sdsSigStatusPage, sdsSigStatusReg); got != sdsSigNSQ {
+		t.Fatalf("SDS 0 sig status = 0x%04X after PD release, want 0x%04X", got, sdsSigNSQ)
+	}
+
 	// Legacy SMI-direct copper port (RegSMIPortMask bit set, bit 21 clear, SDS 0 off) must NOT be
 	// affected by SDS 0 forced power-down.
 	a.WriteReg(RegSMIPortMask, 0xF8)
