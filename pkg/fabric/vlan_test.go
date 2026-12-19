@@ -70,6 +70,28 @@ func TestFrameParseClassifyAndEncode(t *testing.T) {
 		if vid, taggedVID := tagged.ClassifyVID(7); vid != 0x123 || !taggedVID {
 			t.Fatalf("ClassifyVID(tagged) = (%d, %v), want (0x123, true)", vid, taggedVID)
 		}
+
+		// ClassifyVIDWithVID0 honors vid0AsTagged for priority-tagged frames while leaving untagged and VID>0 unchanged.
+		rawUntagged := make([]byte, 60)
+		copy(rawUntagged[0:6], dst[:])
+		copy(rawUntagged[6:12], src[:])
+		binary.BigEndian.PutUint16(rawUntagged[12:14], 0x0800)
+		untagged, ok := ParseFrame(rawUntagged)
+		if !ok {
+			t.Fatal("ParseFrame(untagged) failed")
+		}
+		if vid, taggedVID := untagged.ClassifyVIDWithVID0(7, true); vid != 7 || taggedVID {
+			t.Fatalf("ClassifyVIDWithVID0(untagged, true) = (%d, %v), want (7, false)", vid, taggedVID)
+		}
+		if vid, taggedVID := prio.ClassifyVIDWithVID0(7, false); vid != 7 || taggedVID {
+			t.Fatalf("ClassifyVIDWithVID0(prio, false) = (%d, %v), want (7, false)", vid, taggedVID)
+		}
+		if vid, taggedVID := prio.ClassifyVIDWithVID0(7, true); vid != 0 || !taggedVID {
+			t.Fatalf("ClassifyVIDWithVID0(prio, true) = (%d, %v), want (0, true)", vid, taggedVID)
+		}
+		if vid, taggedVID := tagged.ClassifyVIDWithVID0(7, true); vid != 0x123 || !taggedVID {
+			t.Fatalf("ClassifyVIDWithVID0(tagged, true) = (%d, %v), want (0x123, true)", vid, taggedVID)
+		}
 	})
 
 	t.Run("RuntRejected", func(t *testing.T) {

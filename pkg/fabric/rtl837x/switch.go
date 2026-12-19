@@ -19,7 +19,7 @@ const (
 	RegRLDPLoopedState    = regmap.RTL837xRLDPLoopedState // LOOPED_STATE, 1 bit/port
 	RegACLActCtrl         = regmap.RTL837xACLActCtrl      // + 4*rule; bit 5: FWD
 	RegVLANPortAFT        = regmap.RTL837xVLANPortAFT     // accepted frame type, 2 bits/port: 0 all, 1 tagged, 2 untagged/priority
-	RegVLANCtrl           = regmap.RTL837xVLANCtrl        // bit 2: CVLAN_FILTER
+	RegVLANCtrl           = regmap.RTL837xVLANCtrl        // bit 2: CVLAN_FILTER, bit 0: VID0_TYPE
 	RegVLANPortIgrFltr    = regmap.RTL837xVLANPortIgrFltr // ingress filter, 1 bit/port
 	RegVLANPortPVID       = regmap.RTL837xVLANPortPVID    // + 4*(port>>1); even ports bits 11:0, odd ports 23:12
 	RegRMACtrl00          = regmap.RTL837xRMACtrl00       // RMA_OP_CTRL_xx, action in bits 5:4
@@ -32,8 +32,8 @@ const (
 	RegL2PortLimitAct     = regmap.RTL837xL2PortLimitAct // bit 0: over-limit frames are forwarded (RP; the SDK maps 1 to drop)
 	RegPortIsolation      = regmap.RTL837xPortIsolation  // + 4*port, allowed egress ports
 	RegIGMPPortCtrl       = regmap.RTL837xIGMPPortCtrl   // + 4*port, 2-bit ops: IGMPv1/v2/v3 at 0/2/4, MLDv1/v2 at 6/8
-	RegMSTPState          = regmap.RTL837xMSTPState      // MSTI 0, 2 bits/port
-	RegL2Ctrl             = regmap.RTL837xL2Ctrl         // bit 3: LUT_IPMC_HASH (IPv4 multicast looked up by DIP)
+	RegMSTPState          = regmap.RTL837xMSTPState      // + 4*msti (MSTI 0..15), 2 bits/port
+	RegL2Ctrl             = regmap.RTL837xL2Ctrl         // bit 3: LUT_IPMC_HASH, bit 4: LINKDOWN_AGEOUT (active-low)
 	RegL2AgeCtrl          = regmap.RTL837xL2AgeCtrl      // bits 15:0: AGE_UNIT
 	RegL2PortAgeCtrl      = regmap.RTL837xL2PortAgeCtrl  // DIS_AGE, 1 bit/port
 	RegL2UnknUCFloodMsk   = regmap.RTL837xL2UnknUCFloodMsk
@@ -46,6 +46,7 @@ const (
 
 const (
 	aclRuleLACP = 58             // vendor ACL rule trapping DA 01:80:C2:00:00:02 + EtherType 0x8809 [PROBE]
+	aclRuleBPDU = 60             // vendor ACL rule trapping BPDU DA 01:80:C2:00:00:00 when STP is enabled [PROBE]
 	cpuTagKeep  = soc.CPUTagKeep // CPU TX flags: KEEP
 	cpuMask     = uint16(1) << CPUPort
 	allPorts    = uint16(0x3FF)
@@ -103,22 +104,54 @@ func (s *Switch) vlan(vid uint16) (members, untag uint16) {
 	return uint16(v & 0x3FF), uint16(v>>10) & 0x3FF
 }
 
-// stpState reads MSTI 0; the CPU always forwards (firmware leaves its bits 00) [PROBE].
-func (s *Switch) stpState(p uint8) fabric.STPState {
+func (s *Switch) vlanMSTI(vid uint16) uint8 {
+	return uint8((s.asic.VLANTable[vid&0x0FFF] >> 20) & 0x0F)
+}
+
+// stpState reads MSTI msti (0..15); the CPU always forwards (firmware leaves its bits 00) [PROBE].
+func (s *Switch) stpState(p, msti uint8) fabric.STPState {
 	if p == CPUPort {
 		return fabric.STPForwarding
 	}
-	return fabric.STPState(s.reg(RegMSTPState) >> (2 * p) & 3)
+	return fabric.STPState(s.reg(RegMSTPState+4*uint16(msti&0x0F)) >> (2 * p) & 3)
 }
 
-func (s *Switch) forwardingMask() uint16 {
+func (s *Switch) forwardingMask(msti uint8) uint16 {
 	m := cpuMask
 	for q := range uint8(CPUPort) {
-		if s.stpState(q) == fabric.STPForwarding {
+		if s.stpState(q, msti) == fabric.STPForwarding {
 			m |= 1 << q
 		}
 	}
 	return m
+}
+
+func (s *Switch) portLinkSpeed(port uint8) uint32 {
+	if port >= 8 {
+		return (s.reg(RegLinks89) >> (4 * uint32(port-8))) & 0xF
+	}
+	return (s.reg(RegLinks) >> (4 * uint32(port))) & 0xF
+}
+
+func (s *Switch) portMaxLenLimit(port uint8) (limit int, includeTag bool) {
+	cfg := s.reg(RegMACL2PortMaxLen + (uint16(port) << 8))
+	includeTag = cfg&regmap.RTL837xMACL2PortMaxLenTagIncBit != 0
+	spd := s.portLinkSpeed(port)
+	if spd == linkSpeed10M || spd == linkSpeed100M {
+		limit = int(cfg & regmap.RTL837xMACL2PortMaxLenMask)
+	} else {
+		limit = int((cfg >> regmap.RTL837xMACL2PortMaxLenGigaShift) & regmap.RTL837xMACL2PortMaxLenMask)
+	}
+	return limit, includeTag
+}
+
+func (s *Switch) exceedsPortMaxLen(port uint8, rawLen int, tagged bool) bool {
+	limit, includeTag := s.portMaxLenLimit(port)
+	wireLen := rawLen + ethFCSLen
+	if tagged && !includeTag {
+		wireLen -= 4
+	}
+	return wireLen > limit
 }
 
 func (s *Switch) emitExplain(srcPort uint8, raw []byte, f *fabric.Frame, vid, memberMask uint16, action fabric.Action, dropReason, trapReason string, out []Egress) {
@@ -155,6 +188,11 @@ func (s *Switch) Ingress(port uint8, raw []byte) []Egress {
 		s.emitExplain(port, raw, nil, 0, 0, fabric.ActionDrop, "inactive-or-runt", "", nil)
 		return nil
 	}
+	if s.exceedsPortMaxLen(port, len(raw), f.Tagged) {
+		s.asic.CountInDiscard(port)
+		s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "oversize", "", nil)
+		return nil
+	}
 	s.asic.CountRX(port, raw)
 	if s.rldpReceive(port, &f) {
 		s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "rldp-probe", "", nil)
@@ -169,11 +207,17 @@ func (s *Switch) Ingress(port uint8, raw []byte) []Egress {
 
 func (s *Switch) ingressForward(port uint8, raw []byte, fp *fabric.Frame) []Egress {
 	f := *fp
-	st := s.stpState(port)
+	earlyVID, _ := s.frameVID(port, &f)
+	st := s.stpState(port, s.vlanMSTI(earlyVID))
 	if st != fabric.STPForwarding {
 		// Only BPDUs get past a port that isn't forwarding; LACP and the rest drop [RP measured][RS].
 		if fabric.IsBPDU(f.Dst()) {
-			out := s.trap(&f, port, TrapReasonRMA)
+			var out []Egress
+			if s.aclRuleForwardActive(aclRuleBPDU) {
+				out = s.trapToPort(&f, port, CPUPort, TrapReasonACL)
+			} else {
+				out = s.trap(&f, port, TrapReasonRMA)
+			}
 			if len(out) == 0 {
 				s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "ext-cpu-drop", "", nil)
 				return nil
@@ -233,6 +277,11 @@ func (s *Switch) CPUTX(raw []byte, tag CPUTag, hasTag bool) []Egress {
 	f, ok := fabric.ParseFrame(raw)
 	if !ok {
 		s.emitExplain(CPUPort, raw, nil, 0, 0, fabric.ActionDrop, "runt", "", nil)
+		return nil
+	}
+	if s.exceedsPortMaxLen(CPUPort, len(raw), f.Tagged) {
+		s.asic.CountInDiscard(CPUPort)
+		s.emitExplain(CPUPort, raw, &f, 0, 0, fabric.ActionDrop, "oversize", "", nil)
 		return nil
 	}
 	s.asic.CountRX(CPUPort, raw)
@@ -358,7 +407,14 @@ func RMARegForIndex(xx byte) (uint16, bool) {
 	return RegRMACtrl00 + 4*n, true
 }
 
-// rmaAction returns the RMA_OP_CTRL action (bits 5:4), trap reason code, and whether ACL rule 58 matched.
+// aclRuleForwardActive reports whether a vendor ACL rule has FWD_CTRL_BIT (bit 5) enabled,
+// ignoring 0xFF written by the OEM 96-rule init/delete sweep.
+func (s *Switch) aclRuleForwardActive(rule uint16) bool {
+	v := s.reg(RegACLActCtrl + 4*rule)
+	return v != 0xFF && v&(1<<5) != 0
+}
+
+// rmaAction returns the RMA_OP_CTRL action (bits 5:4), trap reason code, and whether an OEM ACL rule matched.
 func (s *Switch) rmaAction(f *fabric.Frame) (fabric.RMAAction, uint8, bool) {
 	dst := f.Dst()
 	kind, idx := fabric.ClassifyRMA(dst)
@@ -366,8 +422,11 @@ func (s *Switch) rmaAction(f *fabric.Frame) (fabric.RMAAction, uint8, bool) {
 	reason := TrapReasonRMA
 	switch kind {
 	case fabric.RMAReserved:
-		// Vendor firmware traps LACP with ACL rule 58 and never writes RMA2 [PROBE]; ACL isn't modelled otherwise.
-		if idx == 0x02 && f.Etype == 0x8809 && s.reg(RegACLActCtrl+4*aclRuleLACP)&(1<<5) != 0 {
+		// Vendor firmware traps BPDU via ACL rule 60 when STP is enabled, and LACP via ACL rule 58 [PROBE].
+		if idx == 0x00 && s.aclRuleForwardActive(aclRuleBPDU) {
+			return fabric.RMATrap, TrapReasonACL, true
+		}
+		if idx == 0x02 && f.Etype == 0x8809 && s.aclRuleForwardActive(aclRuleLACP) {
 			return fabric.RMATrap, TrapReasonACL, true
 		}
 		n, ok := RMARegForIndex(idx)
@@ -389,10 +448,11 @@ func (s *Switch) rmaAction(f *fabric.Frame) (fabric.RMAAction, uint8, bool) {
 	return fabric.RMAAction(s.reg(r) >> 4 & 3), reason, false
 }
 
-// frameVID classifies the VID: a tag's nonzero VID, else the port's PVID [SDK][RP][PROBE: boot ARP has VID 0].
+// frameVID classifies the VID: a tag's nonzero VID (or VID 0 when VID0_TYPE=1), else the port's PVID [SDK][RP].
 func (s *Switch) frameVID(p uint8, f *fabric.Frame) (vid uint16, tagged bool) {
 	pvid := uint16(s.reg(RegVLANPortPVID+4*uint16(p>>1)) >> (12 * (p & 1)))
-	return f.ClassifyVID(pvid)
+	vid0AsTagged := s.reg(RegVLANCtrl)&regmap.RTL837xVLANCtrlVID0TypeBit != 0
+	return f.ClassifyVIDWithVID0(pvid, vid0AsTagged)
 }
 
 // classify picks the VID and applies the accepted frame type and, with filter, the ingress filter.
@@ -432,7 +492,7 @@ func (s *Switch) learn(p uint8, f *fabric.Frame, vid uint16) bool {
 			return true
 		}
 	} else {
-		idx = a.freeL2Slot()
+		idx = a.freeL2SlotFor(rec[0], rec[1])
 	}
 	if idx < 0 || s.reg(RegL2PortLearnCnt+4*uint16(p))&0x1FFF >= s.reg(RegL2PortLearnLimit+4*uint16(p))&0x1FFF {
 		return s.reg(RegL2PortLimitAct)&1 != 0
@@ -486,7 +546,7 @@ func (s *Switch) forward(p uint8, f *fabric.Frame, vid, limit uint16, keep bool)
 		allow = set
 		act = fabric.ActionFlood
 	}
-	elig := s.activePorts() & limit & s.forwardingMask() &^ (1 << p)
+	elig := s.activePorts() & limit & s.forwardingMask(s.vlanMSTI(vid)) &^ (1 << p)
 	if p != CPUPort {
 		elig &= uint16(s.reg(RegPortIsolation + 4*uint16(p)))
 	}
@@ -549,7 +609,7 @@ func (s *Switch) RLDPTick() []Egress {
 		return nil
 	}
 	magic := s.rldpMagic()
-	txMask := s.activePorts() & uint16(s.reg(RegLinksSts))
+	txMask := s.activePorts() & uint16(s.reg(RegLinksSts)) & uint16(s.reg(RegRLDPTXPortMask))
 	looped, out, update := s.rldp.Tick(true, s.reg(RegRLDPTimeCtrl)&0xFFFF, txMask, s.MAC, magic[:], CPUPort, CPUPort)
 	if update {
 		s.asic.Regs[RegRLDPLoopedState] = uint32(looped)
@@ -626,8 +686,11 @@ func (s *Switch) floodMask(f *fabric.Frame) uint16 {
 	return uint16(s.reg(r)) & allPorts
 }
 
-// emit builds one frame per port in set: untagged where the VLAN untag bit is set, else tagged with vid; KEEP
-// sends it as given [SDK][RP][RS]. Only VLAN_PORT_EGR_TAG (0x6738) mode 0 is modelled; firmware sets no other [PROBE].
+func (s *Switch) egressTagMode(port uint8) uint8 {
+	return uint8((s.reg(RegVLANPortEgrTag) >> (2 * port)) & regmap.RTL837xVLANPortEgrTagModeMask)
+}
+
+// emit builds one frame per port in set honoring RegVLANPortEgrTag (0x6738) modes 0..3 and CPU TX KEEP [SDK].
 func (s *Switch) emit(f *fabric.Frame, vid, set uint16, src uint8, keep bool) []Egress {
 	if set == 0 {
 		return nil
@@ -642,7 +705,16 @@ func (s *Switch) emit(f *fabric.Frame, vid, set uint16, src uint8, keep bool) []
 		if keep {
 			b = bytes.Clone(f.Raw)
 		} else {
-			b = f.Encode(untag>>q&1 == 0, vid)
+			switch s.egressTagMode(q) {
+			case EgressTagRealKeepFormat:
+				b = bytes.Clone(f.Raw)
+			case EgressTagKeepFormat:
+				b = f.Encode(f.Tagged, vid)
+			case EgressTagPriority:
+				b = f.Encode(true, 0)
+			default:
+				b = f.Encode(untag>>q&1 == 0, vid)
+			}
 		}
 		out = append(out, Egress{Port: q, SrcPort: src, Frame: b})
 	}

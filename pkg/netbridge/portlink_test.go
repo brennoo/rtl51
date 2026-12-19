@@ -132,6 +132,7 @@ func newSyntheticSoC(t *testing.T) *machine.Machine {
 		a.Regs[r] = 0x1FF
 	}
 	a.Regs[rtl837x.RegL2PortLimitAct] = 1
+	a.Regs[rtl837x.RegVLANPortEgrTag] = 0
 	return m
 }
 

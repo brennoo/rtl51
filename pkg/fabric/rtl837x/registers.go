@@ -61,9 +61,10 @@ const (
 	RegStatGet         = regmap.RTL837xStatGet       // bits 10:5: MIB_ID, bits 4:1: PORT_ID, bit 0: ACC_CMD [SDK]
 	RegStatVHigh       = regmap.RTL837xStatVHigh
 	RegStatVLow        = regmap.RTL837xStatVLow
+	RegRLDPTXPortMask  = regmap.RTL837xRLDPTXPortMask  // bits 9:0: RLDP_TX_PMSK
 	RegRandNum0        = regmap.RTL837xRandNum0        // hardware RNG output low word (triggered by RegRLDPCtrl bit 3) [RP]
 	RegRandNum1        = regmap.RTL837xRandNum1        // hardware RNG output high word [RP]
-	RegMACL2PortMaxLen = regmap.RTL837xMACL2PortMaxLen // + (port << 8), bits 13:0: max L2 frame length [RP]
+	RegMACL2PortMaxLen = regmap.RTL837xMACL2PortMaxLen // + (port << 8), bits 13:0 FE / 27:14 Giga / bit 28 TAG_INC [SDK]
 	RegL2LearnCnt      = regmap.RTL837xL2LearnCnt
 	RegL2PortLearnCnt  = regmap.RTL837xL2PortLearnCnt // + 4*port
 	RegL2FlushCtrl     = regmap.RTL837xL2FlushCtrl
@@ -88,6 +89,7 @@ const (
 	RegCPUTagAwareCtrl = regmap.RTL837xCPUTagAwareCtrl // bits 9:0 CPU tag-aware port mask
 	RegCPUTagCtrl      = regmap.RTL837xCPUTagCtrl      // bits 1:0 INT/EXT_CPUTAG_EN, bits 11:8 INSERTMOD
 	RegExtCPUCtrl      = regmap.RTL837xExtCPUCtrl      // bits 3:0 trap target port (0xF = drop)
+	RegVLANPortEgrTag  = regmap.RTL837xVLANPortEgrTag  // 2 bits/port egress tag mode [SDK]
 	RegLinksSts        = regmap.RTL837xLinksSts        // bits 9:0 LINK_STS, bits 25:16 MAC_LINK_STS [SDK]
 	RegLinks           = regmap.RTL837xLinks           // speed nibble per port (ports 0..7)
 	RegLinks89         = regmap.RTL837xLinks89         // speed nibble per port (ports 8..9)
@@ -122,6 +124,14 @@ const (
 	ResetNICBit    = regmap.RTL837xResetNICBit  // CPU NIC DMA ring reset (SW_NIC_RST / RESET_NIC_BIT)
 	ClkCtrlDefault = regmap.RTL837xClkCtrlDefault
 	IntrGlbLinkBit = regmap.RTL837xIntrGlbLinkBit
+)
+
+// RegVLANPortEgrTag (0x6738) 2-bit per-port CVLAN egress tag modes [SDK].
+const (
+	EgressTagOriginal       = regmap.RTL837xVLANPortEgrTagOriginal
+	EgressTagKeepFormat     = regmap.RTL837xVLANPortEgrTagKeepFormat
+	EgressTagPriority       = regmap.RTL837xVLANPortEgrTagPriority
+	EgressTagRealKeepFormat = regmap.RTL837xVLANPortEgrTagRealKeep
 )
 
 // SystemClockHzFromClkCtrl decodes the DW8051 clock frequency in Hz from RegClkCtrl (0x6040[5:4]).
@@ -225,7 +235,7 @@ var rtl837xUnsupportedRegRules = []soc.UnsupportedRegRule{
 		End:          RegACLActCtrl + 4*63,
 		Stride:       4,
 		IgnoreValues: []uint32{0, 0xFF},
-		SkipReg:      RegACLActCtrl + 4*aclRuleLACP,
+		SkipRegs:     []uint16{RegACLActCtrl + 4*aclRuleLACP, RegACLActCtrl + 4*aclRuleBPDU},
 	},
 }
 
@@ -301,25 +311,30 @@ func (a *ASIC) initDefaults() {
 	} else {
 		a.Regs[RegBondInfo] = 0x00000003
 	}
-	// Forwarding hardware power-on defaults: all ports STP-forwarding, unisolated, full L2 learn capacity,
-	// all-port flood masks, and 1536-byte max L2 frame length. Vendor firmware overwrites these during init,
-	// whereas RTLPlayground relies on the reset defaults unless STP/isolation/limits are explicitly configured.
+	// Forwarding hardware power-on defaults: all ports STP-forwarding across 16 MSTIs, unisolated,
+	// full L2 learn capacity, all-port flood masks, RLDP TX mask, and 0x0FFFFFFF max L2 frame length.
 	ports := uint32(ChipPortMask(a.chipID))
 	a.Regs[RegL2PortLimitAct] = 1
+	var mstpDefault uint32
 	for p := range uint16(CPUPort + 1) {
 		if ports>>p&1 == 0 {
 			continue
 		}
-		a.Regs[RegMSTPState] |= 3 << (2 * p)
+		mstpDefault |= 3 << (2 * p)
 		a.Regs[RegL2PortLearnLimit+4*p] = 0x1040
-		a.Regs[RegMACL2PortMaxLen+(p<<8)] = 0x0600
+		a.Regs[RegMACL2PortMaxLen+(p<<8)] = regmap.RTL837xMACL2PortMaxLenDefault
 		if p < CPUPort {
 			a.Regs[RegPortIsolation+4*p] = ports
 		}
 	}
+	for msti := range uint16(regmap.RTL837xMSTPInstanceCount) {
+		a.Regs[RegMSTPState+4*msti] = mstpDefault
+	}
 	for _, r := range []uint16{RegL2UnknUCFloodMsk, RegL2UnknMCFloodMsk, RegIPv4UnknMCFloodMsk, RegIPv6UnknMCFloodMsk, RegL2BCFloodMsk} {
 		a.Regs[r] = ports
 	}
+	a.Regs[RegRLDPTXPortMask] = regmap.RTL837xRLDPTXPortMaskDefault
+	a.Regs[RegVLANPortEgrTag] = regmap.RTL837xVLANPortEgrTagDefault
 	// GPIO Inputs: all high (reset button not pressed, SFP MOD_DEF0 high = no module or ready)
 	a.Regs[RegGPIOIn0] = 0xFFFFFFFF
 	a.Regs[RegGPIOIn1] = 0xFFFFFFFF

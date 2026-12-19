@@ -46,6 +46,7 @@ func programRTL837xVendorRegs(a *rtl837x.ASIC) {
 	a.Regs[rtl837x.RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
 	a.Regs[rtl837x.RegCPUTagCtrl] = regmap.RTL837xCPUTagIntEnBit
 	a.Regs[rtl837x.RegCPUTagAwareCtrl] = uint32(cpuMask)
+	a.Regs[rtl837x.RegVLANPortEgrTag] = 0
 }
 
 func newAttachMachine(t *testing.T, chipID uint32) (*Machine, *rtl837x.Fabric) {
@@ -163,8 +164,10 @@ func TestAttachIngressLearnsAndEgresses(t *testing.T) {
 	m.IngressFrame(4, makeTestEth(bcast, src, 0x0806))
 	m.StepBatch(10)
 
-	if i, p := lookupL2Slot(f.ASIC, src, 1); i != 0 || p != 4 {
-		t.Fatalf("source not learned on port 4 at slot 0: idx=%d port=%d", i, p)
+	k := rtl837x.EncodeL2Unicast(src, 1, 0, false, 0)
+	wantIdx := rtl837x.L2HashBucket(k[0], k[1]) * 4
+	if i, p := lookupL2Slot(f.ASIC, src, 1); i != wantIdx || p != 4 {
+		t.Fatalf("source not learned on port 4 at hashed slot %d: idx=%d port=%d", wantIdx, i, p)
 	}
 	if f.NIC.Core().RXQueueLen() == 0 {
 		t.Fatalf("CPU did not receive the flooded frame via NIC.InjectRXFrame")
