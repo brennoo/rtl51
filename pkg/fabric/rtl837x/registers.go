@@ -387,8 +387,8 @@ func (a *ASIC) initDefaults() {
 			a.SDSRegs[(phy<<16)|(0x1F<<8)|0x15] = sdsSigRXIdle // RXIDLE=1, NSQ=0
 		}
 	}
-	a.syncSDSStatus(0, false)
-	a.syncSDSStatus(1, false)
+	a.syncSDSStatus(0)
+	a.syncSDSStatus(1)
 
 	// Pre-populate 4-port IEEE 802.3af/at/bt I2C PSE controller registers:
 	a.PSERegs[0x0C] = 0x91 // Device ID expected by POE_MSG_GET_DEV_ALIVE (0xCB86)
@@ -427,24 +427,7 @@ func (a *ASIC) initNICDefaults() {
 }
 
 func (a *ASIC) readSDS(sdsID, page, reg uint32) uint16 {
-	switch {
-	case page == sds1GStatusPage && reg == sds1GStatusReg:
-		if a.sdsLaneUp(sdsID) {
-			return sds1GLinkUpVal
-		}
-		return 0
-	case page == sds10GStatusPage && reg == sds10GStatusReg:
-		if a.sdsLaneUp(sdsID) {
-			return sds10GLinkUpVal
-		}
-		return 0
-	case page == sdsSigStatusPage && reg == sdsSigStatusReg:
-		if a.sdsLaneUp(sdsID) {
-			return sdsSigNSQ
-		}
-		return sdsSigRXIdle
-	}
-	return a.SDSRegs[(sdsID<<16)|(page<<8)|reg]
+	return a.SDSRegs[((sdsID&1)<<16)|(page<<8)|reg]
 }
 
 // ReadSDS reads a 16-bit SerDes register addressed by raw SFR_SDS_PAGE and SFR_SDS_REG values.
@@ -480,11 +463,15 @@ func (a *ASIC) AttachSFRs(cpu *mcs51.CPU) {
 	soc.AttachRegBus32(cpu, a)
 }
 
+func isClause45IDDev(dev uint32) bool {
+	return dev == 1 || dev == 3 || dev == 7 || dev == 30
+}
+
 func (a *ASIC) readPHY(phyID, dev, reg uint32) uint16 {
 	if dev == 31 && reg == phyRegPHYSR {
 		return a.synthesizePHYSR(phyID)
 	}
-	if phyID < CPUPort && a.hasExtRTL8221B(uint8(phyID)) {
+	if phyID < CPUPort && a.hasExtRTL8221B(uint8(phyID)) && isClause45IDDev(dev) {
 		if reg == 0x0002 {
 			return phyOUIRealtek
 		}

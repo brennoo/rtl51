@@ -187,17 +187,30 @@ func (a *ASIC) sdsLaneUp(sdsID uint32) bool {
 	return !sdsForcedPowerDown(a.SDSRegs[(sdsID<<16)|(sdsPowerCtrlPage<<8)|sdsPowerCtrlReg])
 }
 
-func (a *ASIC) syncSDSStatus(sdsID uint32, up bool) {
-	base := sdsID << 16
-	if up {
-		a.SDSRegs[base|(sds1GStatusPage<<8)|sds1GStatusReg] = sds1GLinkUpVal
-		a.SDSRegs[base|(sds10GStatusPage<<8)|sds10GStatusReg] = sds10GLinkUpVal
-		a.SDSRegs[base|(sdsSigStatusPage<<8)|sdsSigStatusReg] = sdsSigNSQ
-		return
+func sdsModeIs1G(mode uint32) bool {
+	switch mode {
+	case sdsModeSGMII, sdsMode1000BaseX, sdsMode100BaseFX, sdsModeHSGMII, sdsMode2500BaseX:
+		return true
+	default:
+		return false
 	}
-	a.SDSRegs[base|(sds1GStatusPage<<8)|sds1GStatusReg] = 0
-	a.SDSRegs[base|(sds10GStatusPage<<8)|sds10GStatusReg] = 0
-	a.SDSRegs[base|(sdsSigStatusPage<<8)|sdsSigStatusReg] = sdsSigRXIdle
+}
+
+func (a *ASIC) syncSDSStatus(sdsID uint32) {
+	base := (sdsID & 1) << 16
+	var stat1G, stat10G uint16
+	statSig := sdsSigRXIdle
+	if a.sdsLaneUp(sdsID) {
+		statSig = sdsSigNSQ
+		if mode, _ := a.sdsModeAndSubMode(sdsID); sdsModeIs1G(mode) {
+			stat1G = sds1GLinkUpVal
+		} else {
+			stat10G = sds10GLinkUpVal
+		}
+	}
+	a.SDSRegs[base|(sds1GStatusPage<<8)|sds1GStatusReg] = stat1G
+	a.SDSRegs[base|(sds10GStatusPage<<8)|sds10GStatusReg] = stat10G
+	a.SDSRegs[base|(sdsSigStatusPage<<8)|sdsSigStatusReg] = statSig
 }
 
 // synthesizePHYSR synthesizes Clause 45 dev 31 reg 0xA434 (PHYSR) from live copper link state.
@@ -282,8 +295,8 @@ func (a *ASIC) portSDSID(p uint8) (uint32, bool) {
 		if smiMask&(1<<3) != 0 || a.hasExtRTL8221B(3) {
 			return 0, false
 		}
-		sds0Mode := a.Regs[RegSDSModeSel] & sdsModeMask
-		if sds0Mode == sdsModeUSXGMII {
+		sds0Mode, sds0SubMode := a.sdsModeAndSubMode(0)
+		if sds0Mode == sdsModeUSXGMII && sds0SubMode != sdsSubModeQXGMII {
 			return 0, false
 		}
 		if smiMask != 0 {
@@ -316,7 +329,7 @@ func (a *ASIC) refreshPortStatus(port uint8) {
 		a.Regs[RegLinksPause] &^= bit
 		a.Regs[RegLinksRXPause] &^= bit
 		if sdsID, ok := portToSDSLane(port); ok {
-			a.syncSDSStatus(sdsID, false)
+			a.syncSDSStatus(sdsID)
 		}
 		return
 	}
@@ -377,7 +390,7 @@ func (a *ASIC) refreshPortStatus(port uint8) {
 		}
 	}
 	if sdsID, ok := portToSDSLane(port); ok {
-		a.syncSDSStatus(sdsID, a.sdsLaneUp(sdsID))
+		a.syncSDSStatus(sdsID)
 	}
 }
 
@@ -448,12 +461,19 @@ func (a *ASIC) resolveCopperConfig(port uint8) fabric.LinkResult {
 	anAdv := a.PHYRegs[(phy<<24)|(7<<16)|0x0010]
 	mgAdv := a.PHYRegs[(phy<<24)|(7<<16)|0x0020]
 
+	var sdsPowerDown bool
+	if a.hasExtRTL8221B(port) || a.isRTL8372Port3(port) || port == 8 {
+		if sdsID, ok := portToSDSLane(port); ok {
+			sdsPowerDown = sdsForcedPowerDown(a.SDSRegs[(sdsID<<16)|(sdsPowerCtrlPage<<8)|sdsPowerCtrlReg])
+		}
+	}
+
 	maxSpeed := Speed2500M
 	if a.isRTL8372Port3(port) && !a.hasExtRTL8221B(port) {
 		maxSpeed = Speed10G
 	}
 	return fabric.ResolveCopperLink(fabric.CopperConfig{
-		PowerDown:        (phycr|bmcr|pma)&fabric.BMCRPowerDown != 0,
+		PowerDown:        (phycr|bmcr|pma)&fabric.BMCRPowerDown != 0 || sdsPowerDown,
 		ForcedMode:       hasAN && anCtrl&fabric.BMCRANEnable == 0,
 		ForcedSpeedBits:  pma | bmcr,
 		ForcedFullDuplex: bmcr&fabric.BMCRFullDuplex != 0,
