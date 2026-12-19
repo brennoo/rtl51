@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
 	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/mcs51"
@@ -70,12 +71,13 @@ func TestNICResetBitResetsOnlyNIC(t *testing.T) {
 	bcast := bytes.Repeat([]byte{0xFF}, 60)
 	copy(bcast[6:12], []byte{0x02, 0, 0, 0, 0, 0x0A})
 	bcast[12], bcast[13] = 0x08, 0x06
+	f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
 	f.NIC.InjectRXFrame(bcast, 1)
 
 	xdata := make([]byte, 0x10000)
 	pkt := txPacket32(64, 0xBB)
 	copy(xdata[0x1000:], pkt)
-	f.NIC.Core().WriteTXDMA(0, xdata, 0x1000, ((len(pkt)+7)/8)*8)
+	f.NIC.Core().WriteTXDMA(int(f.NIC.Core().TXSlot())*8, xdata, 0x1000, ((len(pkt)+7)/8)*8)
 
 	// Step the 7 instructions of assembleRegWrite32; ResetNICBit clears NIC without resetting SoC.
 	m.StepBatch(7)
@@ -96,8 +98,8 @@ func TestNICResetBitResetsOnlyNIC(t *testing.T) {
 	if v, _ := f.NIC.HandleASICRead(rtl837x.RegNICRXBuffData); v != 0 {
 		t.Fatalf("NIC RX buffer = %d after NIC reset, want 0", v)
 	}
-	if v, _ := f.NIC.HandleASICRead(rtl837x.RegCPUTXCurrPkt); v != 0 {
-		t.Fatalf("NIC TX slot = %d after NIC reset, want 0", v)
+	if v, _ := f.NIC.HandleASICRead(rtl837x.RegCPUTXCurrPkt); v != regmap.RTL837xNICRXStopDefault+1 {
+		t.Fatalf("NIC TX slot = %d after NIC reset, want %d", v, regmap.RTL837xNICRXStopDefault+1)
 	}
 	if f.NIC.Core().RXQueueLen() != 0 || f.NIC.Core().IntStatus() != 0 {
 		t.Fatal("NICCore queues/int status not cleared by NIC reset")
@@ -160,11 +162,13 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			bcast := bytes.Repeat([]byte{0xFF}, 60)
 			copy(bcast[6:12], []byte{0x02, 0, 0, 0, 0, 0x0A})
 			bcast[12], bcast[13] = 0x08, 0x06
+			f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
+			f.ASIC.Regs[rtl837x.RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
 			f.NIC.InjectRXFrame(bcast, tc.port)
 			xdata := make([]byte, 0x10000)
 			pkt := txPacket32(64, 0xCC)
 			copy(xdata[0x1000:], pkt)
-			f.NIC.Core().WriteTXDMA(0, xdata, 0x1000, ((len(pkt)+7)/8)*8)
+			f.NIC.Core().WriteTXDMA(int(f.NIC.Core().TXSlot())*8, xdata, 0x1000, ((len(pkt)+7)/8)*8)
 			f.NIC.HandleASICWrite(rtl837x.RegNICTXCmd, 1)
 
 			m.SendSerial([]byte("xstale"))
@@ -243,8 +247,8 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			if v, _ := f.NIC.HandleASICRead(rtl837x.RegNICRXBuffData); v != 0 {
 				t.Fatalf("NIC RX buffer = %d, want 0", v)
 			}
-			if v, _ := f.NIC.HandleASICRead(rtl837x.RegCPUTXCurrPkt); v != 0 {
-				t.Fatalf("NIC TX slot = %d, want 0", v)
+			if v, _ := f.NIC.HandleASICRead(rtl837x.RegCPUTXCurrPkt); v != regmap.RTL837xNICRXStopDefault+1 {
+				t.Fatalf("NIC TX slot = %d, want %d", v, regmap.RTL837xNICRXStopDefault+1)
 			}
 			if f.NIC.Core().RXQueueLen() != 0 {
 				t.Fatal("NIC rxQueue not cleared on chip reset")

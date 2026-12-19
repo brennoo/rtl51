@@ -44,6 +44,7 @@ const (
 	RTL837xTrkHashCtrl        uint16 = 0x4F48
 	RTL837xL2PortLimitAct     uint16 = 0x4F80
 	RTL837xPortIsolation      uint16 = 0x50C0
+	RTL837xIGMPTrapCtrl       uint16 = 0x50BC
 	RTL837xIGMPPortCtrl       uint16 = 0x52A0
 	RTL837xMSTPState          uint16 = 0x5310
 	RTL837xL2Ctrl             uint16 = 0x5350
@@ -72,6 +73,8 @@ const (
 	RTL837xIntrLinkMask       uint16 = 0x5F34
 	RTL837xIntrGlbCtrl        uint16 = 0x5F84
 	RTL837xIntrMiscCtrl       uint16 = 0x5FD4
+	RTL837xCPUTagTPIDCtrl     uint16 = 0x6038
+	RTL837xCPUTagAwareCtrl    uint16 = 0x603C
 	RTL837xClkCtrl            uint16 = 0x6040
 	RTL837xSMIPortMask        uint16 = 0x6334
 	RTL837xLinksSts           uint16 = 0x63E8
@@ -79,10 +82,16 @@ const (
 	RTL837xLinks89            uint16 = 0x63F4
 	RTL837xLinksDuplex        uint16 = 0x63F8
 	RTL837xLinksPause         uint16 = 0x63FC
+	RTL837xCPUTagCtrl         uint16 = 0x6720
+	RTL837xExtCPUCtrl         uint16 = 0x6724
+	RTL837xNICBuffSizeCtrl    uint16 = 0x7844
+	RTL837xNICRXBuffCtrl      uint16 = 0x7848
 	RTL837xNICRXCmd           uint16 = 0x784C
 	RTL837xNICTXCmd           uint16 = 0x7850
 	RTL837xNICIntSts          uint16 = 0x7854
 	RTL837xNICIntMsk          uint16 = 0x7858
+	RTL837xNICRXCtrl          uint16 = 0x785C
+	RTL837xNICTXCtrl          uint16 = 0x7860
 	RTL837xNICRXBuffData      uint16 = 0x7874
 	RTL837xCPURXCurrPkt       uint16 = 0x787C
 	RTL837xNICTXBuffAvail     uint16 = 0x7880
@@ -103,4 +112,46 @@ const (
 	RTL837xClkCtrlSelMask  uint32 = 0x3
 	RTL837xIntrGlbLinkBit  uint32 = 1 << 1
 	RTL837xIntrLinkPortMsk uint32 = 0x03FF
+
+	// IGMP_TRAP_CTRL (0x50BC)
+	RTL837xIGMPTrapIntCPUBit uint32 = 1 << 16
+	RTL837xIGMPTrapExtCPUBit uint32 = 1 << 17
+	RTL837xIGMPTrapDefault   uint32 = 0x00020007
+
+	// CPU tag registers (0x6038, 0x603C, 0x6720, 0x6724)
+	RTL837xCPUTagTPIDDefault    uint32 = 0x00008899
+	RTL837xCPUTagAwareMask      uint32 = 0x03FF
+	RTL837xCPUTagIntEnBit       uint32 = 1 << 0
+	RTL837xCPUTagExtEnBit       uint32 = 1 << 1
+	RTL837xCPUTagIntInsertShift        = 8
+	RTL837xCPUTagExtInsertShift        = 10
+	RTL837xCPUTagInsertMask     uint32 = 0x3
+	RTL837xCPUTagInsertAll      uint32 = 0
+	RTL837xCPUTagInsertTrap     uint32 = 1
+	RTL837xCPUTagInsertNone     uint32 = 2
+	RTL837xCPUTagCtrlDefault    uint32 = 0x00000500
+	RTL837xExtCPUPortMask       uint32 = 0x0F
+	RTL837xExtCPUDefault        uint32 = 0x0000000F
+
+	// NIC ring bounds and control registers (0x7844, 0x7848, 0x785C, 0x7860)
+	RTL837xNICRingStopMask     uint32 = 0x7FF
+	RTL837xNICRXStopDefault    uint32 = 0x04FF
+	RTL837xNICTXStopDefault    uint32 = 0x06FF
+	RTL837xNICRXCtrlEnBit      uint32 = 1 << 0
+	RTL837xNICRXCtrlRMCRCBit   uint32 = 1 << 1 // strip FCS on RX; no-op on FCS-less emulated wire frames (kept for 0x0000201E reset fidelity)
+	RTL837xNICRXCtrlCRCErrBit  uint32 = 1 << 2 // accept bad-FCS frames; no-op on FCS-less emulated wire frames (kept for register fidelity)
+	RTL837xNICRXCtrlL3ErrBit   uint32 = 1 << 3
+	RTL837xNICRXCtrlL4ErrBit   uint32 = 1 << 4
+	RTL837xNICRXCtrlPPSShift          = 8
+	RTL837xNICRXCtrlPPSMask    uint32 = 0x3
+	RTL837xNICRXCtrlMCBit      uint32 = 1 << 10
+	RTL837xNICRXCtrlBCBit      uint32 = 1 << 11
+	RTL837xNICRXCtrlARPBit     uint32 = 1 << 12
+	RTL837xNICRXCtrlAllBit     uint32 = 1 << 13
+	RTL837xNICRXCtrlMTUShift          = 16
+	RTL837xNICRXCtrlMTUMask    uint32 = 0x3
+	RTL837xNICRXCtrlPadBit     uint32 = 1 << 18 // 64B zero padding control; Horaco silicon runs RXPAD=0 (no-op vs standard 60/68B min frame length)
+	RTL837xNICRXCtrlDefault    uint32 = 0x0000201E
+	RTL837xNICTXCtrlEnBit      uint32 = 1 << 0
+	RTL837xNICTXCtrlLoopbackBit uint32 = 1 << 1
 )

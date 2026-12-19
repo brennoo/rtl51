@@ -340,3 +340,219 @@ func TestNICCoreTraceNICAndIRQ(t *testing.T) {
 		}
 	}
 }
+
+func TestNICCoreIndependentTXOffloadFlags(t *testing.T) {
+	src := [6]byte{0x02, 0, 0, 0, 0, 1}
+	dst := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+
+	for _, tc := range []struct {
+		name     string
+		offload  byte
+		wantIPv4 bool
+		wantUDP  bool
+	}{
+		{"crc_only_bit8", TXOffloadCRC, false, false},
+		{"ipv4_only_bit9", TXOffloadIPv4, true, false},
+		{"l4_only_bit10", TXOffloadL4, false, true},
+		{"all_bits", TXOffloadCRC | TXOffloadIPv4 | TXOffloadL4, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := NewNICCore(NICConfig{
+				RXRingBytes:      0x400,
+				TXRingBytes:      0x400,
+				DescLenOffset:    4,
+				DescLenBigEndian: false,
+				MinRXTaggedLen:   68,
+				RXIntBit:         0x02,
+			})
+			eth := makeUDPIPv4Frame(src, dst, 12)
+			pkt := make([]byte, 8+len(eth))
+			pkt[1] = tc.offload
+			binary.LittleEndian.PutUint16(pkt[4:6], uint16(len(eth)))
+			copy(pkt[8:], eth)
+			var xdata [0x1000]byte
+			copy(xdata[:], pkt)
+			n.WriteTXDMA(0, xdata[:], 0, ((len(pkt)+7)/8)*8)
+
+			out := n.DrainTX()
+			if len(out) != 1 {
+				t.Fatalf("DrainTX len = %d, want 1", len(out))
+			}
+			gotIP := binary.BigEndian.Uint16(out[0].Eth[14+10:14+12]) != 0
+			gotUDP := binary.BigEndian.Uint16(out[0].Eth[14+20+6:14+20+8]) != 0
+			if gotIP != tc.wantIPv4 || gotUDP != tc.wantUDP {
+				t.Fatalf("offload=0x%02X got (ipv4=%v, udp=%v), want (%v, %v)", tc.offload, gotIP, gotUDP, tc.wantIPv4, tc.wantUDP)
+			}
+		})
+	}
+}
+
+func TestNICCoreNonPowerOfTwoTXRingWrap(t *testing.T) {
+	// 255 TX slots (0x300..0x3FE) matching Horaco RTL8372 runtime ring bounds.
+	const txSlots = 255
+	const txBase = 0x300
+	n := NewNICCore(NICConfig{
+		RXRingBytes:      txBase * 8,
+		TXRingBytes:      txSlots * 8,
+		TXBaseSlot:       txBase,
+		DescLenOffset:    4,
+		DescLenBigEndian: false,
+		MinRXTaggedLen:   68,
+		RXIntBit:         0x02,
+	})
+	if n.TXSlots() != txSlots || n.TXAvailableSlots() != txSlots || n.TXSlot() != txBase {
+		t.Fatalf("init slots=(%d, avail=%d, cur=0x%X), want (%d, %d, 0x%X)",
+			n.TXSlots(), n.TXAvailableSlots(), n.TXSlot(), txSlots, txSlots, txBase)
+	}
+
+	var xdata [0x2000]byte
+	src := [6]byte{0x02, 0, 0, 0, 0, 1}
+	dst := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	eth := makeTestFrame(dst, src, 0x0806, 46) // 60B -> 68B with desc -> 9 slots
+	pkt := make([]byte, 8+len(eth))
+	binary.LittleEndian.PutUint16(pkt[4:6], uint16(len(eth)))
+	copy(pkt[8:], eth)
+	copy(xdata[:], pkt)
+	wordsBytes := ((len(pkt) + 7) / 8) * 8
+
+	for i := range 40 {
+		hwSlot := n.TXSlot()
+		n.WriteTXDMA(int(hwSlot)*8, xdata[:], 0, wordsBytes)
+		if avail := n.TXAvailableSlots(); avail != txSlots-9 {
+			t.Fatalf("iter %d: TXAvailableSlots = %d, want %d", i, avail, txSlots-9)
+		}
+		out := n.DrainTX()
+		if len(out) != 1 || !bytes.Equal(out[0].Eth, eth) {
+			t.Fatalf("iter %d: DrainTX failed: %d frames", i, len(out))
+		}
+		if n.TXResyncs() != 0 {
+			t.Fatalf("iter %d: unexpected resyncs=%d", i, n.TXResyncs())
+		}
+	}
+}
+
+func TestNICCoreRXDescFlagsAndCPUTagHooks(t *testing.T) {
+	insertTag := false
+	parseTag := false
+	n := NewNICCore(NICConfig{
+		RXRingBytes:         0x800,
+		TXRingBytes:         0x800,
+		DescLenOffset:       4,
+		DescLenBigEndian:    false,
+		MinRXTaggedLen:      68,
+		RXIntBit:            0x02,
+		PopulateRXDescFlags: true,
+		InsertCPUTagFunc:    func(reason byte) bool { return insertTag },
+		ParseCPUTagFunc:     func() bool { return parseTag },
+	})
+	src := [6]byte{0x02, 0, 0, 0, 0, 1}
+	dst := [6]byte{0x02, 0, 0, 0, 0, 2}
+	udp := makeUDPIPv4Frame(src, dst, 8)
+	ComputeChecksums(udp)
+
+	if !n.InjectRXFrameWithReason(udp, 3, 0x16) {
+		t.Fatal("InjectRXFrameWithReason(no tag) failed")
+	}
+	var ring [128]byte
+	n.ReadRXDMA(0, ring[:], 0, len(ring))
+	if ring[2]&RXDescCPUTag != 0 || ring[2]&RXDescL34FmtMask != RXDescL34UDP {
+		t.Fatalf("no-tag RX desc flags = (%02X, %02X)", ring[1], ring[2])
+	}
+	if binary.BigEndian.Uint16(ring[8+12:8+14]) != 0x0800 {
+		t.Fatalf("expected untagged IPv4 ethertype at ring[20:22], got %04X", binary.BigEndian.Uint16(ring[20:22]))
+	}
+	n.ConsumeRX()
+
+	insertTag = true
+	if !n.InjectRXFrameWithReason(udp, 4, 0x1F) {
+		t.Fatal("InjectRXFrameWithReason(with tag) failed")
+	}
+	n.ReadRXDMA(0, ring[:], 0, len(ring))
+	if ring[2]&RXDescCPUTag == 0 || ring[2]&RXDescL34FmtMask != RXDescL34UDP {
+		t.Fatalf("tagged RX desc flags = (%02X, %02X)", ring[1], ring[2])
+	}
+	if binary.BigEndian.Uint16(ring[20:22]) != RTLTagEtherType || ring[23] != 0x1F {
+		t.Fatalf("CPU tag header = % X, want 88 99 04 1F", ring[20:24])
+	}
+
+	// TX with ParseCPUTagFunc=false preserves 0x8899 bytes verbatim.
+	taggedTX := FormatCPUTaggedFrame(udp, 0, 0x0003)
+	pkt := make([]byte, 8+len(taggedTX))
+	binary.LittleEndian.PutUint16(pkt[4:6], uint16(len(taggedTX)))
+	copy(pkt[8:], taggedTX)
+	var xdata [0x1000]byte
+	copy(xdata[:], pkt)
+	n.WriteTXDMA(0, xdata[:], 0, ((len(pkt)+7)/8)*8)
+	out := n.DrainTX()
+	if len(out) != 1 || out[0].HasTag || !bytes.Equal(out[0].Eth, taggedTX) {
+		t.Fatalf("ParseCPUTagFunc=false got HasTag=%v len=%d", out[0].HasTag, len(out[0].Eth))
+	}
+}
+
+func TestNICCoreTXBaseSlotBoundsAndAliasing(t *testing.T) {
+	const (
+		txBaseSlot = 0x10
+		txSlots    = 0x40
+		baseBytes  = txBaseSlot * 8
+		ringBytes  = txSlots * 8
+	)
+	n := NewNICCore(NICConfig{
+		RXRingBytes:      0x100,
+		TXRingBytes:      ringBytes,
+		TXBaseSlot:       txBaseSlot,
+		DescLenOffset:    4,
+		DescLenBigEndian: false,
+		MinRXTaggedLen:   68,
+		RXIntBit:         0x02,
+	})
+	src := [6]byte{0x02, 0, 0, 0, 0, 1}
+	dst := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	var xdata [0x1000]byte
+
+	makePkt := func(id byte) ([]byte, int) {
+		eth := makeTestFrame(dst, src, 0x0806, 28)
+		eth[20] = id
+		pkt := make([]byte, 8+len(eth))
+		binary.LittleEndian.PutUint16(pkt[4:6], uint16(len(eth)))
+		copy(pkt[8:], eth)
+		return pkt, ((len(pkt) + 7) / 8) * 8
+	}
+
+	// Out-of-bounds offsets (< baseBytes and >= baseBytes+ringBytes) trigger resync without mutating ring.
+	badPkt, badCount := makePkt(0xEE)
+	copy(xdata[:], badPkt)
+	n.WriteTXDMA(0, xdata[:], 0, badCount)
+	n.WriteTXDMA(baseBytes+ringBytes, xdata[:], 0, badCount)
+	if n.TXResyncs() != 2 || n.TXSlot() != txBaseSlot || n.TXAvailableSlots() != txSlots {
+		t.Fatalf("OOB writes: resyncs=%d slot=%d avail=%d, want 2, %d, %d",
+			n.TXResyncs(), n.TXSlot(), n.TXAvailableSlots(), txBaseSlot, txSlots)
+	}
+	if out := n.DrainTX(); len(out) != 0 {
+		t.Fatalf("OOB writes drained %d frames", len(out))
+	}
+
+	// Write enough packets sequentially so hardware ringOff advances past 2*baseBytes without aliasing.
+	var wantIDs []byte
+	for i := range byte(6) {
+		pkt, count := makePkt(i + 1)
+		copy(xdata[:], pkt)
+		ringOff := int(n.TXSlot())*8 + int(txSlots-n.TXAvailableSlots())*8
+		n.WriteTXDMA(ringOff, xdata[:], 0, count)
+		wantIDs = append(wantIDs, i+1)
+	}
+	if hwEnd := int(n.TXSlot())*8 + int(txSlots-n.TXAvailableSlots())*8; hwEnd < 2*baseBytes {
+		t.Fatalf("expected producer offset >= 2*baseBytes (%d), got %d", 2*baseBytes, hwEnd)
+	}
+	out := n.DrainTX()
+	if len(out) != len(wantIDs) {
+		t.Fatalf("DrainTX got %d frames, want %d", len(out), len(wantIDs))
+	}
+	for i, id := range wantIDs {
+		if out[i].Eth[20] != id {
+			t.Fatalf("frame %d id = %d, want %d", i, out[i].Eth[20], id)
+		}
+	}
+	if n.TXResyncs() != 2 {
+		t.Fatalf("unexpected resyncs after valid sequential writes: %d", n.TXResyncs())
+	}
+}

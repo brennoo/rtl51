@@ -183,8 +183,13 @@ func (m *PortMux) ObserveCPUTX(eth []byte, tag CPUTag, hasTag bool) (mac [6]byte
 
 // RecordCPURX logs a switch-to-CPU frame to pcap with its synthesized 0x8899 source port tag.
 func (m *PortMux) RecordCPURX(frame []byte, srcPort uint8) {
+	m.RecordCPURXWithReason(frame, srcPort, 0)
+}
+
+// RecordCPURXWithReason logs a switch-to-CPU frame to pcap with its 0x8899 source port and trap reason.
+func (m *PortMux) RecordCPURXWithReason(frame []byte, srcPort, reason uint8) {
 	if m.pcap != nil {
-		m.pcap.Record(m.cpuPort, PcapOutbound, m.pcapMicros(), FormatCPUTaggedFrame(frame, 0, uint16(srcPort)))
+		m.pcap.Record(m.cpuPort, PcapOutbound, m.pcapMicros(), FormatCPUTaggedFrameWithReason(frame, reason, 0, uint16(srcPort)))
 	}
 }
 

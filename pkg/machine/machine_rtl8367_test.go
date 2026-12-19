@@ -592,7 +592,7 @@ func TestRTL8367ResetModesClearAllVolatileState(t *testing.T) {
 			}
 			a.WriteReg16(rtl8367.GPHYDirectBase|(2<<5), 0x1140|fabric.BMCRPowerDown)
 			a.CountRX(1, make([]byte, 64))
-			f.InjectCPURX(make([]byte, 60), 1)
+			f.InjectCPURX(make([]byte, 60), 1, 0)
 			m.CPU.PC = 0x0002
 			m.CPU.IRAM[0x40] = 0xA5
 			m.CPU.XDATA[0x0042] = 0x5A

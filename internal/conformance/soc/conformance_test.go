@@ -7,6 +7,7 @@ import (
 
 	socconf "github.com/brennoo/rtl51/internal/conformance/soc"
 	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl8367"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
 	"github.com/brennoo/rtl51/pkg/firmware"
@@ -56,6 +57,11 @@ func newRTL837xInstance(t *testing.T, model chip.ModelSpec, portA, portB uint8) 
 		for p := range uint16(5) {
 			f.ASIC.Regs[rtl837x.RegVLANPortPVID+4*p] = 0x001001
 		}
+		f.ASIC.Regs[rtl837x.RegExtCPUCtrl] = rtl837x.CPUPort
+		f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
+		f.ASIC.Regs[rtl837x.RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
+		f.ASIC.Regs[rtl837x.RegCPUTagCtrl] = regmap.RTL837xCPUTagIntEnBit
+		f.ASIC.Regs[rtl837x.RegCPUTagAwareCtrl] = 1 << rtl837x.CPUPort
 	}
 	seedVLAN1()
 
@@ -79,7 +85,7 @@ func newRTL837xInstance(t *testing.T, model chip.ModelSpec, portA, portB uint8) 
 			copy(pkt[8:], eth)
 			xdata := make([]byte, 0x10000)
 			copy(xdata[0x0200:], pkt)
-			f.NIC.Core().WriteTXDMA(0, xdata, 0x0200, ((len(pkt)+7)/8)*8)
+			f.NIC.Core().WriteTXDMA(int(f.NIC.Core().TXSlot())*8, xdata, 0x0200, ((len(pkt)+7)/8)*8)
 			f.NIC.HandleASICWrite(rtl837x.RegNICTXCmd, 1)
 		},
 		ArmAndClearEX1: func(arm bool) {
@@ -133,7 +139,7 @@ func newRTL8367Instance(t *testing.T, model chip.ModelSpec, portA, portB uint8) 
 			copy(pkt[8:], eth)
 			xdata := make([]byte, 0x10000)
 			copy(xdata[0x0200:], pkt)
-			f.NIC.Core().WriteTXDMA(0, xdata, 0x0200, ((len(pkt)+7)/8)*8)
+			f.NIC.Core().WriteTXDMA(int(f.NIC.Core().TXSlot())*8, xdata, 0x0200, ((len(pkt)+7)/8)*8)
 			f.NIC.HandleASICWrite(rtl8367.RegNICTXCMDR, 1)
 		},
 		ArmAndClearEX1: func(arm bool) {

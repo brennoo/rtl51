@@ -82,16 +82,25 @@ const (
 	RegIntrGlbCtrl     = regmap.RTL837xIntrGlbCtrl  // bit 1 (0x02): global link-change EX0 enable
 	RegIntrMiscCtrl    = regmap.RTL837xIntrMiscCtrl // misc switchcore interrupt control (init clears/sets bits 20:19)
 	RegClkCtrl         = regmap.RTL837xClkCtrl      // bits 5:4: DW8051 clock selector (0=125MHz, 1=62.5MHz, 2=31.25MHz, 3=20.8MHz)
-	RegSMIPortMask     = regmap.RTL837xSMIPortMask  // bitmask of copper PHY ports polled over SMI [PROBE]
-	RegLinksSts        = regmap.RTL837xLinksSts     // bits 9:0 LINK_STS, bits 25:16 MAC_LINK_STS [SDK]
-	RegLinks           = regmap.RTL837xLinks        // speed nibble per port (ports 0..7)
-	RegLinks89         = regmap.RTL837xLinks89      // speed nibble per port (ports 8..9)
-	RegLinksDuplex     = regmap.RTL837xLinksDuplex  // bit p: full duplex [assumed]; LACP only runs on set ports [PROBE]
-	RegLinksPause      = regmap.RTL837xLinksPause   // bits 9:0 TX pause status, bits 25:16 RX pause status [PROBE]
+	RegSMIPortMask     = regmap.RTL837xSMIPortMask     // bitmask of copper PHY ports polled over SMI [PROBE]
+	RegIGMPTrapCtrl    = regmap.RTL837xIGMPTrapCtrl    // bits 17:16 CPU_PMSK, bits 2:0 PRI
+	RegCPUTagTPIDCtrl  = regmap.RTL837xCPUTagTPIDCtrl  // 0x8899 TPID
+	RegCPUTagAwareCtrl = regmap.RTL837xCPUTagAwareCtrl // bits 9:0 CPU tag-aware port mask
+	RegCPUTagCtrl      = regmap.RTL837xCPUTagCtrl      // bits 1:0 INT/EXT_CPUTAG_EN, bits 11:8 INSERTMOD
+	RegExtCPUCtrl      = regmap.RTL837xExtCPUCtrl      // bits 3:0 trap target port (0xF = drop)
+	RegLinksSts        = regmap.RTL837xLinksSts        // bits 9:0 LINK_STS, bits 25:16 MAC_LINK_STS [SDK]
+	RegLinks           = regmap.RTL837xLinks           // speed nibble per port (ports 0..7)
+	RegLinks89         = regmap.RTL837xLinks89         // speed nibble per port (ports 8..9)
+	RegLinksDuplex     = regmap.RTL837xLinksDuplex     // bit p: full duplex [assumed]; LACP only runs on set ports [PROBE]
+	RegLinksPause      = regmap.RTL837xLinksPause      // bits 9:0 TX pause status, bits 25:16 RX pause status [PROBE]
+	RegNICBuffSizeCtrl = regmap.RTL837xNICBuffSizeCtrl // bits 10:0 TXSTOP_ADDR (inclusive last 8B TX slot)
+	RegNICRXBuffCtrl   = regmap.RTL837xNICRXBuffCtrl   // bits 10:0 RXSTOP_ADDR (inclusive last 8B RX slot)
 	RegNICRXCmd        = regmap.RTL837xNICRXCmd
 	RegNICTXCmd        = regmap.RTL837xNICTXCmd
 	RegNICIntSts       = regmap.RTL837xNICIntSts // bit 1: RXIS (write-1-to-clear) [RP]
 	RegNICIntMsk       = regmap.RTL837xNICIntMsk // bit 1: RXIE [RP]
+	RegNICRXCtrl       = regmap.RTL837xNICRXCtrl // NIC RX enable and packet filter controls
+	RegNICTXCtrl       = regmap.RTL837xNICTXCtrl // NIC TX enable and loopback controls
 	RegNICRXBuffData   = regmap.RTL837xNICRXBuffData
 	RegCPURXCurrPkt    = regmap.RTL837xCPURXCurrPkt
 	RegNICTXBuffAvail  = regmap.RTL837xNICTXBuffAvail
@@ -324,6 +333,12 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegLinks89] = linkSpeed10G << (4 * (CPUPort - 8))
 	a.Regs[RegLinksDuplex] = cpuBit
 	a.Regs[RegLinksPause] = 0
+	a.Regs[RegIGMPTrapCtrl] = regmap.RTL837xIGMPTrapDefault
+	a.Regs[RegCPUTagTPIDCtrl] = regmap.RTL837xCPUTagTPIDDefault
+	a.Regs[RegCPUTagAwareCtrl] = 0
+	a.Regs[RegCPUTagCtrl] = regmap.RTL837xCPUTagCtrlDefault
+	a.Regs[RegExtCPUCtrl] = regmap.RTL837xExtCPUDefault
+	a.initNICDefaults()
 
 	// Pre-populate Clause 45 PHY registers for ports 0..9:
 	// - dev=1, reg=2/3 and dev=30, reg=2/3 -> 0xC849 ("Not rtl8221b and skip init flow...id = c849")
@@ -363,6 +378,15 @@ func (a *ASIC) initDefaults() {
 		a.PSERegs[0x21+p*2] = 0x14
 		a.PSERegs[0x22+p*2] = 0xC8
 	}
+}
+
+func (a *ASIC) initNICDefaults() {
+	a.Regs[RegNICBuffSizeCtrl] = regmap.RTL837xNICTXStopDefault
+	a.Regs[RegNICRXBuffCtrl] = regmap.RTL837xNICRXStopDefault
+	a.Regs[RegNICRXCtrl] = regmap.RTL837xNICRXCtrlDefault
+	a.Regs[RegNICTXCtrl] = 0
+	a.Regs[RegNICIntSts] = 0
+	a.Regs[RegNICIntMsk] = 0
 }
 
 // ReadSDS reads a 16-bit SerDes register addressed by raw SFR_SDS_PAGE and SFR_SDS_REG values.
@@ -553,6 +577,7 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 				}
 			}
 		case val&ResetNICBit != 0:
+			a.initNICDefaults()
 			if a.OnNICReset != nil {
 				a.OnNICReset()
 			}

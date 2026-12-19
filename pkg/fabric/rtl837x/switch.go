@@ -54,6 +54,15 @@ const (
 	trkGroups = 4
 )
 
+// Hardware trap reason codes from RTL8373 SDK dal_rtl8373_hsb.c.
+const (
+	TrapReasonFwd  uint8 = 0x00
+	TrapReasonIGMP uint8 = 0x16
+	TrapReasonRMA  uint8 = 0x1F
+	TrapReasonACL  uint8 = 0x27
+	TrapReasonLLDP uint8 = 0x37
+)
+
 var bcastDA = []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 
 // CPUTag is the 0x8899 protocol-4 tag on CPU TX: 88 99 | 04 | reason | flags | port word, big-endian [K][RP].
@@ -164,8 +173,12 @@ func (s *Switch) ingressForward(port uint8, raw []byte, fp *fabric.Frame) []Egre
 	if st != fabric.STPForwarding {
 		// Only BPDUs get past a port that isn't forwarding; LACP and the rest drop [RP measured][RS].
 		if fabric.IsBPDU(f.Dst()) {
-			out := s.trap(&f, port)
-			s.emitExplain(port, raw, &f, 0, cpuMask, fabric.ActionTrap, "", "stp-bpdu", out)
+			out := s.trap(&f, port, TrapReasonRMA)
+			if len(out) == 0 {
+				s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "ext-cpu-drop", "", nil)
+				return nil
+			}
+			s.emitExplain(port, raw, &f, 0, uint16(1)<<out[0].Port, fabric.ActionTrap, "", "stp-bpdu", out)
 			return out
 		}
 		if st != fabric.STPLearning {
@@ -175,10 +188,20 @@ func (s *Switch) ingressForward(port uint8, raw []byte, fp *fabric.Frame) []Egre
 	}
 	limit := allPorts
 	if st == fabric.STPForwarding {
-		switch s.rmaAction(&f) {
+		act, reason, isACL := s.rmaAction(&f)
+		switch act {
 		case fabric.RMATrap:
-			out := s.trap(&f, port)
-			s.emitExplain(port, raw, &f, 0, cpuMask, fabric.ActionTrap, "", "rma", out)
+			var out []Egress
+			if isACL {
+				out = s.trapToPort(&f, port, CPUPort, reason)
+			} else {
+				out = s.trap(&f, port, reason)
+			}
+			if len(out) == 0 {
+				s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "ext-cpu-drop", "", nil)
+				return nil
+			}
+			s.emitExplain(port, raw, &f, 0, uint16(1)<<out[0].Port, fabric.ActionTrap, "", "rma", out)
 			return out
 		case fabric.RMADrop:
 			s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "rma", "", nil)
@@ -262,9 +285,45 @@ func (s *Switch) AgeTick() {
 	}
 }
 
-// trap sends a frame to the CPU alone, in its ingress tag format [RP measured][RS].
-func (s *Switch) trap(f *fabric.Frame, p uint8) []Egress {
-	return []Egress{{Port: CPUPort, SrcPort: p, Frame: bytes.Clone(f.Raw)}}
+// trapToPort delivers a trapped frame to dstPort in its ingress tag format (adding an external
+// CPU tag when dstPort is a front port and EXT_CPUTAG_EN is enabled), or drops if invalid/0xF.
+func (s *Switch) trapToPort(f *fabric.Frame, srcPort, dstPort, reason uint8) []Egress {
+	if dstPort == CPUPort {
+		return []Egress{{Port: CPUPort, SrcPort: srcPort, Reason: reason, Frame: bytes.Clone(f.Raw)}}
+	}
+	if dstPort >= CPUPort || s.activePorts()>>dstPort&1 == 0 {
+		return nil
+	}
+	frame := bytes.Clone(f.Raw)
+	tagCtrl := s.reg(RegCPUTagCtrl)
+	extMode := (tagCtrl >> regmap.RTL837xCPUTagExtInsertShift) & regmap.RTL837xCPUTagInsertMask
+	if tagCtrl&regmap.RTL837xCPUTagExtEnBit != 0 &&
+		(extMode == regmap.RTL837xCPUTagInsertAll || (extMode == regmap.RTL837xCPUTagInsertTrap && reason != 0)) {
+		frame = soc.FormatCPUTaggedFrameWithReason(frame, reason, 0, uint16(srcPort))
+	}
+	return []Egress{{Port: dstPort, SrcPort: srcPort, Reason: reason, Frame: frame}}
+}
+
+// trap routes a trapped frame to the port named in RegExtCPUCtrl (0x6724), dropping on 0xF.
+func (s *Switch) trap(f *fabric.Frame, p, reason uint8) []Egress {
+	target := uint8(s.reg(RegExtCPUCtrl) & regmap.RTL837xExtCPUPortMask)
+	return s.trapToPort(f, p, target, reason)
+}
+
+// trapIGMP routes trapped IGMP/MLD frames per RegIGMPTrapCtrl (0x50BC) CPU_PMSK bits [17:16].
+func (s *Switch) trapIGMP(f *fabric.Frame, p uint8) []Egress {
+	ctrl := s.reg(RegIGMPTrapCtrl)
+	var out []Egress
+	if ctrl&regmap.RTL837xIGMPTrapIntCPUBit != 0 {
+		out = append(out, s.trapToPort(f, p, CPUPort, TrapReasonIGMP)...)
+	}
+	if ctrl&regmap.RTL837xIGMPTrapExtCPUBit != 0 {
+		extTarget := uint8(s.reg(RegExtCPUCtrl) & regmap.RTL837xExtCPUPortMask)
+		if extTarget != CPUPort || ctrl&regmap.RTL837xIGMPTrapIntCPUBit == 0 {
+			out = append(out, s.trapToPort(f, p, extTarget, TrapReasonIGMP)...)
+		}
+	}
+	return out
 }
 
 // RMARegForIndex maps 01:80:C2:00:00:xx to its RMA_OP_CTRL register [SDK dal_rtl8373_asicRma_set].
@@ -299,33 +358,35 @@ func RMARegForIndex(xx byte) (uint16, bool) {
 	return RegRMACtrl00 + 4*n, true
 }
 
-// rmaAction returns the RMA_OP_CTRL action (bits 5:4) for a reserved-multicast destination.
-func (s *Switch) rmaAction(f *fabric.Frame) fabric.RMAAction {
+// rmaAction returns the RMA_OP_CTRL action (bits 5:4), trap reason code, and whether ACL rule 58 matched.
+func (s *Switch) rmaAction(f *fabric.Frame) (fabric.RMAAction, uint8, bool) {
 	dst := f.Dst()
 	kind, idx := fabric.ClassifyRMA(dst)
 	var r uint16
+	reason := TrapReasonRMA
 	switch kind {
 	case fabric.RMAReserved:
 		// Vendor firmware traps LACP with ACL rule 58 and never writes RMA2 [PROBE]; ACL isn't modelled otherwise.
 		if idx == 0x02 && f.Etype == 0x8809 && s.reg(RegACLActCtrl+4*aclRuleLACP)&(1<<5) != 0 {
-			return fabric.RMATrap
+			return fabric.RMATrap, TrapReasonACL, true
 		}
 		n, ok := RMARegForIndex(idx)
 		if !ok {
-			return fabric.RMAForward
+			return fabric.RMAForward, TrapReasonFwd, false
 		}
 		r = n
 		if f.Etype == 0x88CC && s.reg(RegRMACfg)&(1<<3) != 0 {
 			r = RegRMACtrlLLDP // LLDP_EN: LLDP picked by EtherType (assumed)
+			reason = TrapReasonLLDP
 		}
 	case fabric.RMACDP:
 		r = RegRMACtrlCDP
 	case fabric.RMACSSTP:
 		r = RegRMACtrlCSSTP
 	default:
-		return fabric.RMAForward
+		return fabric.RMAForward, TrapReasonFwd, false
 	}
-	return fabric.RMAAction(s.reg(r) >> 4 & 3)
+	return fabric.RMAAction(s.reg(r) >> 4 & 3), reason, false
 }
 
 // frameVID classifies the VID: a tag's nonzero VID, else the port's PVID [SDK][RP][PROBE: boot ARP has VID 0].
@@ -387,8 +448,16 @@ func (s *Switch) forward(p uint8, f *fabric.Frame, vid, limit uint16, keep bool)
 			shift, _ := proto.Shift()
 			switch fabric.IGMPAction(s.reg(RegIGMPPortCtrl+4*uint16(p)) >> shift & 3) {
 			case fabric.IGMPActionTrap:
-				out := s.trap(f, p)
-				s.emitExplain(p, f.Raw, f, vid, cpuMask, fabric.ActionTrap, "", "igmp", out)
+				out := s.trapIGMP(f, p)
+				if len(out) == 0 {
+					s.emitExplain(p, f.Raw, f, vid, 0, fabric.ActionDrop, "igmp-cpu-drop", "", nil)
+					return nil
+				}
+				var m uint16
+				for _, e := range out {
+					m |= uint16(1) << e.Port
+				}
+				s.emitExplain(p, f.Raw, f, vid, m, fabric.ActionTrap, "", "igmp", out)
 				return out
 			case fabric.IGMPActionDrop:
 				s.emitExplain(p, f.Raw, f, vid, 0, fabric.ActionDrop, "igmp", "", nil)

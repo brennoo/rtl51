@@ -9,6 +9,7 @@ import (
 
 	"github.com/brennoo/rtl51/pkg/board"
 	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
 	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/soc"
@@ -40,6 +41,11 @@ func programRTL837xVendorRegs(a *rtl837x.ASIC) {
 	}
 	a.Regs[rtl837x.RegL2PortLimitAct] = 1
 	a.Regs[rtl837x.RegACLActCtrl+4*58] = 0x24
+	a.Regs[rtl837x.RegExtCPUCtrl] = rtl837x.CPUPort
+	a.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
+	a.Regs[rtl837x.RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
+	a.Regs[rtl837x.RegCPUTagCtrl] = regmap.RTL837xCPUTagIntEnBit
+	a.Regs[rtl837x.RegCPUTagAwareCtrl] = uint32(cpuMask)
 }
 
 func newAttachMachine(t *testing.T, chipID uint32) (*Machine, *rtl837x.Fabric) {

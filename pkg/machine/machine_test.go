@@ -10,6 +10,7 @@ import (
 
 	"github.com/brennoo/rtl51/pkg/board"
 	"github.com/brennoo/rtl51/pkg/chip"
+	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl8367"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
@@ -167,7 +168,7 @@ func (f *fakeClockFabric) SetPortSpeed(uint8, soc.PortSpeed)           {}
 func (f *fakeClockFabric) IngressActive(uint8) bool                    { return true }
 func (f *fakeClockFabric) Ingress(uint8, []byte) []soc.Egress          { return nil }
 func (f *fakeClockFabric) CPUTX([]byte, soc.CPUTag, bool) []soc.Egress { return nil }
-func (f *fakeClockFabric) InjectCPURX([]byte, uint8) bool              { return true }
+func (f *fakeClockFabric) InjectCPURX([]byte, uint8, uint8) bool       { return true }
 func (f *fakeClockFabric) SwitchMAC() [6]byte                          { return [6]byte{} }
 func (f *fakeClockFabric) SetSwitchMAC([6]byte)                        {}
 func (f *fakeClockFabric) CountTX(uint8, []byte)                       {}
@@ -236,6 +237,7 @@ func TestCPURXOverflowCountsTXDropAcrossFamilies(t *testing.T) {
 			t.Fatalf("New: %v", err)
 		}
 		f := m.Fabric.(*rtl837x.Fabric)
+		f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
 		cpuPort := m.CPUPort()
 		limit := soc.MaxNICRXQueueDepth - soc.NICRXControlHeadroom
 		for range limit + 3 {
