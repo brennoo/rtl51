@@ -462,7 +462,7 @@ func (a *ASIC) resolveCopperConfig(port uint8) fabric.LinkResult {
 	mgAdv := a.PHYRegs[(phy<<24)|(7<<16)|0x0020]
 
 	var sdsPowerDown bool
-	if a.hasExtRTL8221B(port) || a.isRTL8372Port3(port) || port == 8 {
+	if a.hasExtRTL8221B(port) {
 		if sdsID, ok := portToSDSLane(port); ok {
 			sdsPowerDown = sdsForcedPowerDown(a.SDSRegs[(sdsID<<16)|(sdsPowerCtrlPage<<8)|sdsPowerCtrlReg])
 		}

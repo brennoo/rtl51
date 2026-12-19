@@ -782,6 +782,17 @@ func TestExternalRTL8221BSelectBits(t *testing.T) {
 	if got := a.ReadSMI(8, 31, 0xA434); got != 0 {
 		t.Fatalf("restored SerDes port 8 PHYSR = 0x%04X, want 0", got)
 	}
+
+	// Legacy SMI-direct copper port (RegSMIPortMask bit set, bit 21 clear, SDS 0 off) must NOT be
+	// affected by SDS 0 forced power-down.
+	a.WriteReg(RegSMIPortMask, 0xF8)
+	a.WriteReg(RegSDSModeSel, sdsModeOff|(sdsMode10GBaseR<<5))
+	writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x00C0)
+	if a.AdminEnabledMask()>>3&1 == 0 || a.Regs[RegLinksSts]&(1<<3|1<<19) != (1<<3|1<<19) {
+		t.Fatalf("legacy SMI copper port 3 dropped by SDS 0 forced PD: mask=0x%03X sts=0x%08X",
+			a.AdminEnabledMask(), a.Regs[RegLinksSts])
+	}
+	writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x0000)
 }
 
 func TestPHYStatusRegister0xA434(t *testing.T) {
