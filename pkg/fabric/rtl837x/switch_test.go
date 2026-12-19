@@ -1151,36 +1151,53 @@ func TestSwitchTrapTargetAndReasons(t *testing.T) {
 		t.Fatalf("ext CPU frame missing 0x8899 tag/reason: % X", out[0].Frame[:20])
 	}
 
-	// ACL rule 58 LACP always traps to internal CPU port 9 with TrapReasonACL.
-	out = sw.Ingress(1, eth(rma(0x02), macA, -1, 0x8809, 0x01))
-	if len(out) != 1 || out[0].Port != CPUPort || out[0].Reason != TrapReasonACL {
-		t.Fatalf("ACL LACP trap = %+v, want Port=9 Reason=0x%02X", out, TrapReasonACL)
+	// ACL rule 58 LACP always traps to internal CPU port 9 with TrapReasonACL when active (0x20/0x24),
+	// and rejects NOT/reserved/unrelated action masks.
+	lacp := eth(rma(0x02), macA, -1, 0x8809, 0x01)
+	for _, v := range []uint32{0x20, 0x24} {
+		a.Regs[RegACLActCtrl+4*aclRuleLACP] = v
+		out = sw.Ingress(1, lacp)
+		if len(out) != 1 || out[0].Port != CPUPort || out[0].Reason != TrapReasonACL {
+			t.Fatalf("ACL LACP 0x%X trap = %+v, want Port=9 Reason=0x%02X", v, out, TrapReasonACL)
+		}
 	}
+	for _, v := range []uint32{0xFF, 0x124, 0x1FF, 0x34, 0xFFFF0024} {
+		a.Regs[RegACLActCtrl+4*aclRuleLACP] = v
+		out = sw.Ingress(1, lacp)
+		if len(out) == 1 && out[0].Port == CPUPort && out[0].Reason == TrapReasonACL {
+			t.Fatalf("ACL LACP 0x%X unexpectedly trapped as ACL: %+v", v, out)
+		}
+	}
+	a.Regs[RegACLActCtrl+4*aclRuleLACP] = 0x24
 
-	// ACL rule 60 BPDU: 0xFF (OEM cleared/inactive) stays dropped when 0x6724=0xF, whereas 0x24
-	// traps BPDUs to internal CPU port 9 with TrapReasonACL on both forwarding and STP-blocked ports.
+	// ACL rule 60 BPDU: rejects 0xFF, NOT (bit 8), reserved bits, and unrelated action bits when 0x6724=0xF,
+	// whereas 0x20/0x24 traps BPDUs to internal CPU port 9 with TrapReasonACL on both forwarding and STP-blocked ports.
 	a.Regs[RegExtCPUCtrl] = regmap.RTL837xExtCPUDefault
-	a.Regs[RegACLActCtrl+4*aclRuleBPDU] = 0xFF
-	if out = sw.Ingress(1, bpdu); out != nil {
-		t.Fatalf("ACL BPDU 0xFF on forwarding port did not drop: %+v", out)
+	for _, v := range []uint32{0xFF, 0x124, 0x1FF, 0x34, 0xFFFF0024} {
+		a.Regs[RegACLActCtrl+4*aclRuleBPDU] = v
+		if out = sw.Ingress(1, bpdu); out != nil {
+			t.Fatalf("ACL BPDU 0x%X on forwarding port did not drop: %+v", v, out)
+		}
+		a.Regs[RegMSTPState] &^= 3 << 2 // port 1 disabled
+		if out = sw.Ingress(1, bpdu); out != nil {
+			t.Fatalf("ACL BPDU 0x%X on blocked port did not drop: %+v", v, out)
+		}
+		a.Regs[RegMSTPState] |= 3 << 2
 	}
-	a.Regs[RegMSTPState] &^= 3 << 2 // port 1 disabled
-	if out = sw.Ingress(1, bpdu); out != nil {
-		t.Fatalf("ACL BPDU 0xFF on blocked port did not drop: %+v", out)
-	}
-	a.Regs[RegMSTPState] |= 3 << 2
 
-	a.Regs[RegACLActCtrl+4*aclRuleBPDU] = 0x24
-	out = sw.Ingress(1, bpdu)
-	if len(out) != 1 || out[0].Port != CPUPort || out[0].Reason != TrapReasonACL {
-		t.Fatalf("ACL BPDU forwarding trap = %+v, want Port=9 Reason=0x%02X", out, TrapReasonACL)
+	for _, v := range []uint32{0x20, 0x24} {
+		a.Regs[RegACLActCtrl+4*aclRuleBPDU] = v
+		out = sw.Ingress(1, bpdu)
+		if len(out) != 1 || out[0].Port != CPUPort || out[0].Reason != TrapReasonACL {
+			t.Fatalf("ACL BPDU 0x%X forwarding trap = %+v, want Port=9 Reason=0x%02X", v, out, TrapReasonACL)
+		}
+		a.Regs[RegMSTPState] &^= 3 << 2 // port 1 disabled
+		out = sw.Ingress(1, bpdu)
+		if len(out) != 1 || out[0].Port != CPUPort || out[0].Reason != TrapReasonACL {
+			t.Fatalf("ACL BPDU 0x%X blocked trap = %+v, want Port=9 Reason=0x%02X", v, out, TrapReasonACL)
+		}
+		a.Regs[RegMSTPState] |= 3 << 2
 	}
-	a.Regs[RegMSTPState] &^= 3 << 2 // port 1 disabled
-	out = sw.Ingress(1, bpdu)
-	if len(out) != 1 || out[0].Port != CPUPort || out[0].Reason != TrapReasonACL {
-		t.Fatalf("ACL BPDU blocked trap = %+v, want Port=9 Reason=0x%02X", out, TrapReasonACL)
-	}
-	a.Regs[RegMSTPState] |= 3 << 2
 	a.Regs[RegACLActCtrl+4*aclRuleBPDU] = 0
 	a.Regs[RegExtCPUCtrl] = 5
 
@@ -1220,51 +1237,102 @@ func TestL2HardwareHashAndBucketCollisions(t *testing.T) {
 		}
 	}
 
-	// 4-way bucket collision fills ways 0..3; 5th entry fails (no CAM allocation), and ENTRY_CLR frees a way.
+	// 4-way SRAM bucket collision fills ways 0..3, then spills into 64-slot CAM (4096..4159).
 	sw, a := newVendorSwitch(t, chip8373)
-	coll := [5][3]uint32{
-		EncodeL2Unicast([6]byte{0x02, 0x00, 0x00, 0x00, 0x04, 0x01}, 1, 1, false, 7),
-		EncodeL2Unicast([6]byte{0x02, 0x00, 0x00, 0x00, 0x08, 0x02}, 1, 2, false, 7),
-		EncodeL2Unicast([6]byte{0x02, 0x00, 0x00, 0x00, 0x10, 0x04}, 1, 3, false, 7),
-		EncodeL2Unicast([6]byte{0x02, 0x00, 0x00, 0x00, 0x20, 0x08}, 1, 4, false, 7),
-		EncodeL2Unicast([6]byte{0x02, 0x00, 0x00, 0x00, 0x40, 0x10}, 1, 5, false, 7),
+	collMAC := func(n int) [6]byte {
+		v := uint32(1) ^ uint32(n) ^ (uint32(n) << 10)
+		return [6]byte{0x02, 0x00, byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}
 	}
-	base := uint32(L2HashBucket(coll[0][0], coll[0][1]) * l2Ways)
-	for way := range uint32(4) {
-		idx := writeL2(t, a, 0, coll[way])
-		if idx != base+way {
-			t.Fatalf("collision way %d landed at 0x%03X, want 0x%03X", way, idx, base+way)
+	collRec := func(n int) [3]uint32 {
+		return EncodeL2Unicast(collMAC(n), 1, uint8(1+(n%5)), false, 7)
+	}
+	base := uint32(L2HashBucket(collRec(0)[0], collRec(0)[1]) * l2Ways)
+	for way := range l2Ways {
+		idx := writeL2(t, a, 0, collRec(way))
+		if idx != base+uint32(way) {
+			t.Fatalf("collision way %d landed at 0x%03X, want 0x%03X", way, idx, base+uint32(way))
 		}
 	}
-	// 5th colliding write via table bus fails with ACT_STS=0.
-	a.Regs[RegTblDataInA], a.Regs[RegTblDataInB], a.Regs[RegTblDataInC] = coll[4][0], coll[4][1], coll[4][2]
-	a.WriteReg(RegTblCtrl, tblCmd(0, 0x04, true))
-	if a.Regs[RegTblData0]&(1<<12) != 0 {
-		t.Fatalf("5th entry in full bucket unexpectedly succeeded: 0x%08X", a.Regs[RegTblData0])
+	// 5th and 6th colliding entries spill to CAM slots 4096 (0x3000) and 4097 (0x3001).
+	for i := range 2 {
+		idx := writeL2(t, a, 0, collRec(4+i))
+		wantReg := uint32(0x3000 | i)
+		if idx != uint32(l2SRAMSize+i) || a.Regs[RegTblData0] != wantReg {
+			t.Fatalf("CAM spill %d: idx=%d RegTblData0=0x%08X, want idx=%d RegTblData0=0x%08X",
+				i, idx, a.Regs[RegTblData0], l2SRAMSize+i, wantReg)
+		}
 	}
-	// 5th colliding frame via Ingress honors RegL2PortLimitAct (0 = drop, 1 = forward).
-	mac5 := [6]byte{0x02, 0x00, 0x00, 0x00, 0x40, 0x10}
-	a.Regs[RegL2PortLimitAct] = 0
-	if out := sw.Ingress(5, eth(bcast, mac5, -1, 0x0806)); out != nil {
-		t.Fatalf("bucket-full with act=0 forwarded: %+v", out)
+	// Direct read method 1: populated CAM 4096 -> 0x7000 with data, empty CAM 4098 -> 0x6002.
+	if out := readL2(a, 1, l2SRAMSize); out != 0x7000 || a.Regs[RegL2DataOutA] != collRec(4)[0] {
+		t.Fatalf("method 1 populated CAM 4096 = 0x%08X outA=0x%08X, want 0x7000 outA=0x%08X",
+			out, a.Regs[RegL2DataOutA], collRec(4)[0])
 	}
-	a.Regs[RegL2PortLimitAct] = 1
-	if out := sw.Ingress(5, eth(bcast, mac5, -1, 0x0806)); out == nil {
-		t.Fatal("bucket-full with act=1 dropped")
+	if out := readL2(a, 1, l2SRAMSize+2); out != 0x6002 {
+		t.Fatalf("method 1 empty CAM 4098 = 0x%08X, want 0x6002", out)
+	}
+	// Method 0 MAC read finds CAM entry 4096 with TBL_TYPE=1 (0x3000).
+	c4 := collRec(4)
+	a.Regs[RegTblDataInA], a.Regs[RegTblDataInB] = c4[0], c4[1]
+	if out := readL2(a, 0, 0); out != 0x3000 || a.Regs[RegL2DataOutA] != c4[0] {
+		t.Fatalf("method 0 CAM 4096 = 0x%08X outA=0x%08X, want 0x3000 outA=0x%08X",
+			out, a.Regs[RegL2DataOutA], c4[0])
+	}
+	// Method 2 NEXT_ADDRESS walks from SRAM into CAM (0xB000, 0xB001) and wraps back to SRAM.
+	if out := readL2(a, 2, l2SRAMSize); out != 0xB000 {
+		t.Fatalf("method 2 at CAM 4096 = 0x%08X, want 0xB000", out)
+	}
+	if out := readL2(a, 2, l2SRAMSize+1); out != 0xB001 {
+		t.Fatalf("method 2 at CAM 4097 = 0x%08X, want 0xB001", out)
+	}
+	if out := readL2(a, 2, l2SRAMSize+2); out&(1<<12) == 0 || out&0x0FFF != base {
+		t.Fatalf("method 2 wrap from CAM 4098 = 0x%08X, want SRAM base 0x%03X", out, base)
 	}
 
-	// ENTRY_CLR (bit 18) clears way 1, allowing the 5th entry to claim way 1.
+	// Fill remaining CAM slots (6..67); the 69th colliding entry must fail with ACT_STS=0.
+	a.Regs[RegTblData0] = 0
+	for n := 6; n < l2Ways+l2CAMSize; n++ {
+		idx := writeL2(t, a, 0, collRec(n))
+		if idx != uint32(l2SRAMSize+n-l2Ways) {
+			t.Fatalf("CAM fill %d landed at %d, want %d", n, idx, l2SRAMSize+n-l2Ways)
+		}
+	}
+	fullRec := collRec(l2Ways + l2CAMSize)
+	a.Regs[RegTblDataInA], a.Regs[RegTblDataInB], a.Regs[RegTblDataInC] = fullRec[0], fullRec[1], fullRec[2]
+	a.WriteReg(RegTblCtrl, tblCmd(0, 0x04, true))
+	if a.Regs[RegTblData0]&(1<<12) != 0 {
+		t.Fatalf("write after 4 SRAM + 64 CAM full unexpectedly succeeded: 0x%08X", a.Regs[RegTblData0])
+	}
+	// Frame ingress when SRAM bucket + all 64 CAM slots are full honors RegL2PortLimitAct (0 = drop, 1 = forward).
+	macFull := collMAC(l2Ways + l2CAMSize)
+	a.Regs[RegL2PortLimitAct] = 0
+	if out := sw.Ingress(5, eth(bcast, macFull, -1, 0x0806)); out != nil {
+		t.Fatalf("bucket+CAM full with act=0 forwarded: %+v", out)
+	}
+	a.Regs[RegL2PortLimitAct] = 1
+	if out := sw.Ingress(5, eth(bcast, macFull, -1, 0x0806)); out == nil {
+		t.Fatal("bucket+CAM full with act=1 dropped")
+	}
+
+	// ENTRY_CLR (bit 18) clears CAM slot 4096 (0x43000) and SRAM way 1, allowing reclamation in order.
 	a.Regs[RegTblData0] = regmap.RTL837xTblData0EntryClrBit
+	a.WriteReg(RegTblCtrl, tblCmd(l2SRAMSize, 0x04, true))
+	if a.Regs[RegTblData0] != regmap.RTL837xTblData0EntryClrBit|0x3000 {
+		t.Fatalf("CAM ENTRY_CLR RegTblData0 = 0x%08X, want 0x%08X",
+			a.Regs[RegTblData0], regmap.RTL837xTblData0EntryClrBit|0x3000)
+	}
 	a.WriteReg(RegTblCtrl, tblCmd(base+1, 0x04, true))
 	if a.Regs[RegTblData0]&(1<<12) == 0 || a.Regs[RegTblData0]&0xFFF != base+1 {
-		t.Fatalf("ENTRY_CLR failed: RegTblData0=0x%08X", a.Regs[RegTblData0])
+		t.Fatalf("SRAM ENTRY_CLR failed: RegTblData0=0x%08X", a.Regs[RegTblData0])
 	}
 	if a.isL2EntryValid(int(base + 1)) {
-		t.Fatal("ENTRY_CLR did not invalidate slot")
+		t.Fatal("ENTRY_CLR did not invalidate SRAM slot")
 	}
 	a.Regs[RegTblData0] = 0
-	if idx := writeL2(t, a, 0, coll[4]); idx != base+1 {
-		t.Fatalf("5th entry after ENTRY_CLR landed at 0x%03X, want 0x%03X", idx, base+1)
+	if idx := writeL2(t, a, 0, collRec(4)); idx != base+1 {
+		t.Fatalf("reclaim after SRAM+CAM ENTRY_CLR landed at 0x%04X, want SRAM 0x%04X", idx, base+1)
+	}
+	if idx := writeL2(t, a, 0, fullRec); idx != l2SRAMSize {
+		t.Fatalf("reclaim into freed CAM slot landed at 0x%04X, want CAM 0x%04X", idx, l2SRAMSize)
 	}
 
 	// Verify LUT read methods 4..7 alongside 2..3.

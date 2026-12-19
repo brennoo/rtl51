@@ -8,7 +8,16 @@ import (
 const (
 	l2NumBuckets = 1024
 	l2Ways       = 4
+	l2SRAMSize   = l2NumBuckets * l2Ways
+	l2CAMSize    = 64
+	l2TotalSize  = l2SRAMSize + l2CAMSize
 )
+
+// l2TblAddrBits encodes a 13-bit L2 table index (0..4095 SRAM, 4096..4159 CAM) into
+// RegTblData0 bit 13 (TBL_TYPE: 0=SRAM, 1=CAM) and bits [11:0] (TBL_ADDR).
+func l2TblAddrBits(idx int) uint32 {
+	return ((uint32(idx) & 0x1000) << 1) | (uint32(idx) & 0x0FFF)
+}
 
 // L2HashBucket computes the 10-bit hardware LUT bucket index (0..1023) for keyA/keyB.
 // Silicon uses a 60-bit 10-bit XOR-fold over {hi[27:0], keyA[31:0]}, where IVL/L3MC keys keep
@@ -112,7 +121,7 @@ func l2KeyMatch(rec [3]uint32, keyA, keyB uint32) bool {
 	return (rec[1]^keyB)&0x000FFFFF == 0
 }
 
-// findL2 returns the valid entry whose hashed 4-way bucket contains a matching key, or -1.
+// findL2 returns the valid entry matching keyA/keyB in its hashed 4-way SRAM bucket or 64-entry CAM, or -1.
 func (a *ASIC) findL2(keyA, keyB uint32) int {
 	base := L2HashBucket(keyA, keyB) * l2Ways
 	for way := range l2Ways {
@@ -122,15 +131,28 @@ func (a *ASIC) findL2(keyA, keyB uint32) int {
 			return idx
 		}
 	}
+	if a.highestL2Idx >= l2SRAMSize {
+		for idx := l2SRAMSize; idx <= a.highestL2Idx; idx++ {
+			rec := a.L2Table[idx]
+			if l2RecValid(rec) && l2KeyMatch(rec, keyA, keyB) {
+				return idx
+			}
+		}
+	}
 	return -1
 }
 
-// freeL2SlotFor returns the first free way in the hashed 4-way bucket for (keyA, keyB),
-// or -1 when all 4 ways are occupied (CAM is never allocated).
+// freeL2SlotFor returns the first free way in the hashed 4-way SRAM bucket for (keyA, keyB),
+// spilling to the 64-entry CAM (4096..4159) when all 4 SRAM ways are occupied, or -1 when full.
 func (a *ASIC) freeL2SlotFor(keyA, keyB uint32) int {
 	base := L2HashBucket(keyA, keyB) * l2Ways
 	for way := range l2Ways {
 		idx := base + way
+		if !l2RecValid(a.L2Table[idx]) {
+			return idx
+		}
+	}
+	for idx := l2SRAMSize; idx < l2TotalSize; idx++ {
 		if !l2RecValid(a.L2Table[idx]) {
 			return idx
 		}
@@ -193,14 +215,16 @@ func (a *ASIC) flushL2(pmask uint32) {
 }
 
 func (a *ASIC) handleL2TableAccess(entry int, isWrite bool) {
+	// Physical RTL8372 keeps ENTRY_CLR (bit 18), READ_MTHD, and PORT_NUM sticky across operations
+	// (Horaco probe: 0x4140C -> next write 0x41000; SDK dal_rtl8373_lut.c clears bit 18 in software).
 	ctrlBits := a.Regs[RegTblData0] & 0x007FC000
 	if isWrite {
 		if a.Regs[RegTblData0]&regmap.RTL837xTblData0EntryClrBit != 0 {
 			if entry >= 0 && entry < len(a.L2Table) {
 				a.putL2(entry, [3]uint32{})
-				a.Regs[RegTblData0] = ctrlBits | (1 << 12) | (uint32(entry) & 0x0FFF)
+				a.Regs[RegTblData0] = ctrlBits | (1 << 12) | l2TblAddrBits(entry)
 			} else {
-				a.Regs[RegTblData0] = ctrlBits | (uint32(entry) & 0x0FFF)
+				a.Regs[RegTblData0] = ctrlBits | l2TblAddrBits(entry)
 			}
 			return
 		}
@@ -213,7 +237,7 @@ func (a *ASIC) handleL2TableAccess(entry int, isWrite bool) {
 		}
 		if target >= 0 {
 			a.putL2(target, [3]uint32{inA, inB, inC})
-			a.Regs[RegTblData0] = ctrlBits | (1 << 12) | uint32(target)
+			a.Regs[RegTblData0] = ctrlBits | (1 << 12) | l2TblAddrBits(target)
 		} else {
 			a.Regs[RegTblData0] = ctrlBits
 		}
@@ -228,7 +252,7 @@ func (a *ASIC) handleL2TableAccess(entry int, isWrite bool) {
 	hit := func(idx int) {
 		rec := a.L2Table[idx]
 		a.Regs[RegL2DataOutA], a.Regs[RegL2DataOutB], a.Regs[RegL2DataOutC] = rec[0], rec[1], rec[2]
-		a.Regs[RegTblData0] = ctrlBits | (1 << 12) | uint32(idx)
+		a.Regs[RegTblData0] = ctrlBits | (1 << 12) | l2TblAddrBits(idx)
 	}
 	switch readMethod {
 	case 0: // LUT_READ_METHOD_MAC
@@ -240,8 +264,7 @@ func (a *ASIC) handleL2TableAccess(entry int, isWrite bool) {
 		if a.isL2EntryValid(entry) {
 			hit(entry)
 		} else {
-			// TBL_ADDR is 12 bits, so a CAM index must not leak into the hit bit.
-			a.Regs[RegTblData0] = ctrlBits | (uint32(entry) & 0x0FFF)
+			a.Regs[RegTblData0] = ctrlBits | l2TblAddrBits(entry)
 		}
 
 	case 2, 3, 4, 5, 6, 7:

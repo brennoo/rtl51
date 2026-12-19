@@ -31,7 +31,7 @@ func writeL2(t *testing.T, a *ASIC, entry uint32, rec [3]uint32) uint32 {
 	if out&(1<<12) == 0 {
 		t.Fatalf("L2 write to %d not acknowledged: RegTblData0 = 0x%08X", entry, out)
 	}
-	return out & 0x0FFF
+	return ((out & (1 << 13)) >> 1) | (out & 0x0FFF)
 }
 
 // readL2 issues an L2 read with the given LUT read method and returns RegTblData0.
@@ -72,6 +72,9 @@ func TestL2ReadByAddressCAMAlwaysMisses(t *testing.T) {
 		out := readL2(a, 1, idx)
 		if out&(1<<12) != 0 {
 			t.Fatalf("read of CAM index %d reported a hit: RegTblData0 = 0x%08X", idx, out)
+		}
+		if out&(1<<13) == 0 || out&0x0FFF != idx&0x0FFF {
+			t.Fatalf("read of CAM index %d = 0x%08X, want TBL_TYPE=1 addr=0x%03X", idx, out, idx&0x0FFF)
 		}
 		if a.Regs[RegL2DataOutA]|a.Regs[RegL2DataOutB]|a.Regs[RegL2DataOutC] != 0 {
 			t.Fatalf("read of CAM index %d returned data", idx)

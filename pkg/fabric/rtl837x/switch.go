@@ -407,11 +407,13 @@ func RMARegForIndex(xx byte) (uint16, bool) {
 	return RegRMACtrl00 + 4*n, true
 }
 
-// aclRuleForwardActive reports whether a vendor ACL rule has FWD_CTRL_BIT (bit 5) enabled,
-// ignoring 0xFF written by the OEM 96-rule init/delete sweep.
+// aclRuleForwardActive reports whether an OEM vendor ACL rule shortcut (rule 58 LACP or rule 60 BPDU)
+// has FWD_CTRL_BIT (bit 5) enabled without NOT (bit 8), reserved bits, or unrelated action flags.
+// Indirect ACL rule/action SRAM tables are unmodeled; OEM writes 0x24 (FWD|PRI) when active and
+// 0xFF (FILTER_ENACT_ALL_MASK) when cleared/deleted (dal_rtl8373_acl.c).
 func (s *Switch) aclRuleForwardActive(rule uint16) bool {
 	v := s.reg(RegACLActCtrl + 4*rule)
-	return v != 0xFF && v&(1<<5) != 0
+	return v&^uint32(0x24) == 0 && v&(1<<5) != 0
 }
 
 // rmaAction returns the RMA_OP_CTRL action (bits 5:4), trap reason code, and whether an OEM ACL rule matched.
