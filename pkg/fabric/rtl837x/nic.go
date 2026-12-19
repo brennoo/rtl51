@@ -19,7 +19,7 @@ const (
 
 const (
 	NICRXRingBytes  = 0x2800 // 0x0000..0x27FF (slots 0x000..0x4FF, 8 bytes/slot)
-	NICTXRingBytes  = 0x1000
+	NICTXRingBytes  = 0x17F8 // 0x2800..0x3FF7 (slots 0x500..0x7FE, 767 slots * 8 bytes)
 	RTLTagEtherType = soc.RTLTagEtherType
 	RTLTagVersion   = soc.RTLTagVersion
 )
@@ -84,6 +84,10 @@ func (n *NIC) isCPUTagAware() bool {
 }
 
 func (n *NIC) applyRingBounds() {
+	n.applyRingBoundsWithBase(0, false)
+}
+
+func (n *NIC) applyRingBoundsWithBase(txBaseOverride uint16, useOverride bool) {
 	if n.asic == nil {
 		return
 	}
@@ -96,6 +100,12 @@ func (n *NIC) applyRingBounds() {
 		txBytes = int(txStop-rxStop) * 8
 		txBase = uint16(rxStop + 1)
 	}
+	if useOverride {
+		txBase = txBaseOverride
+		if txBytes == 0 {
+			txBytes = int(n.core.TXSlots()) * 8
+		}
+	}
 	n.core.SetRingBounds(rxBytes, txBytes, txBase)
 }
 
@@ -104,9 +114,17 @@ func (n *NIC) Core() *soc.NICCore {
 	return n.core
 }
 
-// Reset clears the NIC DMA rings, queued RX frames, and ring pointers to their power-on state.
+// Reset clears the NIC DMA rings, queued RX frames, and ring pointers while preserving active CSR bounds.
 func (n *NIC) Reset() {
 	n.core.Reset()
+	n.applyRingBounds()
+}
+
+// SoftReset emulates standalone SW_NIC_RST (0x0024 bit 2): it clears DMA rings and queues while preserving
+// active CSR bounds and resetting the TX base/pointer (0x7884/0x7890) to 0x0400 until a subsequent 0x7848 write re-latches rxStop+1.
+func (n *NIC) SoftReset() {
+	n.core.Reset()
+	n.applyRingBoundsWithBase(uint16(regmap.RTL837xNICSoftResetTXSlot), true)
 }
 
 // AttachSFRs hooks SFR_NIC_CTRL (0xB7) onto cpu for XDATA <-> NIC ring DMA transfers.

@@ -60,7 +60,7 @@ func New(cfg fabric.Config, cb fabric.Callbacks) (*Fabric, error) {
 
 	asic.OnRegRead = nic.HandleASICRead
 	asic.OnRegWrite = nic.HandleASICWrite
-	asic.OnNICReset = nic.Reset
+	asic.OnNICReset = nic.SoftReset
 	asic.OnSwitchReset = func() {
 		nic.Reset()
 		sw.Reset()

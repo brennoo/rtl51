@@ -309,13 +309,16 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegChipInfo] = regmap.RTL837xChipInfoDefault
 	a.Regs[RegReset] = ResetDefault
 	// Board-dependent / synthetic defaults (Horaco silicon: 0x0010=0x61B81615, 0x0014=0x53315054 "S1PT",
-	// 0x107C/0x1080 = live PRNG, 0x7F60 = 0x0FFE board strap).
+	// 0x107C/0x1080 = live PRNG).
 	a.Regs[RegChipUUID] = 0x52544C51
 	a.Regs[RegChipLotNo] = a.chipID >> 16
 	a.rngState = 0x52544C51
 	a.Regs[RegRandNum0] = a.rngState
 	a.Regs[RegRandNum1] = a.rngState ^ 0xA5A55A5A
-	// RTL8373_BOND_INFO_ADDR (0x7F60): chip_mode = 0x2 for RTL8372/8372N, 0x3 for RTL8373/8373N [SDK/firmware].
+	// RTL8373_BOND_INFO_ADDR (0x7F60): Horaco RTL8372 silicon reads 0x00000FFE, where bits [1:0]=0x2
+	// encode chip_mode (extracted via getAsicRegBits(0x7F60, 1, 0) in HRRF_V200, SWTG024AS, and SWTG018AS-A).
+	// Bits [11:2] read as 0x3FF on the tested Horaco board;
+	// their meaning and reset values remain unverified.
 	if chip.ModelRTL8372.Matches(a.chipID) {
 		a.Regs[RegBondInfo] = 0x00000002
 	} else {
@@ -414,9 +417,9 @@ func (a *ASIC) initDefaults() {
 	}
 }
 
-// initNICDefaults sets NIC ring and control reset defaults (`0x7848=0x04FF` matches cold post-loader Horaco
-// silicon; `0x7844=0x06FF`, `0x785C=0x0000201E`, and `0x7860=0` are inferred pre-loader defaults / emulator
-// conventions vs post-loader `0x07FE`/`0x0400201B`/`0x1`).
+// initNICDefaults sets NIC ring and control reset defaults (`0x7848=0x04FF` and `0x7844=0x07FE` match cold
+// post-loader Horaco silicon, explicitly written by stock bootloaders after SW_NIC_RST; `0x785C=0x0000201E`
+// and `0x7860=0` remain inferred pre-loader defaults vs post-loader `0x0400201B`/`0x1`).
 func (a *ASIC) initNICDefaults() {
 	a.Regs[RegNICBuffSizeCtrl] = regmap.RTL837xNICTXStopDefault
 	a.Regs[RegNICRXBuffCtrl] = regmap.RTL837xNICRXStopDefault
@@ -642,7 +645,8 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 			break
 		}
 		if val&ResetNICBit != 0 {
-			a.initNICDefaults()
+			// Live Horaco regset 0024 0f84 preserves 0x7844/0x7848/0x785C/0x7860 while resetting NIC datapath state.
+			a.Regs[RegNICIntSts] = 0
 			if a.OnNICReset != nil {
 				a.OnNICReset()
 			}

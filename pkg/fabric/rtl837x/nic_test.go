@@ -377,7 +377,8 @@ func TestNICCPUTagControlAndAwareMask(t *testing.T) {
 
 func TestNICDynamicRingBoundsAndReset(t *testing.T) {
 	n, a := newEnabledNIC(chip8373)
-	a.OnNICReset = n.Reset
+	a.OnNICReset = n.SoftReset
+	a.OnSwitchReset = n.Reset
 
 	// Configure Horaco runtime bounds: RX 0x2FF (768 slots), TX 0x3FE (255 slots at base 0x300).
 	a.WriteReg(RegNICRXBuffCtrl, 0x2FF)
@@ -401,20 +402,77 @@ func TestNICDynamicRingBoundsAndReset(t *testing.T) {
 		t.Fatalf("wrap TX sent=%d resyncs=%d, want 35, 0", sent, n.TXResyncs())
 	}
 
-	// ResetNICBit restores defaults (0x4FF / 0x6FF -> base 0x500, avail 0x200).
+	// Standalone SW_NIC_RST (ResetNICBit) preserves active NIC CSR bounds/controls and resets 0x7884/0x7890 to 0x400.
+	rxCtrl := a.Regs[RegNICRXCtrl]
+	txCtrl := a.Regs[RegNICTXCtrl]
 	a.WriteReg(RegReset, ResetNICBit)
+	if a.Regs[RegNICRXBuffCtrl] != 0x2FF ||
+		a.Regs[RegNICBuffSizeCtrl] != 0x3FE ||
+		a.Regs[RegNICRXCtrl] != rxCtrl ||
+		a.Regs[RegNICTXCtrl] != txCtrl {
+		t.Fatalf("SW_NIC_RST altered NIC CSRs: RXB=0x%X TXB=0x%X RXC=0x%X TXC=0x%X",
+			a.Regs[RegNICRXBuffCtrl], a.Regs[RegNICBuffSizeCtrl], a.Regs[RegNICRXCtrl], a.Regs[RegNICTXCtrl])
+	}
+	if v := a.ReadReg(RegNICTXCurrPkt); v != regmap.RTL837xNICSoftResetTXSlot {
+		t.Fatalf("RegNICTXCurrPkt after SW_NIC_RST = 0x%X, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
+	}
+	if v := a.ReadReg(RegCPUTXCurrPkt); v != regmap.RTL837xNICSoftResetTXSlot {
+		t.Fatalf("RegCPUTXCurrPkt after SW_NIC_RST = 0x%X, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
+	}
+	if v := uint32(n.Core().TXSlot()); v != regmap.RTL837xNICSoftResetTXSlot {
+		t.Fatalf("NICCore.TXSlot after SW_NIC_RST = 0x%X, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
+	}
+	if v := a.ReadReg(RegNICTXBuffAvail); v != 0xFF {
+		t.Fatalf("RegNICTXBuffAvail after SW_NIC_RST = 0x%X, want 0xFF", v)
+	}
+
+	// TX DMA/kick before rewriting 0x7848 stays synchronized with NICCore at base 0x400.
+	prevSent := sent
+	txDMA(n, xdata, int(regmap.RTL837xNICSoftResetTXSlot)*8, txPacket(60, 0x88))
+	a.WriteReg(RegNICTXCmd, 1)
+	if sent != prevSent+1 || n.TXResyncs() != 0 {
+		t.Fatalf("post-SW_NIC_RST TX sent=%d (want %d) resyncs=%d (want 0)", sent, prevSent+1, n.TXResyncs())
+	}
+	const wantPostTX = regmap.RTL837xNICSoftResetTXSlot + 9 // 8B desc + 60B frame = 9 slots
+	if v := a.ReadReg(RegNICTXCurrPkt); v != wantPostTX {
+		t.Fatalf("RegNICTXCurrPkt after post-SW_NIC_RST TX = 0x%X, want 0x%X", v, wantPostTX)
+	}
+	if v := a.ReadReg(RegCPUTXCurrPkt); v != wantPostTX {
+		t.Fatalf("RegCPUTXCurrPkt after post-SW_NIC_RST TX = 0x%X, want 0x%X", v, wantPostTX)
+	}
+	if v := uint32(n.Core().TXSlot()); v != wantPostTX {
+		t.Fatalf("NICCore.TXSlot after post-SW_NIC_RST TX = 0x%X, want 0x%X", v, wantPostTX)
+	}
+
+	// Writing 0x7848 re-latches 0x7884/0x7890 and NICCore.TXSlot to rxStop+1 (0x300).
+	a.WriteReg(RegNICRXBuffCtrl, 0x2FF)
+	if v := a.ReadReg(RegNICTXCurrPkt); v != 0x300 {
+		t.Fatalf("RegNICTXCurrPkt after 0x7848 write = 0x%X, want 0x300", v)
+	}
+	if v := a.ReadReg(RegCPUTXCurrPkt); v != 0x300 {
+		t.Fatalf("RegCPUTXCurrPkt after 0x7848 write = 0x%X, want 0x300", v)
+	}
+	if v := uint32(n.Core().TXSlot()); v != 0x300 {
+		t.Fatalf("NICCore.TXSlot after 0x7848 write = 0x%X, want 0x300", v)
+	}
+
+	// Full switchcore reset restores defaults (0x4FF / 0x7FE -> base 0x500, avail 0x2FF).
+	a.WriteReg(RegReset, ResetSwitchBit)
 	if a.Regs[RegNICRXBuffCtrl] != regmap.RTL837xNICRXStopDefault ||
 		a.Regs[RegNICBuffSizeCtrl] != regmap.RTL837xNICTXStopDefault ||
 		a.Regs[RegNICRXCtrl] != regmap.RTL837xNICRXCtrlDefault ||
 		a.Regs[RegNICTXCtrl] != 0 {
-		t.Fatalf("NIC reset did not restore defaults: RXB=0x%X TXB=0x%X RXC=0x%X TXC=0x%X",
+		t.Fatalf("switch reset did not restore NIC defaults: RXB=0x%X TXB=0x%X RXC=0x%X TXC=0x%X",
 			a.Regs[RegNICRXBuffCtrl], a.Regs[RegNICBuffSizeCtrl], a.Regs[RegNICRXCtrl], a.Regs[RegNICTXCtrl])
 	}
-	if v := a.ReadReg(RegCPUTXCurrPkt); v != 0x500 {
-		t.Fatalf("RegCPUTXCurrPkt after reset = 0x%X, want 0x500", v)
+	if v := a.ReadReg(RegNICTXCurrPkt); v != 0x500 {
+		t.Fatalf("RegNICTXCurrPkt after switch reset = 0x%X, want 0x500", v)
 	}
-	if v := a.ReadReg(RegNICTXBuffAvail); v != 0x200 {
-		t.Fatalf("RegNICTXBuffAvail after reset = 0x%X, want 0x200", v)
+	if v := a.ReadReg(RegCPUTXCurrPkt); v != 0x500 {
+		t.Fatalf("RegCPUTXCurrPkt after switch reset = 0x%X, want 0x500", v)
+	}
+	if v := a.ReadReg(RegNICTXBuffAvail); v != 0x2FF {
+		t.Fatalf("RegNICTXBuffAvail after switch reset = 0x%X, want 0x2FF", v)
 	}
 }
 
