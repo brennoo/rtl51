@@ -65,6 +65,7 @@ func TestNICResetBitResetsOnlyNIC(t *testing.T) {
 	rec := rtl837x.EncodeL2Unicast([6]byte{0x02, 0, 0, 0, 0, 1}, 1, 1, false, 7)
 	f.ASIC.Regs[rtl837x.RegTblDataInA], f.ASIC.Regs[rtl837x.RegTblDataInB], f.ASIC.Regs[rtl837x.RegTblDataInC] = rec[0], rec[1], rec[2]
 	f.ASIC.WriteReg(rtl837x.RegTblCtrl, (5<<16)|(0x04<<8)|0x03)
+	l2Idx := f.ASIC.Regs[rtl837x.RegTblData0] & 0x0FFF
 	f.ASIC.MIB[1][rtl837x.MIBRxGoodCnt] = 42
 	f.ASIC.Regs[rtl837x.RegSecCounter] = 99
 
@@ -91,7 +92,7 @@ func TestNICResetBitResetsOnlyNIC(t *testing.T) {
 	if m.Flash.StatusReg != 0x02 {
 		t.Fatal("NIC reset altered Flash status")
 	}
-	if f.ASIC.VLANTable[10] != 0x0003FF || f.ASIC.L2Table[5][0] == 0 ||
+	if f.ASIC.VLANTable[10] != 0x0003FF || f.ASIC.L2Table[l2Idx][0] == 0 ||
 		f.ASIC.MIB[1][rtl837x.MIBRxGoodCnt] != 42 || f.ASIC.Regs[rtl837x.RegSecCounter] != 99 {
 		t.Fatal("NIC reset altered ASIC switchcore state")
 	}

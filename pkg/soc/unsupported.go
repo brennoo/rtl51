@@ -210,6 +210,7 @@ type UnsupportedRegRule struct {
 	Stride       uint16
 	IgnoreValues []uint32
 	SkipReg      uint16
+	SkipRegs     []uint16
 }
 
 // ReportUnsupportedRegWrite reports writes matching any rule in rules to r with zero allocation when r is nil.
@@ -221,7 +222,7 @@ func ReportUnsupportedRegWrite(r UnsupportedReporter, rules []UnsupportedRegRule
 		if reg < rule.Start || reg > rule.End {
 			continue
 		}
-		if rule.SkipReg != 0 && reg == rule.SkipReg {
+		if (rule.SkipReg != 0 && reg == rule.SkipReg) || slices.Contains(rule.SkipRegs, reg) {
 			continue
 		}
 		stride := max(rule.Stride, uint16(1))

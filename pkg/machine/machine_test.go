@@ -130,13 +130,14 @@ func TestSecondTicksOnEveryPeriodBoundary(t *testing.T) {
 	rec := rtl837x.EncodeL2Unicast([6]byte{2, 0, 0, 0, 0, 1}, 1, 2, false, 7)
 	a.Regs[rtl837x.RegTblDataInA], a.Regs[rtl837x.RegTblDataInB], a.Regs[rtl837x.RegTblDataInC] = rec[0], rec[1], rec[2]
 	a.WriteReg(rtl837x.RegTblCtrl, (0x04<<8)|0x03)
+	idx := a.Regs[rtl837x.RegTblData0] & 0x0FFF
 
 	const periods = 3
 	for m.Cycles() < periods*rtl837x.CyclesPerSecond {
 		m.StepBatch(100_000)
 	}
 	want := 7 - uint32(m.Cycles()/rtl837x.CyclesPerSecond)
-	if got := (a.L2Table[0][2] >> 2) & 0x07; got != want {
+	if got := (a.L2Table[idx][2] >> 2) & 0x07; got != want {
 		t.Fatalf("L2 entry age = %d after %d cycles, want %d", got, m.Cycles(), want)
 	}
 	if got := a.Regs[rtl837x.RegSecCounter]; got != 0 {
@@ -493,12 +494,13 @@ func TestRTL837xDynamicClockReg6040AgingAndReset(t *testing.T) {
 	rec := rtl837x.EncodeL2Unicast([6]byte{2, 0, 0, 0, 0, 1}, 1, 2, false, 7)
 	a.Regs[rtl837x.RegTblDataInA], a.Regs[rtl837x.RegTblDataInB], a.Regs[rtl837x.RegTblDataInC] = rec[0], rec[1], rec[2]
 	a.WriteReg(rtl837x.RegTblCtrl, (0x04<<8)|0x03)
+	idx := a.Regs[rtl837x.RegTblData0] & 0x0FFF
 
 	base := m.Cycles()
 	for m.Cycles()-base < cps20M8 {
 		m.StepBatch(100_000)
 	}
-	if got := (a.L2Table[0][2] >> 2) & 0x07; got != 6 {
+	if got := (a.L2Table[idx][2] >> 2) & 0x07; got != 6 {
 		t.Fatalf("L2 entry age after 5.2M cycles @20.8MHz = %d, want 6", got)
 	}
 

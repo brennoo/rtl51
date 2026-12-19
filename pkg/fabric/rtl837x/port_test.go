@@ -403,7 +403,8 @@ func TestSwitchAdminDisabledDropsTraffic(t *testing.T) {
 	}
 
 	// Known unicast pointing to disabled port 1 drops (and LAG selects only enabled port 2).
-	a.putL2(a.freeL2Slot(), EncodeL2Unicast(macC, 1, 1, true, 7))
+	recC := EncodeL2Unicast(macC, 1, 1, true, 7)
+	a.putL2(a.freeL2SlotFor(recC[0], recC[1]), recC)
 	if got := egressMask(sw.Ingress(4, eth(macC, macB, -1, 0x0800))); got != 1<<2 {
 		t.Fatalf("LAG unicast to disabled port 1 = 0x%03X, want port 2 only", got)
 	}

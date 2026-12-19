@@ -61,6 +61,16 @@ func linkSpeedForPeer(s PortSpeed) uint32 {
 
 func isFrontPort(port uint8) bool { return port < CPUPort }
 
+func (a *ASIC) trunkOf(port uint8) uint16 {
+	for g := range uint16(trkGroups) {
+		mbr := uint16(a.Regs[RegTrkMbrCtrl+4*g]) & frontPorts
+		if mbr>>port&1 != 0 {
+			return mbr
+		}
+	}
+	return 0
+}
+
 // sdsLanePort maps a switchcore SerDes lane (0 or 1) to its front chip port (3 or 8).
 func sdsLanePort(sdsID uint32) uint8 {
 	if sdsID&1 == 0 {
@@ -208,6 +218,9 @@ func (a *ASIC) refreshPortStatus(port uint8) {
 		a.Regs[RegLinksSts] &^= bit | bit<<16
 		a.Regs[RegLinksDuplex] &^= bit
 		a.Regs[RegLinksPause] &^= bit | bit<<16
+		if prevUp {
+			a.flushLinkDownPort(port)
+		}
 	}
 }
 

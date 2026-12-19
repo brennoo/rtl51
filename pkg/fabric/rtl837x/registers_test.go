@@ -31,7 +31,7 @@ func writeL2(t *testing.T, a *ASIC, entry uint32, rec [3]uint32) uint32 {
 	if out&(1<<12) == 0 {
 		t.Fatalf("L2 write to %d not acknowledged: RegTblData0 = 0x%08X", entry, out)
 	}
-	return out & 0x0FFF
+	return ((out & (1 << 13)) >> 1) | (out & 0x0FFF)
 }
 
 // readL2 issues an L2 read with the given LUT read method and returns RegTblData0.
@@ -73,6 +73,9 @@ func TestL2ReadByAddressCAMAlwaysMisses(t *testing.T) {
 		if out&(1<<12) != 0 {
 			t.Fatalf("read of CAM index %d reported a hit: RegTblData0 = 0x%08X", idx, out)
 		}
+		if out&(1<<13) == 0 || out&0x0FFF != idx&0x0FFF {
+			t.Fatalf("read of CAM index %d = 0x%08X, want TBL_TYPE=1 addr=0x%03X", idx, out, idx&0x0FFF)
+		}
 		if a.Regs[RegL2DataOutA]|a.Regs[RegL2DataOutB]|a.Regs[RegL2DataOutC] != 0 {
 			t.Fatalf("read of CAM index %d returned data", idx)
 		}
@@ -82,11 +85,11 @@ func TestL2ReadByAddressCAMAlwaysMisses(t *testing.T) {
 func TestL2EntryFieldIs13Bits(t *testing.T) {
 	a := NewASIC(0)
 	rec := EncodeL2Unicast([6]byte{0x02, 0, 0, 0, 0, 0x05}, 1, 2, false, 7)
-	writeL2(t, a, 5, rec)
+	idx := writeL2(t, a, 0, rec)
 	// Bit 29 lies outside TBL_ADDR (28:16) and must be ignored.
-	out := readL2(a, 1, 0x2000|5)
-	if out&(1<<12) == 0 || out&0x0FFF != 5 {
-		t.Fatalf("read of entry 0x2005 = 0x%08X, want hit at 5", out)
+	out := readL2(a, 1, 0x2000|idx)
+	if out&(1<<12) == 0 || out&0x0FFF != idx {
+		t.Fatalf("read of entry 0x%X = 0x%08X, want hit at %d", 0x2000|idx, out, idx)
 	}
 }
 
@@ -110,10 +113,9 @@ func TestL2WriteToCAMLandsInSRAM(t *testing.T) {
 // The firmware's NEXT_L2UC walk restarts at (index+1) and stops once the returned index drops below it.
 func TestL2NextAddressWrapsAtEndOfTable(t *testing.T) {
 	a := NewASIC(0)
-	for _, idx := range []uint32{5, 300} {
-		mac := [6]byte{0x02, 0, 0, 0, byte(idx >> 8), byte(idx)}
-		writeL2(t, a, idx, EncodeL2Unicast(mac, 1, 2, false, 7))
-	}
+	idxA := writeL2(t, a, 0, EncodeL2Unicast([6]byte{0x02, 0, 0, 0, 0, 5}, 1, 2, false, 7))
+	idxB := writeL2(t, a, 0, EncodeL2Unicast([6]byte{0x02, 0, 0, 0, 1, 44}, 1, 2, false, 7))
+	lo, hi := min(idxA, idxB), max(idxA, idxB)
 	for _, method := range []uint32{2, 3} {
 		var walked []uint32
 		start := uint32(0)
@@ -129,16 +131,16 @@ func TestL2NextAddressWrapsAtEndOfTable(t *testing.T) {
 			walked = append(walked, idx)
 			start = idx + 1
 		}
-		if len(walked) != 2 || walked[0] != 5 || walked[1] != 300 {
-			t.Fatalf("method %d: walk = %v, want [5 300]", method, walked)
+		if len(walked) != 2 || walked[0] != lo || walked[1] != hi {
+			t.Fatalf("method %d: walk = %v, want [%d %d]", method, walked, lo, hi)
 		}
-		if start != 301 {
-			t.Fatalf("method %d: walk ended at %d, want 301", method, start)
+		if start != hi+1 {
+			t.Fatalf("method %d: walk ended at %d, want %d", method, start, hi+1)
 		}
 	}
 	// A start inside CAM wraps to the first valid SRAM entry.
-	if out := readL2(a, 3, 4096); out&(1<<12) == 0 || out&0x0FFF != 5 {
-		t.Fatalf("NEXT_L2UC from 4096 = 0x%08X, want hit at 5", out)
+	if out := readL2(a, 3, 4096); out&(1<<12) == 0 || out&0x0FFF != lo {
+		t.Fatalf("NEXT_L2UC from 4096 = 0x%08X, want hit at %d", out, lo)
 	}
 }
 
@@ -147,19 +149,22 @@ func TestL2NextAddressWrapsAtEndOfTable(t *testing.T) {
 func TestFindL2DistinguishesL3MCFromUnicastByKind(t *testing.T) {
 	a := NewASIC(0)
 	uc := EncodeL2Unicast([6]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}, 1, 2, false, 7)
-	writeL2(t, a, 1, uc)
+	ucIdx := writeL2(t, a, 0, uc)
 
-	mc := [3]uint32{uc[0], uc[1]&0x1FFFFFFF | 1<<28, 0} // same A and low 28 bits of B, bit 28 set (L3MC)
-	writeL2(t, a, 2, mc)
+	mc := [3]uint32{uc[0], uc[1]&0x0FFFFFFF | 1<<28, 0} // same A and low 28 bits of B, bit 28 set (L3MC)
+	mcIdx := writeL2(t, a, 0, mc)
+	if mcIdx == ucIdx {
+		t.Fatalf("L3MC write clobbered unicast slot %d", ucIdx)
+	}
 
-	if a.L2Table[1] != uc {
-		t.Fatalf("L3MC write at 2 clobbered the unicast entry at 1: %08X, want %08X", a.L2Table[1], uc)
+	if a.L2Table[ucIdx] != uc {
+		t.Fatalf("L3MC write at %d clobbered the unicast entry at %d: %08X, want %08X", mcIdx, ucIdx, a.L2Table[ucIdx], uc)
 	}
-	if got := a.findL2(uc[0], uc[1]); got != 1 {
-		t.Fatalf("findL2(unicast key) = %d, want 1", got)
+	if got := a.findL2(uc[0], uc[1]); got != int(ucIdx) {
+		t.Fatalf("findL2(unicast key) = %d, want %d", got, ucIdx)
 	}
-	if got := a.findL2(mc[0], mc[1]); got != 2 {
-		t.Fatalf("findL2(L3MC key) = %d, want 2", got)
+	if got := a.findL2(mc[0], mc[1]); got != int(mcIdx) {
+		t.Fatalf("findL2(L3MC key) = %d, want %d", got, mcIdx)
 	}
 }
 
@@ -261,8 +266,10 @@ func TestSFPPageChecksums(t *testing.T) {
 func TestASICPowerOnDefaultsAndRNG(t *testing.T) {
 	a := NewASIC(chip8372)
 	// RTL8372 valid ports are 3..9 (ChipPortMask = 0x3F8); ports 0..2 must remain uninitialized.
-	if a.Regs[RegMSTPState] != 0x000FFFC0 {
-		t.Fatalf("RegMSTPState = 0x%08X, want 0x000FFFC0", a.Regs[RegMSTPState])
+	for msti := range uint16(16) {
+		if got := a.Regs[RegMSTPState+4*msti]; got != 0x000FFFC0 {
+			t.Fatalf("RegMSTPState[msti=%d] = 0x%08X, want 0x000FFFC0", msti, got)
+		}
 	}
 	if a.Regs[RegL2PortLimitAct] != 1 {
 		t.Fatalf("RegL2PortLimitAct = %d, want 1", a.Regs[RegL2PortLimitAct])
@@ -277,8 +284,14 @@ func TestASICPowerOnDefaultsAndRNG(t *testing.T) {
 	if a.Regs[RegL2PortLearnLimit+4*4] != 0x1040 {
 		t.Fatalf("RegL2PortLearnLimit[4] = 0x%08X, want 0x1040", a.Regs[RegL2PortLearnLimit+4*4])
 	}
-	if a.Regs[RegMACL2PortMaxLen+(4<<8)] != 0x0600 {
-		t.Fatalf("RegMACL2PortMaxLen[4] = 0x%08X, want 0x0600", a.Regs[RegMACL2PortMaxLen+(4<<8)])
+	if a.Regs[RegMACL2PortMaxLen+(4<<8)] != 0x0FFFFFFF {
+		t.Fatalf("RegMACL2PortMaxLen[4] = 0x%08X, want 0x0FFFFFFF", a.Regs[RegMACL2PortMaxLen+(4<<8)])
+	}
+	if a.Regs[RegRLDPTXPortMask] != 0x03FF {
+		t.Fatalf("RegRLDPTXPortMask = 0x%08X, want 0x03FF", a.Regs[RegRLDPTXPortMask])
+	}
+	if a.Regs[RegVLANPortEgrTag] != 0x000FFFFF {
+		t.Fatalf("RegVLANPortEgrTag = 0x%08X, want 0x000FFFFF", a.Regs[RegVLANPortEgrTag])
 	}
 	if a.Regs[RegChipUUID] == 0 || a.Regs[RegChipLotNo] == 0 {
 		t.Fatalf("expected non-zero UUID/LotNo, got 0x%08X / 0x%08X", a.Regs[RegChipUUID], a.Regs[RegChipLotNo])

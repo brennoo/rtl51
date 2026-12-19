@@ -60,8 +60,18 @@ func (f *Frame) Src() []byte { return f.Raw[6:12] }
 // ClassifyVID resolves the frame's effective 12-bit VLAN ID and whether a non-zero 802.1Q VID was present.
 // Priority-tagged frames (VID 0) and untagged frames classify to pvid & 0x0FFF with taggedVID=false.
 func (f *Frame) ClassifyVID(pvid uint16) (vid uint16, taggedVID bool) {
-	if f.Tagged && f.TCI&0x0FFF != 0 {
-		return f.TCI & 0x0FFF, true
+	return f.ClassifyVIDWithVID0(pvid, false)
+}
+
+// ClassifyVIDWithVID0 resolves the frame's effective 12-bit VLAN ID and whether it counts as tagged,
+// honoring VID0_TYPE: when vid0AsTagged is true, priority-tagged (VID 0) frames classify as VID 0
+// with taggedVID=true instead of falling back to pvid.
+func (f *Frame) ClassifyVIDWithVID0(pvid uint16, vid0AsTagged bool) (vid uint16, taggedVID bool) {
+	if f.Tagged {
+		v := f.TCI & 0x0FFF
+		if v != 0 || vid0AsTagged {
+			return v, true
+		}
 	}
 	return pvid & 0x0FFF, false
 }

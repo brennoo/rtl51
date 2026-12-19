@@ -58,6 +58,7 @@ func programVendorRegs(a *ASIC) {
 	a.Regs[RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
 	a.Regs[RegCPUTagCtrl] = regmap.RTL837xCPUTagIntEnBit
 	a.Regs[RegCPUTagAwareCtrl] = uint32(cpuMask)
+	a.Regs[RegVLANPortEgrTag] = 0
 }
 
 // newVendorSwitch programs the forwarding registers as vendor firmware leaves them after boot [PROBE].
@@ -267,10 +268,11 @@ func TestSwitchLearnStationMoveAndUnicast(t *testing.T) {
 	}
 
 	// Static entries are never overwritten, nor counted.
-	idx := a.freeL2Slot()
-	a.putL2(idx, EncodeL2Unicast(macD, 1, 5, true, 7))
+	staticD := EncodeL2Unicast(macD, 1, 5, true, 7)
+	idx := a.freeL2SlotFor(staticD[0], staticD[1])
+	a.putL2(idx, staticD)
 	sw.Ingress(6, eth(bcast, macD, -1, 0x0806))
-	if a.L2Table[idx] != EncodeL2Unicast(macD, 1, 5, true, 7) {
+	if a.L2Table[idx] != staticD {
 		t.Fatalf("static entry rewritten: %08X", a.L2Table[idx])
 	}
 	if got := egressMask(sw.Ingress(2, eth(macD, macB, -1, 0x0800))); got != 0x020 {
@@ -409,7 +411,8 @@ func TestSwitchSTP(t *testing.T) {
 		if got := egressMask(sw.Ingress(2, eth(bcast, macB, -1, 0x0806))); got != 0x3F9 {
 			t.Fatalf("state %d: flood = 0x%03X, want 0x3F9 (no blocked port)", st, got)
 		}
-		a.putL2(a.freeL2Slot(), EncodeL2Unicast(macD, 1, 1, true, 7))
+		staticD := EncodeL2Unicast(macD, 1, 1, true, 7)
+		a.putL2(a.freeL2SlotFor(staticD[0], staticD[1]), staticD)
 		if out := sw.Ingress(2, eth(macD, macB, -1, 0x0800)); out != nil {
 			t.Fatalf("state %d: unicast egressed a blocked port: %v", st, out)
 		}
@@ -606,7 +609,7 @@ func TestSwitchAging(t *testing.T) {
 	sw.Ingress(1, eth(bcast, macA, -1, 0x0806))
 	sw.Ingress(2, eth(bcast, macB, -1, 0x0806))
 	static := EncodeL2Unicast(macD, 1, 3, true, 0)
-	sIdx := a.freeL2Slot()
+	sIdx := a.freeL2SlotFor(static[0], static[1])
 	a.putL2(sIdx, static)
 	age := func(mac [6]byte) uint32 {
 		i, _ := lookup(a, mac, 1)
@@ -782,11 +785,14 @@ func TestSwitchMulticastEntries(t *testing.T) {
 	if got := egressMask(sw.Ingress(1, data)); got != 0x20C {
 		t.Fatalf("L2MC hit = 0x%03X, want 0x20C (entry mask within VLAN 1)", got)
 	}
-	if out := readL2(a, 3, 0); out&(1<<12) != 0 && out&0xFFF == idx {
+	if out := readL2(a, 3, idx); out&(1<<12) != 0 && out&0xFFF == idx {
 		t.Fatalf("NEXT_L2UC returned multicast entry %d", idx)
 	}
-	if out := readL2(a, 2, 0); out&(1<<12) == 0 || out&0xFFF != idx {
+	if out := readL2(a, 2, idx); out&(1<<12) == 0 || out&0xFFF != idx {
 		t.Fatalf("NEXT_ADDRESS = 0x%08X, want the L2MC entry at %d", out, idx)
+	}
+	if out := readL2(a, 4, 0); out&(1<<12) == 0 || out&0xFFF != idx {
+		t.Fatalf("NEXT_L2MC = 0x%08X, want the L2MC entry at %d", out, idx)
 	}
 	checkL2Counters(t, a)
 
@@ -1071,9 +1077,10 @@ func TestUnsupportedReporting(t *testing.T) {
 	a.SetPortAttached(0, true)
 	a.SetPortAttached(1, true)
 
-	// Negative checks: modeled tables, LACP rule 58, and disabled/init-cleared ACL rules must not trigger unsupported.
+	// Negative checks: modeled tables, LACP rule 58, BPDU rule 60, and disabled/init-cleared ACL rules must not trigger unsupported.
 	a.WriteReg(RegTblCtrl, (1<<16)|(0x03<<8)|0x01)
 	a.WriteReg(RegACLActCtrl+4*aclRuleLACP, 0x24)
+	a.WriteReg(RegACLActCtrl+4*aclRuleBPDU, 0x24)
 	a.WriteReg(RegACLActCtrl+4*7, 0)
 	a.WriteReg(RegACLActCtrl+4*7, 0xFF)
 	if tracker.Len() != 0 {
@@ -1144,11 +1151,55 @@ func TestSwitchTrapTargetAndReasons(t *testing.T) {
 		t.Fatalf("ext CPU frame missing 0x8899 tag/reason: % X", out[0].Frame[:20])
 	}
 
-	// ACL rule 58 LACP always traps to internal CPU port 9 with TrapReasonACL.
-	out = sw.Ingress(1, eth(rma(0x02), macA, -1, 0x8809, 0x01))
-	if len(out) != 1 || out[0].Port != CPUPort || out[0].Reason != TrapReasonACL {
-		t.Fatalf("ACL LACP trap = %+v, want Port=9 Reason=0x%02X", out, TrapReasonACL)
+	// ACL rule 58 LACP always traps to internal CPU port 9 with TrapReasonACL when active (0x20/0x24),
+	// and rejects NOT/reserved/unrelated action masks.
+	lacp := eth(rma(0x02), macA, -1, 0x8809, 0x01)
+	for _, v := range []uint32{0x20, 0x24} {
+		a.Regs[RegACLActCtrl+4*aclRuleLACP] = v
+		out = sw.Ingress(1, lacp)
+		if len(out) != 1 || out[0].Port != CPUPort || out[0].Reason != TrapReasonACL {
+			t.Fatalf("ACL LACP 0x%X trap = %+v, want Port=9 Reason=0x%02X", v, out, TrapReasonACL)
+		}
 	}
+	for _, v := range []uint32{0xFF, 0x124, 0x1FF, 0x34, 0xFFFF0024} {
+		a.Regs[RegACLActCtrl+4*aclRuleLACP] = v
+		out = sw.Ingress(1, lacp)
+		if len(out) == 1 && out[0].Port == CPUPort && out[0].Reason == TrapReasonACL {
+			t.Fatalf("ACL LACP 0x%X unexpectedly trapped as ACL: %+v", v, out)
+		}
+	}
+	a.Regs[RegACLActCtrl+4*aclRuleLACP] = 0x24
+
+	// ACL rule 60 BPDU: rejects 0xFF, NOT (bit 8), reserved bits, and unrelated action bits when 0x6724=0xF,
+	// whereas 0x20/0x24 traps BPDUs to internal CPU port 9 with TrapReasonACL on both forwarding and STP-blocked ports.
+	a.Regs[RegExtCPUCtrl] = regmap.RTL837xExtCPUDefault
+	for _, v := range []uint32{0xFF, 0x124, 0x1FF, 0x34, 0xFFFF0024} {
+		a.Regs[RegACLActCtrl+4*aclRuleBPDU] = v
+		if out = sw.Ingress(1, bpdu); out != nil {
+			t.Fatalf("ACL BPDU 0x%X on forwarding port did not drop: %+v", v, out)
+		}
+		a.Regs[RegMSTPState] &^= 3 << 2 // port 1 disabled
+		if out = sw.Ingress(1, bpdu); out != nil {
+			t.Fatalf("ACL BPDU 0x%X on blocked port did not drop: %+v", v, out)
+		}
+		a.Regs[RegMSTPState] |= 3 << 2
+	}
+
+	for _, v := range []uint32{0x20, 0x24} {
+		a.Regs[RegACLActCtrl+4*aclRuleBPDU] = v
+		out = sw.Ingress(1, bpdu)
+		if len(out) != 1 || out[0].Port != CPUPort || out[0].Reason != TrapReasonACL {
+			t.Fatalf("ACL BPDU 0x%X forwarding trap = %+v, want Port=9 Reason=0x%02X", v, out, TrapReasonACL)
+		}
+		a.Regs[RegMSTPState] &^= 3 << 2 // port 1 disabled
+		out = sw.Ingress(1, bpdu)
+		if len(out) != 1 || out[0].Port != CPUPort || out[0].Reason != TrapReasonACL {
+			t.Fatalf("ACL BPDU 0x%X blocked trap = %+v, want Port=9 Reason=0x%02X", v, out, TrapReasonACL)
+		}
+		a.Regs[RegMSTPState] |= 3 << 2
+	}
+	a.Regs[RegACLActCtrl+4*aclRuleBPDU] = 0
+	a.Regs[RegExtCPUCtrl] = 5
 
 	// 0x50BC IGMP_TRAP_CTRL controls internal/external CPU routing with TrapReasonIGMP.
 	a.Regs[RegIGMPPortCtrl+4*1] = 0x2A
@@ -1161,5 +1212,440 @@ func TestSwitchTrapTargetAndReasons(t *testing.T) {
 	a.Regs[RegIGMPTrapCtrl] = 0
 	if out := sw.Ingress(1, report); out != nil {
 		t.Fatalf("IGMP with CPU_PMSK=0 should drop, got %+v", out)
+	}
+}
+
+func TestL2HardwareHashAndBucketCollisions(t *testing.T) {
+	// Verify all 8 silicon-measured hardware bucket placements (Horaco RTL8372 probe).
+	for _, tc := range []struct {
+		name string
+		keyA uint32
+		keyB uint32
+		want int
+	}{
+		{"IVL UC 1", 0xDEADBEEF, (1 << 29) | (0x123 << 16) | 0x0211, 0xD9C >> 2},
+		{"IVL UC 2", 0xCAFEBABE, (1 << 29) | (0xFFF << 16) | 0x5254, 0x104 >> 2},
+		{"IVL UC 3", 0x00000055, (1 << 29) | (0x001 << 16) | 0x0200, 0x55C >> 2},
+		{"SVL UC 1", 0x12345678, (0xAB5 << 16) | 0x02AA, 0x794 >> 2},
+		{"L2MC IVL", 0x5E010203, (1 << 29) | (0x005 << 16) | 0x0100, 0xA88 >> 2},
+		{"L2MC SVL", 0x5E010203, (0x037 << 16) | 0x0100, 0x288 >> 2},
+		{"L3MC 1", 0xC0A8010A, (1 << 28) | 0x0F010203, 0x734 >> 2},
+		{"L3MC 2", 0x00000000, (1 << 28) | 0x0E0000FB, 0x1B0 >> 2},
+	} {
+		if got := L2HashBucket(tc.keyA, tc.keyB); got != tc.want {
+			t.Fatalf("%s: L2HashBucket(0x%08X, 0x%08X) = 0x%03X, want 0x%03X", tc.name, tc.keyA, tc.keyB, got, tc.want)
+		}
+	}
+
+	// 4-way SRAM bucket collision fills ways 0..3, then spills into 64-slot CAM (4096..4159).
+	sw, a := newVendorSwitch(t, chip8373)
+	collMAC := func(n int) [6]byte {
+		v := uint32(1) ^ uint32(n) ^ (uint32(n) << 10)
+		return [6]byte{0x02, 0x00, byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}
+	}
+	collRec := func(n int) [3]uint32 {
+		return EncodeL2Unicast(collMAC(n), 1, uint8(1+(n%5)), false, 7)
+	}
+	base := uint32(L2HashBucket(collRec(0)[0], collRec(0)[1]) * l2Ways)
+	for way := range l2Ways {
+		idx := writeL2(t, a, 0, collRec(way))
+		if idx != base+uint32(way) {
+			t.Fatalf("collision way %d landed at 0x%03X, want 0x%03X", way, idx, base+uint32(way))
+		}
+	}
+	// 5th and 6th colliding entries spill to CAM slots 4096 (0x3000) and 4097 (0x3001).
+	for i := range 2 {
+		idx := writeL2(t, a, 0, collRec(4+i))
+		wantReg := uint32(0x3000 | i)
+		if idx != uint32(l2SRAMSize+i) || a.Regs[RegTblData0] != wantReg {
+			t.Fatalf("CAM spill %d: idx=%d RegTblData0=0x%08X, want idx=%d RegTblData0=0x%08X",
+				i, idx, a.Regs[RegTblData0], l2SRAMSize+i, wantReg)
+		}
+	}
+	// Direct read method 1: populated CAM 4096 -> 0x7000 with data, empty CAM 4098 -> 0x6002.
+	if out := readL2(a, 1, l2SRAMSize); out != 0x7000 || a.Regs[RegL2DataOutA] != collRec(4)[0] {
+		t.Fatalf("method 1 populated CAM 4096 = 0x%08X outA=0x%08X, want 0x7000 outA=0x%08X",
+			out, a.Regs[RegL2DataOutA], collRec(4)[0])
+	}
+	if out := readL2(a, 1, l2SRAMSize+2); out != 0x6002 {
+		t.Fatalf("method 1 empty CAM 4098 = 0x%08X, want 0x6002", out)
+	}
+	// Method 0 MAC read finds CAM entry 4096 with TBL_TYPE=1 (0x3000).
+	c4 := collRec(4)
+	a.Regs[RegTblDataInA], a.Regs[RegTblDataInB] = c4[0], c4[1]
+	if out := readL2(a, 0, 0); out != 0x3000 || a.Regs[RegL2DataOutA] != c4[0] {
+		t.Fatalf("method 0 CAM 4096 = 0x%08X outA=0x%08X, want 0x3000 outA=0x%08X",
+			out, a.Regs[RegL2DataOutA], c4[0])
+	}
+	// Method 2 NEXT_ADDRESS walks from SRAM into CAM (0xB000, 0xB001) and wraps back to SRAM.
+	if out := readL2(a, 2, l2SRAMSize); out != 0xB000 {
+		t.Fatalf("method 2 at CAM 4096 = 0x%08X, want 0xB000", out)
+	}
+	if out := readL2(a, 2, l2SRAMSize+1); out != 0xB001 {
+		t.Fatalf("method 2 at CAM 4097 = 0x%08X, want 0xB001", out)
+	}
+	if out := readL2(a, 2, l2SRAMSize+2); out&(1<<12) == 0 || out&0x0FFF != base {
+		t.Fatalf("method 2 wrap from CAM 4098 = 0x%08X, want SRAM base 0x%03X", out, base)
+	}
+
+	// Fill remaining CAM slots (6..67); the 69th colliding entry must fail with ACT_STS=0.
+	a.Regs[RegTblData0] = 0
+	for n := 6; n < l2Ways+l2CAMSize; n++ {
+		idx := writeL2(t, a, 0, collRec(n))
+		if idx != uint32(l2SRAMSize+n-l2Ways) {
+			t.Fatalf("CAM fill %d landed at %d, want %d", n, idx, l2SRAMSize+n-l2Ways)
+		}
+	}
+	fullRec := collRec(l2Ways + l2CAMSize)
+	a.Regs[RegTblDataInA], a.Regs[RegTblDataInB], a.Regs[RegTblDataInC] = fullRec[0], fullRec[1], fullRec[2]
+	a.WriteReg(RegTblCtrl, tblCmd(0, 0x04, true))
+	if a.Regs[RegTblData0]&(1<<12) != 0 {
+		t.Fatalf("write after 4 SRAM + 64 CAM full unexpectedly succeeded: 0x%08X", a.Regs[RegTblData0])
+	}
+	// Frame ingress when SRAM bucket + all 64 CAM slots are full honors RegL2PortLimitAct (0 = drop, 1 = forward).
+	macFull := collMAC(l2Ways + l2CAMSize)
+	a.Regs[RegL2PortLimitAct] = 0
+	if out := sw.Ingress(5, eth(bcast, macFull, -1, 0x0806)); out != nil {
+		t.Fatalf("bucket+CAM full with act=0 forwarded: %+v", out)
+	}
+	a.Regs[RegL2PortLimitAct] = 1
+	if out := sw.Ingress(5, eth(bcast, macFull, -1, 0x0806)); out == nil {
+		t.Fatal("bucket+CAM full with act=1 dropped")
+	}
+
+	// ENTRY_CLR (bit 18) clears CAM slot 4096 (0x43000) and SRAM way 1, allowing reclamation in order.
+	a.Regs[RegTblData0] = regmap.RTL837xTblData0EntryClrBit
+	a.WriteReg(RegTblCtrl, tblCmd(l2SRAMSize, 0x04, true))
+	if a.Regs[RegTblData0] != regmap.RTL837xTblData0EntryClrBit|0x3000 {
+		t.Fatalf("CAM ENTRY_CLR RegTblData0 = 0x%08X, want 0x%08X",
+			a.Regs[RegTblData0], regmap.RTL837xTblData0EntryClrBit|0x3000)
+	}
+	a.WriteReg(RegTblCtrl, tblCmd(base+1, 0x04, true))
+	if a.Regs[RegTblData0]&(1<<12) == 0 || a.Regs[RegTblData0]&0xFFF != base+1 {
+		t.Fatalf("SRAM ENTRY_CLR failed: RegTblData0=0x%08X", a.Regs[RegTblData0])
+	}
+	if a.isL2EntryValid(int(base + 1)) {
+		t.Fatal("ENTRY_CLR did not invalidate SRAM slot")
+	}
+	a.Regs[RegTblData0] = 0
+	if idx := writeL2(t, a, 0, collRec(4)); idx != base+1 {
+		t.Fatalf("reclaim after SRAM+CAM ENTRY_CLR landed at 0x%04X, want SRAM 0x%04X", idx, base+1)
+	}
+	if idx := writeL2(t, a, 0, fullRec); idx != l2SRAMSize {
+		t.Fatalf("reclaim into freed CAM slot landed at 0x%04X, want CAM 0x%04X", idx, l2SRAMSize)
+	}
+
+	// Verify LUT read methods 4..7 alongside 2..3.
+	l2mc := [3]uint32{0x5E010203, (1 << 30) | (1 << 29) | (1 << 16) | 0x0100, 0}
+	l3mc := [3]uint32{0x0A000001, (1 << 30) | (1 << 28) | 0x0F010203, 0}
+	l2mcIdx := writeL2(t, a, 0, l2mc)
+	l3mcIdx := writeL2(t, a, 0, l3mc)
+
+	if out := readL2(a, 4, 0); out&(1<<12) == 0 || out&0xFFF != l2mcIdx {
+		t.Fatalf("method 4 (NEXT_L2MC) = 0x%08X, want hit at %d", out, l2mcIdx)
+	}
+	if out := readL2(a, 5, 0); out&(1<<12) == 0 || out&0xFFF != l3mcIdx {
+		t.Fatalf("method 5 (NEXT_L3MC) = 0x%08X, want hit at %d", out, l3mcIdx)
+	}
+	loMC, hiMC := min(l2mcIdx, l3mcIdx), max(l2mcIdx, l3mcIdx)
+	if out := readL2(a, 6, 0); out&(1<<12) == 0 || out&0xFFF != loMC {
+		t.Fatalf("method 6 (NEXT_L2L3MC) first = 0x%08X, want hit at %d", out, loMC)
+	}
+	if out := readL2(a, 6, loMC+1); out&(1<<12) == 0 || out&0xFFF != hiMC {
+		t.Fatalf("method 6 (NEXT_L2L3MC) second = 0x%08X, want hit at %d", out, hiMC)
+	}
+	// Method 7 (NEXT_L2UCSPA) filters by PORT_NUM in RegTblData0[22:19].
+	a.Regs[RegTblData0] = (7 << 14) | (3 << regmap.RTL837xTblData0PortNumShift)
+	a.WriteReg(RegTblCtrl, tblCmd(0, 0x04, false))
+	if out := a.Regs[RegTblData0]; out&(1<<12) == 0 || out&0xFFF != base+2 {
+		t.Fatalf("method 7 (SPA=3) = 0x%08X, want hit at %d", out, base+2)
+	}
+	a.Regs[RegTblData0] = (7 << 14) | (6 << regmap.RTL837xTblData0PortNumShift)
+	a.WriteReg(RegTblCtrl, tblCmd(0, 0x04, false))
+	if out := a.Regs[RegTblData0]; out&(1<<12) != 0 {
+		t.Fatalf("method 7 (SPA=6) unexpectedly hit: 0x%08X", out)
+	}
+}
+
+func TestSwitchMaxFrameLengthEnforcement(t *testing.T) {
+	sw, a := newVendorSwitch(t, chip8373)
+	a.WriteReg(RegSMIPortMask, 0xFF)
+	a.SetPortAttached(1, true)
+	a.SetPortAttached(2, true)
+
+	// Port 1 at 2.5G (Giga bits [27:14] = 100, FE bits [13:0] = 70, TAG_INC bit 28 = 0).
+	a.Regs[RegMACL2PortMaxLen+(1<<8)] = (100 << 14) | 70
+	passUntagged := make([]byte, 96) // 96 + 4 FCS = 100
+	copy(passUntagged[0:6], bcast[:])
+	copy(passUntagged[6:12], macA[:])
+	binary.BigEndian.PutUint16(passUntagged[12:14], 0x0800)
+	if out := sw.Ingress(1, passUntagged); len(out) == 0 {
+		t.Fatal("exact 100B wire-length untagged frame dropped")
+	}
+
+	dropUntagged := make([]byte, 97) // 97 + 4 FCS = 101 > 100
+	copy(dropUntagged, passUntagged)
+	if out := sw.Ingress(1, dropUntagged); out != nil {
+		t.Fatalf("101B wire-length untagged frame forwarded: %+v", out)
+	}
+	if a.MIB[1][MIBRxGoodCnt] != 1 {
+		t.Fatalf("oversize frame incremented MIBRxGoodCnt = %d, want 1", a.MIB[1][MIBRxGoodCnt])
+	}
+	if got := uint32(a.MIB[1][MIBOutDiscards]); got != 1 {
+		t.Fatalf("oversize frame CountInDiscard = %d, want 1", got)
+	}
+
+	// TAG_INC=0 excludes 4-byte 802.1Q tag (100B raw + 4 FCS - 4 tag = 100 <= 100 passes); TAG_INC=1 drops (104 > 100).
+	passTagged := make([]byte, 100)
+	copy(passTagged[0:6], bcast[:])
+	copy(passTagged[6:12], macA[:])
+	binary.BigEndian.PutUint16(passTagged[12:14], 0x8100)
+	binary.BigEndian.PutUint16(passTagged[14:16], 0x0001)
+	binary.BigEndian.PutUint16(passTagged[16:18], 0x0800)
+	if out := sw.Ingress(1, passTagged); len(out) == 0 {
+		t.Fatal("104B wire-length tagged frame dropped with TAG_INC=0")
+	}
+	a.Regs[RegMACL2PortMaxLen+(1<<8)] |= regmap.RTL837xMACL2PortMaxLenTagIncBit
+	if out := sw.Ingress(1, passTagged); out != nil {
+		t.Fatalf("104B wire-length tagged frame forwarded with TAG_INC=1: %+v", out)
+	}
+
+	// Dropping port 1 speed to 100M switches check to FE bits [13:0] (70B).
+	a.SetPortPeerSpeed(1, Speed100M)
+	if out := sw.Ingress(1, passUntagged); out != nil {
+		t.Fatalf("100B frame forwarded on 100M port with 70B FE limit: %+v", out)
+	}
+	passFE := make([]byte, 66) // 66 + 4 FCS = 70
+	copy(passFE, passUntagged[:66])
+	if out := sw.Ingress(1, passFE); len(out) == 0 {
+		t.Fatal("70B wire-length frame dropped on 100M port with 70B FE limit")
+	}
+
+	// CPU port max length enforcement via 0x1B50.
+	a.Regs[RegMACL2PortMaxLen+(CPUPort<<8)] = (80 << 14) | 80
+	if out := sw.CPUTX(passUntagged, CPUTag{}, false); out != nil {
+		t.Fatalf("oversize CPUTX forwarded past 0x1B50 limit: %+v", out)
+	}
+	if got := uint32(a.MIB[CPUPort][MIBOutDiscards]); got != 1 {
+		t.Fatalf("CPU oversize CountInDiscard = %d, want 1", got)
+	}
+}
+
+func TestSwitchMSTPAll16Instances(t *testing.T) {
+	sw, a := newVendorSwitch(t, chip8373)
+	for p := range uint8(CPUPort) {
+		a.SetPortAttached(p, true)
+	}
+	allMbr := uint32(0x3FF)
+	a.VLANTable[10] = (3 << 20) | allMbr  // MSTI 3
+	a.VLANTable[20] = (15 << 20) | allMbr // MSTI 15
+	a.Regs[RegMSTPState+4*3] &^= 3 << 2   // port 1 Disabled on MSTI 3
+	a.Regs[RegMSTPState+4*3] |= 1 << 2    // port 1 Blocking on MSTI 3
+	a.Regs[RegMSTPState+4*15] &^= 3 << 2  // port 1 Disabled on MSTI 15
+	a.Regs[RegMSTPState+4*15] |= 2 << 2   // port 1 Learning on MSTI 15
+
+	// Port 1 forwards on VLAN 1 (MSTI 0), blocks VLAN 10 (MSTI 3), and learns-only on VLAN 20 (MSTI 15).
+	if out := sw.Ingress(1, eth(bcast, macA, 1, 0x0806)); len(out) == 0 {
+		t.Fatal("port 1 blocked on MSTI 0")
+	}
+	if out := sw.Ingress(1, eth(bcast, macB, 10, 0x0806)); out != nil {
+		t.Fatalf("port 1 forwarded on Blocking MSTI 3: %+v", out)
+	}
+	if i, _ := lookup(a, macB, 10); i >= 0 {
+		t.Fatal("Blocking MSTI 3 learned macB")
+	}
+	if out := sw.Ingress(1, eth(bcast, macC, 20, 0x0806)); out != nil {
+		t.Fatalf("port 1 forwarded on Learning MSTI 15: %+v", out)
+	}
+	if _, p := lookup(a, macC, 20); p != 1 {
+		t.Fatalf("Learning MSTI 15 did not learn macC (got port %d)", p)
+	}
+
+	// BPDU bypasses Blocking MSTI 3; CPUTX ALLOW=1 honors MSTI 3 while ALLOW=0 bypasses it.
+	if out := sw.Ingress(1, eth(rma(0x00), macB, 10, 0x0026, 0x42, 0x42, 0x03)); egressMask(out) != cpuMask {
+		t.Fatalf("BPDU on Blocking MSTI 3 = %+v, want CPU trap", out)
+	}
+	if out := sw.CPUTX(eth(bcast, macSw, 10, 0x0806), CPUTag{Allow: true, PortMask: 1 << 1}, true); out != nil {
+		t.Fatalf("CPUTX ALLOW=1 leaked into Blocking MSTI 3: %+v", out)
+	}
+	if out := sw.CPUTX(eth(bcast, macSw, 10, 0x0806), CPUTag{Allow: false, PortMask: 1 << 1}, true); egressMask(out) != 1<<1 {
+		t.Fatalf("CPUTX ALLOW=0 failed to bypass Blocking MSTI 3: %+v", out)
+	}
+}
+
+func TestSwitchEgressTagModes(t *testing.T) {
+	sw, a := newVendorSwitch(t, chip8373)
+	a.VLANTable[5] = 1<<25 | (1 << 10) | 0x3FF // port 0 untagged, ports 1..4 tagged in VLAN 5
+	a.Regs[RegVLANPortPVID] = 0x005005         // ports 0 & 1 PVID 5
+	// Port 1 = Original (0), Port 2 = KeepFormat (1), Port 3 = Priority (2), Port 4 = RealKeepFormat (3).
+	a.Regs[RegVLANPortEgrTag] = (uint32(EgressTagKeepFormat) << 4) |
+		(uint32(EgressTagPriority) << 6) |
+		(uint32(EgressTagRealKeepFormat) << 8)
+
+	// 1. Untagged ingress on port 0 -> Original tagged VID 5, KeepFormat untagged, Priority VID 0, RealKeep untagged.
+	untaggedIn := eth(bcast, macA, -1, 0x0800, 0x11)
+	out := sw.Ingress(0, untaggedIn)
+	if got := tagOf(egressTo(t, out, 1).Frame); got != 5 {
+		t.Fatalf("untagged -> Original port 1 TCI = %d, want 5", got)
+	}
+	if got := tagOf(egressTo(t, out, 2).Frame); got != -1 {
+		t.Fatalf("untagged -> KeepFormat port 2 TCI = %d, want untagged", got)
+	}
+	if got := tagOf(egressTo(t, out, 3).Frame); got != 0 {
+		t.Fatalf("untagged -> Priority port 3 TCI = %d, want 0", got)
+	}
+	if got := egressTo(t, out, 4).Frame; !bytes.Equal(got, untaggedIn) {
+		t.Fatalf("untagged -> RealKeep port 4 altered frame")
+	}
+
+	// 2. Tagged ingress (PCP=5, VID=5 -> TCI 0xA005) on port 1 -> KeepFormat keeps VID 5 + PCP, Priority keeps PCP with VID 0.
+	taggedIn := eth(bcast, macB, 0xA005, 0x0800, 0x22)
+	out = sw.Ingress(1, taggedIn)
+	if got := tagOf(egressTo(t, out, 0).Frame); got != -1 {
+		t.Fatalf("tagged -> Original untagged port 0 TCI = %d, want untagged", got)
+	}
+	if got := tagOf(egressTo(t, out, 2).Frame); got != 0xA005 {
+		t.Fatalf("tagged -> KeepFormat port 2 TCI = 0x%04X, want 0xA005", got)
+	}
+	if got := tagOf(egressTo(t, out, 3).Frame); got != 0xA000 {
+		t.Fatalf("tagged -> Priority port 3 TCI = 0x%04X, want 0xA000", got)
+	}
+	if got := egressTo(t, out, 4).Frame; !bytes.Equal(got, taggedIn) {
+		t.Fatalf("tagged -> RealKeep port 4 altered frame")
+	}
+
+	// 3. Priority-tagged ingress (PCP=3, VID=0 -> TCI 0x6000) classifies to PVID 5 with VID0_TYPE=0.
+	prioIn := eth(bcast, macC, 0x6000, 0x0800, 0x33)
+	out = sw.Ingress(0, prioIn)
+	if got := tagOf(egressTo(t, out, 1).Frame); got != 0x6005 {
+		t.Fatalf("prio -> Original port 1 TCI = 0x%04X, want 0x6005", got)
+	}
+	if got := tagOf(egressTo(t, out, 2).Frame); got != 0x6005 {
+		t.Fatalf("prio -> KeepFormat port 2 TCI = 0x%04X, want 0x6005", got)
+	}
+	if got := tagOf(egressTo(t, out, 3).Frame); got != 0x6000 {
+		t.Fatalf("prio -> Priority port 3 TCI = 0x%04X, want 0x6000", got)
+	}
+	if got := egressTo(t, out, 4).Frame; !bytes.Equal(got, prioIn) {
+		t.Fatalf("prio -> RealKeep port 4 altered frame")
+	}
+
+	// 4. CPUTX KEEP overrides Priority mode on port 3.
+	if got := sw.CPUTX(taggedIn, CPUTag{Flags: cpuTagKeep, PortMask: 1 << 3}, true); !bytes.Equal(got[0].Frame, taggedIn) {
+		t.Fatalf("CPUTX KEEP did not override Priority mode: %X", got[0].Frame)
+	}
+}
+
+func TestSwitchRLDPTXPortMask(t *testing.T) {
+	sw, a := newVendorSwitch(t, chip8373)
+	for p := range uint8(CPUPort) {
+		a.SetPortAttached(p, true)
+	}
+	sw.MAC = macSw
+	enableRLDP(a)
+
+	if a.Regs[RegRLDPTXPortMask] != 0x03FF {
+		t.Fatalf("default RegRLDPTXPortMask = 0x%08X, want 0x03FF", a.Regs[RegRLDPTXPortMask])
+	}
+	a.Regs[RegRLDPTXPortMask] = (1 << 1) | (1 << 3)
+	if got := egressMask(sw.RLDPTick()); got != (1<<1)|(1<<3) {
+		t.Fatalf("masked RLDP probes = 0x%03X, want 0x00A", got)
+	}
+
+	a.Regs[RegRLDPTXPortMask] = 0
+	if out := sw.RLDPTick(); out != nil {
+		t.Fatalf("RLDP_TX_PMSK=0 emitted probes: %+v", out)
+	}
+}
+
+func TestSwitchLinkDownAgeout(t *testing.T) {
+	sw, a := newVendorSwitch(t, chip8373)
+	a.WriteReg(RegSMIPortMask, 0xFF)
+	a.SetPortAttached(1, true)
+	a.SetPortAttached(2, true)
+	// Seed stale RegL2FlushMode to prove link-down ageout does not depend on 0x53DC/0x53E0.
+	a.Regs[RegL2FlushMode] = 0x05 // mode=ByPortVID, IncludeStatic=true
+	a.Regs[RegL2FlushXID] = 999
+
+	sw.Ingress(1, eth(bcast, macA, -1, 0x0806))
+	staticD := EncodeL2Unicast(macD, 1, 1, true, 7)
+	a.putL2(a.freeL2SlotFor(staticD[0], staticD[1]), staticD)
+
+	// Default LINKDOWN_AGEOUT (bit 4 == 0) flushes dynamic entries on detach, keeping static entries.
+	a.SetPortAttached(1, false)
+	if i, _ := lookup(a, macA, 1); i >= 0 {
+		t.Fatalf("dynamic macA survived detach with LINKDOWN_AGEOUT=0 (slot %d)", i)
+	}
+	if i, _ := lookup(a, macD, 1); i < 0 {
+		t.Fatal("static macD flushed on detach")
+	}
+
+	// PHY admin-disable also triggers link-down flush when bit 4 == 0.
+	a.SetPortAttached(1, true)
+	sw.Ingress(1, eth(bcast, macA, -1, 0x0806))
+	a.writePHY(1, 31, 0xA610, 0x2858)
+	if i, _ := lookup(a, macA, 1); i >= 0 {
+		t.Fatalf("dynamic macA survived PHY power-down with LINKDOWN_AGEOUT=0 (slot %d)", i)
+	}
+	a.writePHY(1, 31, 0xA610, 0x2058)
+
+	// Bit 4 == 1 disables link-down flush.
+	a.Regs[RegL2Ctrl] |= regmap.RTL837xL2CtrlLinkDownAgeoutDisBit
+	sw.Ingress(1, eth(bcast, macA, -1, 0x0806))
+	a.SetPortAttached(1, false)
+	if i, _ := lookup(a, macA, 1); i < 0 {
+		t.Fatal("dynamic macA flushed despite RegL2Ctrl bit 4 = 1")
+	}
+
+	// LAG link-down behavior: keep dynamic entries while sibling member is up; flush on last member down.
+	a.Regs[RegL2Ctrl] &^= regmap.RTL837xL2CtrlLinkDownAgeoutDisBit
+	a.SetPortAttached(1, true)
+	a.Regs[RegTrkMbrCtrl] = (1 << 1) | (1 << 2)
+	sw.Ingress(1, eth(bcast, macB, -1, 0x0806))
+	a.SetPortAttached(1, false)
+	if i, _ := lookup(a, macB, 1); i < 0 {
+		t.Fatal("LAG dynamic macB flushed while sibling port 2 remained up")
+	}
+	a.SetPortAttached(2, false)
+	if i, _ := lookup(a, macB, 1); i >= 0 {
+		t.Fatal("LAG dynamic macB survived after last LAG member went down")
+	}
+}
+
+func TestSwitchVID0Type(t *testing.T) {
+	sw, a := newVendorSwitch(t, chip8373)
+	a.VLANTable[0] = (1 << 25) | (1 << 1) | (1 << 2) | (1 << 9)
+	a.Regs[RegVLANPortPVID] = 0x005005
+	a.VLANTable[5] = (1 << 25) | (1 << 1) | (1 << 2) | (1 << 9)
+
+	prio := eth(bcast, macA, 0xA000, 0x0806)
+	// VID0_TYPE=0: priority-tagged behaves as untagged (PVID=5, taggedVID=false).
+	a.Regs[RegVLANPortAFT] = uint32(fabric.AcceptTaggedOnly) << 2
+	if out := sw.Ingress(1, prio); out != nil {
+		t.Fatalf("VID0_TYPE=0 TaggedOnly accepted priority-tagged frame: %+v", out)
+	}
+	a.Regs[RegVLANPortAFT] = uint32(fabric.AcceptUntaggedOnly) << 2
+	if out := sw.Ingress(1, prio); len(out) == 0 {
+		t.Fatal("VID0_TYPE=0 UntaggedOnly dropped priority-tagged frame")
+	}
+	if _, p := lookup(a, macA, 5); p != 1 {
+		t.Fatalf("VID0_TYPE=0 did not learn under PVID 5 (port %d)", p)
+	}
+
+	// VID0_TYPE=1: priority-tagged behaves as tagged VID 0 (taggedVID=true).
+	a.Regs[RegVLANCtrl] |= regmap.RTL837xVLANCtrlVID0TypeBit
+	if out := sw.Ingress(1, prio); out != nil {
+		t.Fatalf("VID0_TYPE=1 UntaggedOnly accepted priority-tagged frame: %+v", out)
+	}
+	a.Regs[RegVLANPortAFT] = uint32(fabric.AcceptTaggedOnly) << 2
+	out := sw.Ingress(1, prio)
+	if len(out) == 0 {
+		t.Fatal("VID0_TYPE=1 TaggedOnly dropped priority-tagged frame")
+	}
+	if got := tagOf(egressTo(t, out, 2).Frame); got != 0xA000 {
+		t.Fatalf("VID0_TYPE=1 tagged egress TCI = 0x%04X, want 0xA000", got)
+	}
+	if _, p := lookup(a, macA, 0); p != 1 {
+		t.Fatalf("VID0_TYPE=1 did not learn under VID 0 (port %d)", p)
 	}
 }

@@ -24,6 +24,7 @@ const (
 	RTL837xStatVLow           uint16 = 0x0F68
 	RTL837xRLDPCtrl           uint16 = 0x106C
 	RTL837xRLDPTimeCtrl       uint16 = 0x1074
+	RTL837xRLDPTXPortMask     uint16 = 0x1078
 	RTL837xRandNum0           uint16 = 0x107C
 	RTL837xRandNum1           uint16 = 0x1080
 	RTL837xRLDPMagic0         uint16 = 0x1084
@@ -84,6 +85,7 @@ const (
 	RTL837xLinksPause         uint16 = 0x63FC
 	RTL837xCPUTagCtrl         uint16 = 0x6720
 	RTL837xExtCPUCtrl         uint16 = 0x6724
+	RTL837xVLANPortEgrTag     uint16 = 0x6738
 	RTL837xNICBuffSizeCtrl    uint16 = 0x7844
 	RTL837xNICRXBuffCtrl      uint16 = 0x7848
 	RTL837xNICRXCmd           uint16 = 0x784C
@@ -154,4 +156,26 @@ const (
 	RTL837xNICRXCtrlDefault     uint32 = 0x0000201E
 	RTL837xNICTXCtrlEnBit       uint32 = 1 << 0
 	RTL837xNICTXCtrlLoopbackBit uint32 = 1 << 1
+
+	// RLDP, max frame length, VLAN, MSTP, L2, and LUT table control bits
+	RTL837xRLDPTXPortMaskDefault      uint32 = 0x03FF
+	RTL837xMACL2PortMaxLenMask        uint32 = 0x3FFF
+	RTL837xMACL2PortMaxLenGigaShift          = 14
+	RTL837xMACL2PortMaxLenTagIncBit   uint32 = 1 << 28
+	RTL837xMACL2PortMaxLenDefault     uint32 = 0x0FFFFFFF
+	RTL837xVLANCtrlVID0TypeBit        uint32 = 1 << 0
+	RTL837xVLANCtrlVID4095TypeBit     uint32 = 1 << 1
+	RTL837xVLANCtrlCVLANFilterBit     uint32 = 1 << 2
+	RTL837xVLANPortEgrTagModeMask     uint32 = 0x3
+	RTL837xVLANPortEgrTagOriginal     uint8  = 0
+	RTL837xVLANPortEgrTagKeepFormat   uint8  = 1
+	RTL837xVLANPortEgrTagPriority     uint8  = 2
+	RTL837xVLANPortEgrTagRealKeep     uint8  = 3
+	RTL837xVLANPortEgrTagDefault      uint32 = 0x000FFFFF
+	RTL837xMSTPInstanceCount                 = 16
+	RTL837xL2CtrlIPMCBit              uint32 = 1 << 3
+	RTL837xL2CtrlLinkDownAgeoutDisBit uint32 = 1 << 4
+	RTL837xTblData0EntryClrBit        uint32 = 1 << 18
+	RTL837xTblData0PortNumShift              = 19
+	RTL837xTblData0PortNumMask        uint32 = 0x0F
 )

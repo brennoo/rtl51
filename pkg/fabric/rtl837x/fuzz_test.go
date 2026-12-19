@@ -103,7 +103,7 @@ func FuzzSwitchIngressAndCPUTX(f *testing.F) {
 				regIdx := int(ops[i+1])
 				val := binary.LittleEndian.Uint32(ops[i+2 : i+6])
 				i += 6
-				regs := []uint16{RegVLANCtrl, RegVLANPortAFT, RegMSTPState, RegTrkMbrCtrl, RegL2FlushCtrl, RegRLDPCtrl}
+				regs := []uint16{RegVLANCtrl, RegVLANPortAFT, RegMSTPState, RegMSTPState + 4*3, RegTrkMbrCtrl, RegL2FlushCtrl, RegRLDPCtrl, RegRLDPTXPortMask, RegVLANPortEgrTag}
 				a.WriteReg(regs[regIdx%len(regs)], val)
 			}
 			if a.highestL2Idx < 0 || a.highestL2Idx >= len(a.L2Table) {
@@ -133,8 +133,9 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 			RegTblCtrl, RegTblDataInA, RegTblDataInB, RegTblDataInC,
 			RegL2FlushCtrl, RegStatGet, RegStatReset, RegStatPortReset,
 			RegI2CCtrl, RegI2CRegAddr, RegI2CData, RegRLDPCtrl,
-			RegACLActCtrl, RegACLActCtrl + 4*3, RegACLActCtrl + 4*aclRuleLACP,
-			RegVLANPortPVID, RegMSTPState,
+			RegACLActCtrl, RegACLActCtrl + 4*3, RegACLActCtrl + 4*aclRuleLACP, RegACLActCtrl + 4*aclRuleBPDU,
+			RegVLANPortPVID, RegMSTPState, RegMSTPState + 4*3,
+			RegRLDPTXPortMask, RegVLANPortEgrTag,
 			RegIntrLinkSts, RegIntrLinkMask, RegIntrGlbCtrl, RegIntrMiscCtrl,
 			RegClkCtrl, RegReset,
 		}

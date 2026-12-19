@@ -19,6 +19,7 @@ func enableRTL837xNICAndTrap(a *rtl837x.ASIC) {
 	a.Regs[rtl837x.RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
 	a.Regs[rtl837x.RegCPUTagCtrl] = regmap.RTL837xCPUTagIntEnBit
 	a.Regs[rtl837x.RegCPUTagAwareCtrl] = 1 << rtl837x.CPUPort
+	a.Regs[rtl837x.RegVLANPortEgrTag] = 0
 }
 
 func prepareRTL837xVendorL2(f fabric.Fabric) {
@@ -130,6 +131,7 @@ func configureRTL837xVLAN(f fabric.Fabric, vid, mbr, untag uint16) {
 func setRTL837xPortVLAN(f fabric.Fabric, port uint8, pvid uint16, aft fabric.AcceptFrameType, ingressFilter bool) {
 	a := f.(*rtl837x.Fabric).ASIC
 	a.Regs[rtl837x.RegVLANCtrl] |= 1 << 2
+	a.Regs[rtl837x.RegVLANPortEgrTag] &^= regmap.RTL837xVLANPortEgrTagModeMask << (2 * port)
 	pvidReg := rtl837x.RegVLANPortPVID + 4*uint16(port>>1)
 	shift := 12 * (port & 1)
 	a.Regs[pvidReg] = (a.Regs[pvidReg] &^ (0xFFF << shift)) | (uint32(pvid&0xFFF) << shift)
@@ -490,7 +492,10 @@ func TestFabricConformance(t *testing.T) {
 				if err != nil {
 					t.Fatalf("rtl837x.NewFabric: %v", err)
 				}
-				enableRTL837xNICAndTrap(f.(*rtl837x.Fabric).ASIC)
+				a := f.(*rtl837x.Fabric).ASIC
+				enableRTL837xNICAndTrap(a)
+				// Conformance PortAdminDisableAndLinkSpeed verifies dst-admin-disabled without link-down auto-flush.
+				a.Regs[rtl837x.RegL2Ctrl] |= regmap.RTL837xL2CtrlLinkDownAgeoutDisBit
 				return f
 			},
 			PrepareL2:           prepareRTL837xVendorL2,
@@ -528,7 +533,10 @@ func TestFabricConformance(t *testing.T) {
 				if err != nil {
 					t.Fatalf("rtl837x.NewFabric: %v", err)
 				}
-				enableRTL837xNICAndTrap(f.(*rtl837x.Fabric).ASIC)
+				a := f.(*rtl837x.Fabric).ASIC
+				enableRTL837xNICAndTrap(a)
+				// Conformance PortAdminDisableAndLinkSpeed verifies dst-admin-disabled without link-down auto-flush.
+				a.Regs[rtl837x.RegL2Ctrl] |= regmap.RTL837xL2CtrlLinkDownAgeoutDisBit
 				return f
 			},
 			PrepareL2:           prepareRTL837xVendorL2,
