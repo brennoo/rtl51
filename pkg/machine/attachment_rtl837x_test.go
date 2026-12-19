@@ -363,6 +363,51 @@ func TestPcapSinkRecordsPortsAndCPUTag(t *testing.T) {
 	}
 }
 
+func TestPcapSinkHonorsCPUTagControlOnCPURX(t *testing.T) {
+	bcast := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	macA := [6]byte{0x02, 0, 0, 0, 0, 0x0A}
+
+	recordCPURX := func(tagCtrl uint32) []byte {
+		m, f := newAttachMachine(t, chip.IDRTL8373)
+		f.ASIC.Regs[rtl837x.RegCPUTagCtrl] = tagCtrl
+		var buf bytes.Buffer
+		sink, err := soc.NewPcapSink(&buf, nil, m.BoardProfile(), m.NumChipPorts(), m.CPUPort())
+		if err != nil {
+			t.Fatalf("NewPcapSink: %v", err)
+		}
+		m.SetPcap(sink)
+		m.IngressFrame(4, makeTestEth(bcast, macA, 0x0806))
+		m.StepBatch(10)
+		if err := sink.Close(); err != nil {
+			t.Fatalf("sink.Close: %v", err)
+		}
+		raw := buf.Bytes()
+		for off := 0; off+8 <= len(raw); {
+			btype := binary.LittleEndian.Uint32(raw[off : off+4])
+			blen := int(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
+			if btype == 0x00000006 {
+				ifID := binary.LittleEndian.Uint32(raw[off+8 : off+12])
+				if ifID == uint32(m.CPUPort()) {
+					capLen := int(binary.LittleEndian.Uint32(raw[off+20 : off+24]))
+					return bytes.Clone(raw[off+28 : off+28+capLen])
+				}
+			}
+			off += blen
+		}
+		t.Fatalf("missing CPU port EPB for tagCtrl=0x%X", tagCtrl)
+		return nil
+	}
+
+	untagged := recordCPURX(0)
+	if et := binary.BigEndian.Uint16(untagged[12:14]); et != 0x8100 || binary.BigEndian.Uint16(untagged[16:18]) != 0x0806 {
+		t.Fatalf("INT_CPUTAG_EN=0 pcap ethertype = 0x%04X / inner 0x%04X, want 0x8100 / 0x0806", et, binary.BigEndian.Uint16(untagged[16:18]))
+	}
+	tagged := recordCPURX(regmap.RTL837xCPUTagIntEnBit)
+	if et := binary.BigEndian.Uint16(tagged[12:14]); et != rtl837x.RTLTagEtherType || binary.BigEndian.Uint16(tagged[20:22]) != 0x8100 {
+		t.Fatalf("INT_CPUTAG_EN=1 pcap ethertype = 0x%04X / inner 0x%04X, want 0x%04X / 0x8100", et, binary.BigEndian.Uint16(tagged[20:22]), rtl837x.RTLTagEtherType)
+	}
+}
+
 func TestInputPendingSeesSerialAndIngress(t *testing.T) {
 	m, _ := newAttachMachine(t, chip.IDRTL8373)
 	if m.InputPending() {

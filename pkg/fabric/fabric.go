@@ -48,6 +48,7 @@ type Fabric interface {
 	Ingress(port uint8, frame []byte) []soc.Egress
 	CPUTX(frame []byte, tag soc.CPUTag, hasTag bool) []soc.Egress
 	InjectCPURX(frame []byte, srcPort, reason uint8) bool
+	CPURXTagged(reason uint8) bool
 	SwitchMAC() [6]byte
 	SetSwitchMAC(mac [6]byte)
 	CountTX(port uint8, frame []byte)

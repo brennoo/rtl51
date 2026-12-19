@@ -169,6 +169,7 @@ func (f *fakeClockFabric) IngressActive(uint8) bool                    { return 
 func (f *fakeClockFabric) Ingress(uint8, []byte) []soc.Egress          { return nil }
 func (f *fakeClockFabric) CPUTX([]byte, soc.CPUTag, bool) []soc.Egress { return nil }
 func (f *fakeClockFabric) InjectCPURX([]byte, uint8, uint8) bool       { return true }
+func (f *fakeClockFabric) CPURXTagged(uint8) bool                      { return true }
 func (f *fakeClockFabric) SwitchMAC() [6]byte                          { return [6]byte{} }
 func (f *fakeClockFabric) SetSwitchMAC([6]byte)                        {}
 func (f *fakeClockFabric) CountTX(uint8, []byte)                       {}

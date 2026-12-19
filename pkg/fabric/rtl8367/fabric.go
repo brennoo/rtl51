@@ -129,6 +129,11 @@ func (f *Fabric) InjectCPURX(frame []byte, srcPort, reason uint8) bool {
 	return f.NIC.InjectRXFrameWithReason(frame, srcPort, reason)
 }
 
+// CPURXTagged reports whether RTL8367 CPU RX frames carry a synthesized 0x8899 v4 tag.
+func (f *Fabric) CPURXTagged(uint8) bool {
+	return true
+}
+
 // SwitchMAC returns the switch's own MAC address.
 func (f *Fabric) SwitchMAC() [6]byte {
 	return f.Switch.SwitchMAC()

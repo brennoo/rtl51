@@ -556,3 +556,51 @@ func TestNICCoreTXBaseSlotBoundsAndAliasing(t *testing.T) {
 		t.Fatalf("unexpected resyncs after valid sequential writes: %d", n.TXResyncs())
 	}
 }
+
+func TestNICCoreTXJumboFrames(t *testing.T) {
+	n := NewNICCore(NICConfig{
+		RXRingBytes:      0x1000,
+		TXRingBytes:      0x1000, // 512 slots -> max 4088B frame
+		DescLenOffset:    4,
+		DescLenBigEndian: false,
+		MinRXTaggedLen:   68,
+		RXIntBit:         0x02,
+	})
+	src := [6]byte{0x02, 0, 0, 0, 0, 1}
+	dst := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+
+	sendJumbo := func(frameLen int, ringOff int) []NICTXFrame {
+		eth := makeTestFrame(dst, src, 0x88B5, frameLen-14)
+		eth[len(eth)-1] = 0x5A
+		pkt := make([]byte, 8+len(eth))
+		binary.LittleEndian.PutUint16(pkt[4:6], uint16(len(eth)))
+		copy(pkt[8:], eth)
+		xdata := make([]byte, 0x2000)
+		copy(xdata[:], pkt)
+		n.WriteTXDMA(ringOff, xdata, 0, ((len(pkt)+7)/8)*8)
+		return n.DrainTX()
+	}
+
+	// 2048B jumbo frame fits in 0x1000 ring.
+	out := sendJumbo(2048, 0)
+	if len(out) != 1 || len(out[0].Eth) != 2048 || out[0].Eth[2047] != 0x5A || n.TXResyncs() != 0 {
+		t.Fatalf("2048B TX got len=%d resyncs=%d", len(out), n.TXResyncs())
+	}
+
+	// Expand ring to 0x1800 and transmit a 4096B jumbo frame.
+	n.SetRingBounds(0x1000, 0x1800, 0)
+	out = sendJumbo(4096, 0)
+	if len(out) != 1 || len(out[0].Eth) != 4096 || out[0].Eth[4095] != 0x5A || n.TXResyncs() != 0 {
+		t.Fatalf("4096B TX got len=%d resyncs=%d", len(out), n.TXResyncs())
+	}
+
+	// Descriptor claiming > len(txRing)-8 still triggers resync.
+	bad := make([]byte, 16)
+	binary.LittleEndian.PutUint16(bad[4:6], 0x1800)
+	var xdata [0x100]byte
+	copy(xdata[:], bad)
+	n.WriteTXDMA(int(n.TXSlot())*8, xdata[:], 0, 16)
+	if got := n.DrainTX(); len(got) != 0 || n.TXResyncs() != 1 {
+		t.Fatalf("oversize desc got len=%d resyncs=%d, want 0, 1", len(got), n.TXResyncs())
+	}
+}

@@ -286,12 +286,16 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 	}
 	n.Reset()
 
-	// L3/L4 checksum error filters.
+	// L3/L4 checksum error and truncated IPv4 header filters.
 	badL3 := makeValidIPv4UDP(macSw, macA, 16, true, false)
 	badL4 := makeValidIPv4UDP(macSw, macA, 16, false, true)
+	truncL3 := make([]byte, 14+12)
+	copy(truncL3[0:6], macSw[:])
+	copy(truncL3[6:12], macA[:])
+	truncL3[12], truncL3[13], truncL3[14] = 0x08, 0x00, 0x45
 	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlAllBit)
-	if n.InjectRXFrame(badL3, 1) || n.InjectRXFrame(badL4, 1) {
-		t.Fatal("bad L3/L4 checksum accepted with RL3CEPE=0/RL4CEPE=0")
+	if n.InjectRXFrame(badL3, 1) || n.InjectRXFrame(badL4, 1) || n.InjectRXFrame(truncL3, 1) {
+		t.Fatal("bad L3/L4 checksum or truncated IPv4 accepted with RL3CEPE=0/RL4CEPE=0")
 	}
 	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlAllBit|regmap.RTL837xNICRXCtrlL3ErrBit|regmap.RTL837xNICRXCtrlL4ErrBit)
 	if !n.InjectRXFrame(badL3, 1) || !n.InjectRXFrame(badL4, 1) {

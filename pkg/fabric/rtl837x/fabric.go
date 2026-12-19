@@ -157,6 +157,11 @@ func (f *Fabric) InjectCPURX(frame []byte, srcPort, reason uint8) bool {
 	return f.NIC.InjectRXFrameWithReason(frame, srcPort, reason)
 }
 
+// CPURXTagged reports whether RegCPUTagCtrl (0x6720) inserts a 0x8899 v4 CPU tag for reason.
+func (f *Fabric) CPURXTagged(reason uint8) bool {
+	return f.NIC.ShouldInsertCPUTag(reason)
+}
+
 // SwitchMAC returns the switch's own MAC address.
 func (f *Fabric) SwitchMAC() [6]byte {
 	return f.Switch.MAC

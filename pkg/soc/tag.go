@@ -137,7 +137,7 @@ func ComputeIPv4Checksum(eth []byte) {
 	}
 	ip := body[2:]
 	ihl := int(ip[0]&0x0F) * 4
-	if ihl < 20 || len(ip) < ihl {
+	if (ip[0]>>4) != 4 || ihl < 20 || len(ip) < ihl {
 		return
 	}
 	ip[10] = 0
@@ -159,12 +159,15 @@ func ComputeL4Checksum(eth []byte) {
 		}
 		ip := body[2:]
 		ihl := int(ip[0]&0x0F) * 4
-		if ihl < 20 || len(ip) < ihl {
+		if (ip[0]>>4) != 4 || ihl < 20 || len(ip) < ihl {
+			return
+		}
+		if (binary.BigEndian.Uint16(ip[6:8]) & 0x3FFF) != 0 {
 			return
 		}
 		totalLen := int(binary.BigEndian.Uint16(ip[2:4]))
 		if totalLen < ihl || totalLen > len(ip) {
-			totalLen = len(ip)
+			return
 		}
 		writeL4Checksum(ip[9], ip[ihl:totalLen], pseudoHeaderSum(ip[12:16], ip[16:20], ip[9], totalLen-ihl))
 	case 0x86DD:
@@ -172,11 +175,14 @@ func ComputeL4Checksum(eth []byte) {
 			return
 		}
 		ip := body[2:]
-		payloadLen := int(binary.BigEndian.Uint16(ip[4:6]))
-		l4 := ip[40:]
-		if payloadLen <= len(l4) {
-			l4 = l4[:payloadLen]
+		if (ip[0] >> 4) != 6 {
+			return
 		}
+		payloadLen := int(binary.BigEndian.Uint16(ip[4:6]))
+		if payloadLen > len(ip)-40 {
+			return
+		}
+		l4 := ip[40 : 40+payloadLen]
 		nextHdr := ip[6]
 		writeL4Checksum(nextHdr, l4, pseudoHeaderSum6(ip[8:24], ip[24:40], nextHdr, len(l4)))
 	}
@@ -268,93 +274,99 @@ func ClassifyRXFrame(eth []byte, hasCPUTag, oversize bool) (flags1, flags2 byte,
 		l34fmt = RXDescL34ARP
 	case 0x0800:
 		l34fmt = RXDescL34IPv4
-		if len(l3) >= 20 {
-			ihl := int(l3[0]&0x0F) * 4
-			if (l3[0]>>4) != 4 || ihl < 20 || len(l3) < ihl {
-				l3Err = true
-				break
+		if len(l3) < 20 {
+			l3Err = true
+			break
+		}
+		ihl := int(l3[0]&0x0F) * 4
+		if (l3[0]>>4) != 4 || ihl < 20 || len(l3) < ihl {
+			l3Err = true
+			break
+		}
+		if onesComplementSum(l3[:ihl], 0) != 0 {
+			l3Err = true
+		}
+		frag := (binary.BigEndian.Uint16(l3[6:8]) & 0x3FFF) != 0
+		if frag {
+			flags2 |= RXDescFrag
+		}
+		totalLen := int(binary.BigEndian.Uint16(l3[2:4]))
+		if totalLen < ihl || totalLen > len(l3) {
+			l3Err = true
+			break
+		}
+		l4 := l3[ihl:totalLen]
+		switch l3[9] {
+		case 1:
+			l34fmt = RXDescL34ICMP
+			if !frag && (len(l4) < 4 || onesComplementSum(l4, 0) != 0) {
+				l4Err = true
 			}
-			if onesComplementSum(l3[:ihl], 0) != 0 {
-				l3Err = true
+		case 2:
+			l34fmt = RXDescL34IGMP
+			if !frag && (len(l4) < 8 || onesComplementSum(l4, 0) != 0) {
+				l4Err = true
 			}
-			frag := (binary.BigEndian.Uint16(l3[6:8]) & 0x3FFF) != 0
-			if frag {
-				flags2 |= RXDescFrag
-			}
-			totalLen := int(binary.BigEndian.Uint16(l3[2:4]))
-			if totalLen < ihl || totalLen > len(l3) {
-				totalLen = len(l3)
-			}
-			l4 := l3[ihl:totalLen]
-			switch l3[9] {
-			case 1:
-				l34fmt = RXDescL34ICMP
-				if !frag && (len(l4) < 4 || onesComplementSum(l4, 0) != 0) {
+		case 6:
+			l34fmt = RXDescL34TCP
+			if !frag {
+				if len(l4) < 20 || onesComplementSum(l4, pseudoHeaderSum(l3[12:16], l3[16:20], 6, len(l4))) != 0 {
 					l4Err = true
 				}
-			case 2:
-				l34fmt = RXDescL34IGMP
-				if !frag && (len(l4) < 8 || onesComplementSum(l4, 0) != 0) {
+			}
+		case 17:
+			l34fmt = RXDescL34UDP
+			if !frag {
+				if len(l4) < 8 {
 					l4Err = true
-				}
-			case 6:
-				l34fmt = RXDescL34TCP
-				if !frag {
-					if len(l4) < 20 || onesComplementSum(l4, pseudoHeaderSum(l3[12:16], l3[16:20], 6, len(l4))) != 0 {
+				} else {
+					udpLen := int(binary.BigEndian.Uint16(l4[4:6]))
+					if udpLen < 8 || udpLen > len(l4) {
 						l4Err = true
-					}
-				}
-			case 17:
-				l34fmt = RXDescL34UDP
-				if !frag {
-					if len(l4) < 8 {
+					} else if binary.BigEndian.Uint16(l4[6:8]) != 0 &&
+						onesComplementSum(l4[:udpLen], pseudoHeaderSum(l3[12:16], l3[16:20], 17, udpLen)) != 0 {
 						l4Err = true
-					} else {
-						udpLen := int(binary.BigEndian.Uint16(l4[4:6]))
-						if udpLen < 8 || udpLen > len(l4) {
-							l4Err = true
-						} else if binary.BigEndian.Uint16(l4[6:8]) != 0 &&
-							onesComplementSum(l4[:udpLen], pseudoHeaderSum(l3[12:16], l3[16:20], 17, udpLen)) != 0 {
-							l4Err = true
-						}
 					}
 				}
 			}
 		}
 	case 0x86DD:
 		l34fmt = RXDescL34IPv6
-		if len(l3) >= 40 {
-			if (l3[0] >> 4) != 6 {
-				l3Err = true
-				break
+		if len(l3) < 40 {
+			l3Err = true
+			break
+		}
+		if (l3[0] >> 4) != 6 {
+			l3Err = true
+			break
+		}
+		payloadLen := int(binary.BigEndian.Uint16(l3[4:6]))
+		if payloadLen > len(l3)-40 {
+			l3Err = true
+			break
+		}
+		l4 := l3[40 : 40+payloadLen]
+		switch l3[6] {
+		case 58:
+			l34fmt = RXDescL34ICMPv6
+			if len(l4) < 4 || onesComplementSum(l4, pseudoHeaderSum6(l3[8:24], l3[24:40], 58, len(l4))) != 0 {
+				l4Err = true
 			}
-			payloadLen := int(binary.BigEndian.Uint16(l3[4:6]))
-			l4 := l3[40:]
-			if payloadLen <= len(l4) {
-				l4 = l4[:payloadLen]
+		case 6:
+			l34fmt = RXDescL34TCPv6
+			if len(l4) < 20 || onesComplementSum(l4, pseudoHeaderSum6(l3[8:24], l3[24:40], 6, len(l4))) != 0 {
+				l4Err = true
 			}
-			switch l3[6] {
-			case 58:
-				l34fmt = RXDescL34ICMPv6
-				if len(l4) < 4 || onesComplementSum(l4, pseudoHeaderSum6(l3[8:24], l3[24:40], 58, len(l4))) != 0 {
+		case 17:
+			l34fmt = RXDescL34UDPv6
+			if len(l4) < 8 || binary.BigEndian.Uint16(l4[6:8]) == 0 {
+				l4Err = true
+			} else {
+				udpLen := int(binary.BigEndian.Uint16(l4[4:6]))
+				if udpLen < 8 || udpLen > len(l4) {
 					l4Err = true
-				}
-			case 6:
-				l34fmt = RXDescL34TCPv6
-				if len(l4) < 20 || onesComplementSum(l4, pseudoHeaderSum6(l3[8:24], l3[24:40], 6, len(l4))) != 0 {
+				} else if onesComplementSum(l4[:udpLen], pseudoHeaderSum6(l3[8:24], l3[24:40], 17, udpLen)) != 0 {
 					l4Err = true
-				}
-			case 17:
-				l34fmt = RXDescL34UDPv6
-				if len(l4) < 8 || binary.BigEndian.Uint16(l4[6:8]) == 0 {
-					l4Err = true
-				} else {
-					udpLen := int(binary.BigEndian.Uint16(l4[4:6]))
-					if udpLen < 8 || udpLen > len(l4) {
-						l4Err = true
-					} else if onesComplementSum(l4[:udpLen], pseudoHeaderSum6(l3[8:24], l3[24:40], 17, udpLen)) != 0 {
-						l4Err = true
-					}
 				}
 			}
 		}

@@ -49,13 +49,15 @@ func NewNIC(asic *ASIC) *NIC {
 		MinRXTaggedLen:      68,
 		RXIntBit:            NICIntRXIS,
 		PopulateRXDescFlags: true,
-		InsertCPUTagFunc:    n.shouldInsertCPUTag,
+		InsertCPUTagFunc:    n.ShouldInsertCPUTag,
 		ParseCPUTagFunc:     n.isCPUTagAware,
 	})
 	return n
 }
 
-func (n *NIC) shouldInsertCPUTag(reason byte) bool {
+// ShouldInsertCPUTag reports whether RegCPUTagCtrl (0x6720) enables inserting a 0x8899 v4
+// CPU tag on an internal CPU RX frame with the given hardware trap reason.
+func (n *NIC) ShouldInsertCPUTag(reason byte) bool {
 	if n.asic == nil {
 		return true
 	}
@@ -231,7 +233,7 @@ func (n *NIC) InjectRXFrameWithReason(ethFrame []byte, srcPort, reason byte) boo
 		return false
 	}
 	tagLen := 0
-	if n.shouldInsertCPUTag(reason) {
+	if n.ShouldInsertCPUTag(reason) {
 		tagLen = 8
 	}
 	if len(ethFrame)+tagLen > rxMTUBytes(rxCtrl) {

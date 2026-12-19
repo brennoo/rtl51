@@ -524,7 +524,7 @@ func (n *NICCore) extractTXFrameLocked() (NICTXFrame, bool) {
 	}
 
 	slots := uint16((frameLen + 8 + 7) / 8)
-	if frameLen < 14 || frameLen > 1600 || slots > ringDist(n.txSlot, n.txHead, n.txSlots) {
+	if frameLen < 14 || frameLen > ringLen-8 || slots > ringDist(n.txSlot, n.txHead, n.txSlots) {
 		return NICTXFrame{}, false
 	}
 	n.txSlot = (n.txSlot + slots) % n.txSlots

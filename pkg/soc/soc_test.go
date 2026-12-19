@@ -522,4 +522,61 @@ func TestClassifyRXFrame(t *testing.T) {
 	if f1&RXDescOTag == 0 || (f1>>RXDescL2FmtShift)&3 != RXDescL2FmtSNAP || f2&RXDescL34FmtMask != RXDescL34ARP {
 		t.Fatalf("S-VLAN SNAP ARP got f1=0x%02X f2=0x%02X", f1, f2)
 	}
+
+	// Truncated IPv4/IPv6 headers and inconsistent lengths set l3Err / RXDescL3CsumErr.
+	truncV4 := make([]byte, 14+12)
+	binary.BigEndian.PutUint16(truncV4[12:14], 0x0800)
+	truncV4[14] = 0x45
+	if f1, _, l3Err, _ := ClassifyRXFrame(truncV4, false, false); !l3Err || f1&RXDescL3CsumErr == 0 {
+		t.Fatalf("short IPv4 header: f1=0x%02X l3Err=%v", f1, l3Err)
+	}
+	overTotalV4 := makeUDPIPv4Frame(src, dst, 4)
+	ComputeChecksums(overTotalV4)
+	binary.BigEndian.PutUint16(overTotalV4[14+2:14+4], 200)
+	ComputeIPv4Checksum(overTotalV4)
+	if f1, _, l3Err, _ := ClassifyRXFrame(overTotalV4, false, false); !l3Err || f1&RXDescL3CsumErr == 0 {
+		t.Fatalf("IPv4 totalLen > frame len: f1=0x%02X l3Err=%v", f1, l3Err)
+	}
+	underTotalV4 := makeUDPIPv4Frame(src, dst, 4)
+	binary.BigEndian.PutUint16(underTotalV4[14+2:14+4], 12)
+	ComputeIPv4Checksum(underTotalV4)
+	if f1, _, l3Err, _ := ClassifyRXFrame(underTotalV4, false, false); !l3Err || f1&RXDescL3CsumErr == 0 {
+		t.Fatalf("IPv4 totalLen < ihl: f1=0x%02X l3Err=%v", f1, l3Err)
+	}
+	truncV6 := make([]byte, 14+30)
+	binary.BigEndian.PutUint16(truncV6[12:14], 0x86DD)
+	truncV6[14] = 0x60
+	if f1, _, l3Err, _ := ClassifyRXFrame(truncV6, false, false); !l3Err || f1&RXDescL3CsumErr == 0 {
+		t.Fatalf("short IPv6 header: f1=0x%02X l3Err=%v", f1, l3Err)
+	}
+	overPayloadV6 := make([]byte, 14+40+8)
+	binary.BigEndian.PutUint16(overPayloadV6[12:14], 0x86DD)
+	overPayloadV6[14] = 0x60
+	binary.BigEndian.PutUint16(overPayloadV6[14+4:14+6], 100)
+	overPayloadV6[14+6] = 17
+	if f1, _, l3Err, _ := ClassifyRXFrame(overPayloadV6, false, false); !l3Err || f1&RXDescL3CsumErr == 0 {
+		t.Fatalf("IPv6 payloadLen > remaining bytes: f1=0x%02X l3Err=%v", f1, l3Err)
+	}
+}
+
+func TestComputeL4ChecksumSkipsFragments(t *testing.T) {
+	src := [6]byte{0x02, 0, 0, 0, 0, 1}
+	dst := [6]byte{0x02, 0, 0, 0, 0, 2}
+
+	for _, tc := range []struct {
+		name string
+		frag uint16
+	}{
+		{"first_fragment_mf", 0x2000},
+		{"subsequent_fragment", 0x0001},
+	} {
+		f := makeUDPIPv4Frame(src, dst, 8)
+		binary.BigEndian.PutUint16(f[14+6:14+8], tc.frag)
+		f[14+20+6], f[14+20+7] = 0x12, 0x34
+		before := bytes.Clone(f)
+		ComputeL4Checksum(f)
+		if !bytes.Equal(f, before) {
+			t.Fatalf("%s: ComputeL4Checksum modified fragmented payload: got % X, want % X", tc.name, f[14+20:], before[14+20:])
+		}
+	}
 }
