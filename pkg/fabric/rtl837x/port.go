@@ -164,7 +164,7 @@ func (a *ASIC) copperPortSDSLane(port uint8) (uint32, bool) {
 	if a.hasExtRTL8221B(port) {
 		return portToSDSLane(port)
 	}
-	if a.isRTL8372Port3(port) {
+	if a.isRTL8372Port3(port) && a.Regs[RegSMIPortMask]&(1<<3) == 0 {
 		mode, submode := a.sdsModeAndSubMode(0)
 		if mode == sdsModeUSXGMII && submode != sdsSubModeQXGMII {
 			return 0, true

@@ -814,16 +814,18 @@ func TestExternalRTL8221BSelectBits(t *testing.T) {
 		t.Fatalf("SDS 0 sig status = 0x%04X after PD release, want 0x%04X", got, sdsSigNSQ)
 	}
 
-	// Legacy SMI-direct copper port (RegSMIPortMask bit set, bit 21 clear, SDS 0 off) must NOT be
-	// affected by SDS 0 forced power-down.
+	// Legacy SMI-direct copper port (RegSMIPortMask bit set, bit 21 clear) must NOT be affected
+	// by SDS 0 forced power-down regardless of whether SDS 0 mode is off or stale USXGMII.
 	a.WriteReg(RegSMIPortMask, 0xF8)
-	a.WriteReg(RegSDSModeSel, sdsModeOff|(sdsMode10GBaseR<<5))
-	writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x00C0)
-	if a.AdminEnabledMask()>>3&1 == 0 || a.Regs[RegLinksSts]&(1<<3|1<<19) != (1<<3|1<<19) {
-		t.Fatalf("legacy SMI copper port 3 dropped by SDS 0 forced PD: mask=0x%03X sts=0x%08X",
-			a.AdminEnabledMask(), a.Regs[RegLinksSts])
+	for _, sds0Mode := range []uint32{sdsModeOff, sdsModeUSXGMII} {
+		a.WriteReg(RegSDSModeSel, sds0Mode|(sdsMode10GBaseR<<5))
+		writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x00C0)
+		if a.AdminEnabledMask()>>3&1 == 0 || a.Regs[RegLinksSts]&(1<<3|1<<19) != (1<<3|1<<19) {
+			t.Fatalf("legacy SMI copper port 3 (sds0Mode=0x%02X) dropped by SDS 0 forced PD: mask=0x%03X sts=0x%08X",
+				sds0Mode, a.AdminEnabledMask(), a.Regs[RegLinksSts])
+		}
+		writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x0000)
 	}
-	writeSDSIndacs(a, 0, sdsPowerCtrlPage, sdsPowerCtrlReg, 0x0000)
 }
 
 func TestPHYStatusRegister0xA434(t *testing.T) {
@@ -911,6 +913,15 @@ func TestPHYStatusRegister0xA434(t *testing.T) {
 		t.Fatalf("powered-down PHYSR = 0x%04X, want 0", got)
 	}
 	a.writePHY(4, 31, 0xA610, 0x2058)
+	a.writePHY(4, 31, 0xA412, 0x0000)
+	a.SetPortPeerSpeed(4, Speed1000M)
+	if got := a.ReadSMI(4, 31, 0xA434); got != 0 {
+		t.Fatalf("AN-mismatch PHYSR = 0x%04X, want 0", got)
+	}
+	a.SetPortPeerSpeed(4, SpeedAuto)
+	if got := a.ReadSMI(4, 31, 0xA434); got != 0x021C {
+		t.Fatalf("restored 2.5G PHYSR = 0x%04X, want 0x021C", got)
+	}
 
 	// Verify SFR ExecReadSMI reads 0xA434 accurately.
 	code := []byte{0x75, SFR_EXEC_GO, ExecReadSMI}
