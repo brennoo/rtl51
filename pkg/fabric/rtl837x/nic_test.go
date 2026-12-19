@@ -419,17 +419,41 @@ func TestNICDynamicRingBoundsAndReset(t *testing.T) {
 	if v := a.ReadReg(RegCPUTXCurrPkt); v != regmap.RTL837xNICSoftResetTXSlot {
 		t.Fatalf("RegCPUTXCurrPkt after SW_NIC_RST = 0x%X, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
 	}
+	if v := uint32(n.Core().TXSlot()); v != regmap.RTL837xNICSoftResetTXSlot {
+		t.Fatalf("NICCore.TXSlot after SW_NIC_RST = 0x%X, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
+	}
 	if v := a.ReadReg(RegNICTXBuffAvail); v != 0xFF {
 		t.Fatalf("RegNICTXBuffAvail after SW_NIC_RST = 0x%X, want 0xFF", v)
 	}
 
-	// Writing 0x7848 re-latches 0x7884/0x7890 to rxStop+1 (0x300).
+	// TX DMA/kick before rewriting 0x7848 stays synchronized with NICCore at base 0x400.
+	prevSent := sent
+	txDMA(n, xdata, int(regmap.RTL837xNICSoftResetTXSlot)*8, txPacket(60, 0x88))
+	a.WriteReg(RegNICTXCmd, 1)
+	if sent != prevSent+1 || n.TXResyncs() != 0 {
+		t.Fatalf("post-SW_NIC_RST TX sent=%d (want %d) resyncs=%d (want 0)", sent, prevSent+1, n.TXResyncs())
+	}
+	const wantPostTX = regmap.RTL837xNICSoftResetTXSlot + 9 // 8B desc + 60B frame = 9 slots
+	if v := a.ReadReg(RegNICTXCurrPkt); v != wantPostTX {
+		t.Fatalf("RegNICTXCurrPkt after post-SW_NIC_RST TX = 0x%X, want 0x%X", v, wantPostTX)
+	}
+	if v := a.ReadReg(RegCPUTXCurrPkt); v != wantPostTX {
+		t.Fatalf("RegCPUTXCurrPkt after post-SW_NIC_RST TX = 0x%X, want 0x%X", v, wantPostTX)
+	}
+	if v := uint32(n.Core().TXSlot()); v != wantPostTX {
+		t.Fatalf("NICCore.TXSlot after post-SW_NIC_RST TX = 0x%X, want 0x%X", v, wantPostTX)
+	}
+
+	// Writing 0x7848 re-latches 0x7884/0x7890 and NICCore.TXSlot to rxStop+1 (0x300).
 	a.WriteReg(RegNICRXBuffCtrl, 0x2FF)
 	if v := a.ReadReg(RegNICTXCurrPkt); v != 0x300 {
 		t.Fatalf("RegNICTXCurrPkt after 0x7848 write = 0x%X, want 0x300", v)
 	}
 	if v := a.ReadReg(RegCPUTXCurrPkt); v != 0x300 {
 		t.Fatalf("RegCPUTXCurrPkt after 0x7848 write = 0x%X, want 0x300", v)
+	}
+	if v := uint32(n.Core().TXSlot()); v != 0x300 {
+		t.Fatalf("NICCore.TXSlot after 0x7848 write = 0x%X, want 0x300", v)
 	}
 
 	// Full switchcore reset restores defaults (0x4FF / 0x7FE -> base 0x500, avail 0x2FF).

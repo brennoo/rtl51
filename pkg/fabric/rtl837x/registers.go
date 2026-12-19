@@ -316,8 +316,9 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegRandNum0] = a.rngState
 	a.Regs[RegRandNum1] = a.rngState ^ 0xA5A55A5A
 	// RTL8373_BOND_INFO_ADDR (0x7F60): Horaco RTL8372 silicon reads 0x00000FFE, where bits [1:0]=0x2
-	// encode chip_mode (extracted via getAsicRegBits(0x7F60, 1, 0) in HRRF_V200, SWTG024AS, and SWTG018AS-A)
-	// and bits [11:2]=0x3FF are board/die bond strap pull-ups.
+	// encode chip_mode (extracted via getAsicRegBits(0x7F60, 1, 0) in HRRF_V200, SWTG024AS, and SWTG018AS-A).
+	// Bits [11:2] read as 0x3FF on the tested Horaco board;
+	// their meaning and reset values remain unverified.
 	if chip.ModelRTL8372.Matches(a.chipID) {
 		a.Regs[RegBondInfo] = 0x00000002
 	} else {
