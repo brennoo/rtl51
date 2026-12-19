@@ -478,8 +478,8 @@ func (m *Machine) routeEgressLocked(out []soc.Egress) {
 	cpuPort := m.Ports.CPUPort()
 	for _, e := range out {
 		if e.Port == cpuPort {
-			if m.Fabric.InjectCPURX(e.Frame, e.SrcPort) {
-				m.Ports.RecordCPURX(e.Frame, e.SrcPort)
+			if m.Fabric.InjectCPURX(e.Frame, e.SrcPort, e.Reason) {
+				m.Ports.RecordCPURXWithReason(e.Frame, e.SrcPort, e.Reason, m.Fabric.CPURXTagged(e.Reason))
 				m.Fabric.CountTX(cpuPort, e.Frame)
 			} else {
 				m.Fabric.CountTXDrop(cpuPort)

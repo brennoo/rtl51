@@ -236,14 +236,14 @@ func Run(t *testing.T, target Target) {
 			f := newPrepared(t)
 			dataFrame := makeFrame(bcast, macA, 0x0806)
 			for range soc.MaxNICRXQueueDepth - soc.NICRXControlHeadroom {
-				if !f.InjectCPURX(dataFrame, target.PortA) {
+				if !f.InjectCPURX(dataFrame, target.PortA, 0) {
 					t.Fatal("InjectCPURX dropped data before headroom threshold")
 				}
 			}
-			if f.InjectCPURX(dataFrame, target.PortA) {
+			if f.InjectCPURX(dataFrame, target.PortA, 0) {
 				t.Fatal("InjectCPURX accepted data past headroom threshold")
 			}
-			if !f.InjectCPURX(makeFrame(bpdu, macA, 0x0026), target.PortA) {
+			if !f.InjectCPURX(makeFrame(bpdu, macA, 0x0026), target.PortA, 0) {
 				t.Fatal("InjectCPURX rejected control frame despite reserved headroom")
 			}
 		})

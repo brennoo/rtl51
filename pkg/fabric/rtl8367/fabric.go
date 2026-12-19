@@ -125,8 +125,13 @@ func (f *Fabric) CPUTX(frame []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 }
 
 // InjectCPURX queues frame with an 8-byte 0x8899 v4 tag for DW8051 NIC RX consumption.
-func (f *Fabric) InjectCPURX(frame []byte, srcPort uint8) bool {
-	return f.NIC.InjectRXFrame(frame, srcPort)
+func (f *Fabric) InjectCPURX(frame []byte, srcPort, reason uint8) bool {
+	return f.NIC.InjectRXFrameWithReason(frame, srcPort, reason)
+}
+
+// CPURXTagged reports whether RTL8367 CPU RX frames carry a synthesized 0x8899 v4 tag.
+func (f *Fabric) CPURXTagged(uint8) bool {
+	return true
 }
 
 // SwitchMAC returns the switch's own MAC address.

@@ -1,6 +1,9 @@
 package rtl837x
 
 import (
+	"bytes"
+
+	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
@@ -27,23 +30,73 @@ type NIC struct {
 	core *soc.NICCore
 
 	// OnTXFrame is invoked whenever the 8051 transmits an Ethernet frame: eth has its 0x8899 CPU tag
-	// already stripped and checksums already offloaded; tag/hasTag are the tag's parsed fields.
+	// already stripped (when CPU tag aware) and requested checksums offloaded; tag/hasTag are the parsed fields.
 	OnTXFrame func(eth []byte, tag CPUTag, hasTag bool)
+
+	// SwitchMAC returns the switch's own MAC address for RXPPS unicast filtering.
+	SwitchMAC func() [6]byte
 }
 
 // NewNIC creates and wires a NIC DMA engine to the ASIC register file.
 func NewNIC(asic *ASIC) *NIC {
-	return &NIC{
-		asic: asic,
-		core: soc.NewNICCore(soc.NICConfig{
-			RXRingBytes:      NICRXRingBytes,
-			TXRingBytes:      NICTXRingBytes,
-			DescLenOffset:    4,
-			DescLenBigEndian: false,
-			MinRXTaggedLen:   68,
-			RXIntBit:         NICIntRXIS,
-		}),
+	n := &NIC{asic: asic}
+	n.core = soc.NewNICCore(soc.NICConfig{
+		RXRingBytes:         NICRXRingBytes,
+		TXRingBytes:         NICTXRingBytes,
+		TXBaseSlot:          uint16(regmap.RTL837xNICRXStopDefault + 1),
+		DescLenOffset:       4,
+		DescLenBigEndian:    false,
+		MinRXTaggedLen:      68,
+		RXIntBit:            NICIntRXIS,
+		PopulateRXDescFlags: true,
+		InsertCPUTagFunc:    n.ShouldInsertCPUTag,
+		ParseCPUTagFunc:     n.isCPUTagAware,
+	})
+	return n
+}
+
+// ShouldInsertCPUTag reports whether RegCPUTagCtrl (0x6720) enables inserting a 0x8899 v4
+// CPU tag on an internal CPU RX frame with the given hardware trap reason.
+func (n *NIC) ShouldInsertCPUTag(reason byte) bool {
+	if n.asic == nil {
+		return true
 	}
+	ctrl := n.asic.Regs[RegCPUTagCtrl]
+	if ctrl&regmap.RTL837xCPUTagIntEnBit == 0 {
+		return false
+	}
+	mode := (ctrl >> regmap.RTL837xCPUTagIntInsertShift) & regmap.RTL837xCPUTagInsertMask
+	switch mode {
+	case regmap.RTL837xCPUTagInsertAll:
+		return true
+	case regmap.RTL837xCPUTagInsertTrap:
+		return reason != 0
+	default:
+		return false
+	}
+}
+
+func (n *NIC) isCPUTagAware() bool {
+	if n.asic == nil {
+		return true
+	}
+	return (n.asic.Regs[RegCPUTagAwareCtrl] & (uint32(1) << CPUPort)) != 0
+}
+
+func (n *NIC) applyRingBounds() {
+	if n.asic == nil {
+		return
+	}
+	rxStop := n.asic.Regs[RegNICRXBuffCtrl] & regmap.RTL837xNICRingStopMask
+	txStop := n.asic.Regs[RegNICBuffSizeCtrl] & regmap.RTL837xNICRingStopMask
+	rxBytes := int(rxStop+1) * 8
+	var txBytes int
+	var txBase uint16
+	if txStop > rxStop {
+		txBytes = int(txStop-rxStop) * 8
+		txBase = uint16(rxStop + 1)
+	}
+	n.core.SetRingBounds(rxBytes, txBytes, txBase)
 }
 
 // Core returns the underlying shared DMA ring core.
@@ -71,7 +124,7 @@ func (n *NIC) HandleASICRead(reg uint16) (uint32, bool) {
 	case RegCPURXCurrPkt:
 		return 0, true
 	case RegNICTXBuffAvail:
-		return uint32(n.core.TXSlots()), true
+		return uint32(n.core.TXAvailableSlots()), true
 	case RegCPUTXCurrPkt, RegNICTXCurrPkt:
 		return uint32(n.core.TXSlot()), true
 	default:
@@ -79,9 +132,14 @@ func (n *NIC) HandleASICRead(reg uint16) (uint32, bool) {
 	}
 }
 
-// HandleASICWrite intercepts writes to RegNICRXCmd (0x784C), RegNICTXCmd (0x7850), and RegNICIntSts (0x7854).
+// HandleASICWrite intercepts writes to NIC ring bound, command, and interrupt status registers.
 func (n *NIC) HandleASICWrite(reg uint16, val uint32) {
+	if n.asic == nil {
+		return
+	}
 	switch reg {
+	case RegNICBuffSizeCtrl, RegNICRXBuffCtrl:
+		n.applyRingBounds()
 	case RegNICRXCmd:
 		if (val & 1) != 0 {
 			n.core.ConsumeRX()
@@ -93,7 +151,17 @@ func (n *NIC) HandleASICWrite(reg uint16, val uint32) {
 	case RegNICTXCmd:
 		if (val & 1) != 0 {
 			n.asic.Regs[RegNICTXCmd] = 0
+			txCtrl := n.asic.Regs[RegNICTXCtrl]
+			if txCtrl&regmap.RTL837xNICTXCtrlEnBit == 0 {
+				return
+			}
 			frames := n.core.DrainTX()
+			if txCtrl&regmap.RTL837xNICTXCtrlLoopbackBit != 0 {
+				for _, f := range frames {
+					n.InjectRXFrameWithReason(f.Eth, CPUPort, 0)
+				}
+				return
+			}
 			cb := n.OnTXFrame
 			if cb == nil {
 				return
@@ -105,16 +173,91 @@ func (n *NIC) HandleASICWrite(reg uint16, val uint32) {
 	}
 }
 
+func rxMTUBytes(rxCtrl uint32) int {
+	switch (rxCtrl >> regmap.RTL837xNICRXCtrlMTUShift) & regmap.RTL837xNICRXCtrlMTUMask {
+	case 1:
+		return 2048
+	case 2, 3:
+		return 4096
+	default:
+		return 1534
+	}
+}
+
+func rxAccepts(rxCtrl uint32, ethFrame []byte, swMAC [6]byte) bool {
+	if len(ethFrame) < 14 {
+		return false
+	}
+	if rxCtrl&regmap.RTL837xNICRXCtrlAllBit != 0 {
+		return true
+	}
+	if etype, _, _, _, ok := soc.ParseEthernet(ethFrame); ok && etype == 0x0806 && rxCtrl&regmap.RTL837xNICRXCtrlARPBit != 0 {
+		return true
+	}
+	if bytes.Equal(ethFrame[:6], bcastDA) {
+		return rxCtrl&regmap.RTL837xNICRXCtrlBCBit != 0
+	}
+	if ethFrame[0]&1 != 0 {
+		return rxCtrl&regmap.RTL837xNICRXCtrlMCBit != 0
+	}
+	// [SDK rtk_nic_rxpps_t]: 0=DROPALL, 1=RXMATCHED, 2=RXUNMATCHED, 3=RXALL.
+	// [Inferred]: unicast DA matching compares against single SwitchMAC without phyPktHashFltr hashing.
+	switch (rxCtrl >> regmap.RTL837xNICRXCtrlPPSShift) & regmap.RTL837xNICRXCtrlPPSMask {
+	case 0:
+		return false
+	case 1:
+		return swMAC != ([6]byte{}) && bytes.Equal(ethFrame[:6], swMAC[:])
+	case 2:
+		return swMAC == ([6]byte{}) || !bytes.Equal(ethFrame[:6], swMAC[:])
+	default:
+		return true
+	}
+}
+
 // InjectRXFrame wraps a standard Ethernet frame with the 8-byte Realtek 0x8899 v4 CPU tag
 // and 8-byte RX ring header, and queues it for the 8051 NIC driver. It returns false when dropped.
 func (n *NIC) InjectRXFrame(ethFrame []byte, srcPort byte) bool {
-	return n.core.InjectRXFrame(ethFrame, srcPort)
+	return n.InjectRXFrameWithReason(ethFrame, srcPort, 0)
+}
+
+// InjectRXFrameWithReason gates and filters ethFrame using RegNICRXCtrl (0x785C), optionally
+// inserts the 0x8899 v4 CPU tag carrying reason per RegCPUTagCtrl (0x6720), and queues it.
+// RMCRC (bit 1), RCRCEPE (bit 2), and RXPAD (bit 18, 0 on Horaco silicon) are intentional no-ops
+// on FCS-less, error-free emulated wire frames that already pad to 60/68 bytes.
+func (n *NIC) InjectRXFrameWithReason(ethFrame []byte, srcPort, reason byte) bool {
+	if n.asic == nil {
+		return n.core.InjectRXFrameWithReason(ethFrame, srcPort, reason)
+	}
+	rxCtrl := n.asic.Regs[RegNICRXCtrl]
+	if rxCtrl&regmap.RTL837xNICRXCtrlEnBit == 0 {
+		return false
+	}
+	tagLen := 0
+	if n.ShouldInsertCPUTag(reason) {
+		tagLen = 8
+	}
+	if len(ethFrame)+tagLen > rxMTUBytes(rxCtrl) {
+		return false
+	}
+	var swMAC [6]byte
+	if n.SwitchMAC != nil {
+		swMAC = n.SwitchMAC()
+	}
+	if !rxAccepts(rxCtrl, ethFrame, swMAC) {
+		return false
+	}
+	_, _, l3Err, l4Err := soc.ClassifyRXFrame(ethFrame, false, false)
+	if (l3Err && rxCtrl&regmap.RTL837xNICRXCtrlL3ErrBit == 0) ||
+		(l4Err && rxCtrl&regmap.RTL837xNICRXCtrlL4ErrBit == 0) {
+		return false
+	}
+	return n.core.InjectRXFrameWithReason(ethFrame, srcPort, reason)
 }
 
 // PumpIRQ asserts External Interrupt 1 (TCON.3 / IE1) while NIC_INT_STS.RXIS is set
 // and both NIC_INT_MSK.RXIE and IE.EX1 are enabled.
 func (n *NIC) PumpIRQ(cpu *mcs51.CPU) {
-	if (n.asic.Regs[RegNICIntMsk] & NICIntRXIE) == 0 {
+	if n.asic == nil || (n.asic.Regs[RegNICIntMsk]&NICIntRXIE) == 0 {
 		return
 	}
 	n.core.PumpIRQ(cpu, true)

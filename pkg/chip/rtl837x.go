@@ -15,7 +15,7 @@ var specRTL837x = Spec{
 		FeatureRegBus:        {Status: StatusSupported, Notes: "32-bit switchcore + SDS (0x93/0x94) + SMI (0xC2..0xC5)"},
 		FeatureDynamicClock:  {Status: StatusSupported, Notes: "Reg 0x6040[5:4] clock divider (125 / 62.5 / 31.25 / 20.8 MHz)"},
 		FeaturePortLinkIRQ:   {Status: StatusSupported, Notes: "Reg 0x5F84/0x5F34/0x5F30 EX0 (int0_n) link-change IRQ (level & edge)"},
-		FeatureNICDMA:        {Status: StatusSupported, Notes: "0x2800 RX / 0x1000 TX rings, 0x8899 v4 tags, checksum offload, EX1"},
+		FeatureNICDMA:        {Status: StatusSupported, Notes: "Configurable RX/TX rings (0x7844/0x7848), enables/filters (0x785C/0x7860), 0x8899 v4 tag ctrl/reason (0x6720/0x603C), 0x6724 trap target, RX flags, split TX offloads, EX1"},
 		FeaturePHYMDIO:       {Status: StatusSupported, Notes: "Clause 45 copper PHY + SerDes indirect/direct pages"},
 		FeatureSoftReset:     {Status: StatusSupported, Notes: "RegReset chip reset (bit 0) and NIC reset (bit 2)"},
 		FeatureMIB:           {Status: StatusSupported, Notes: "Per-port byte/pkt/discard MIB counters via RegStatGet"},

@@ -118,7 +118,13 @@ func (n *NIC) HandleASICWrite(reg uint16, val uint16) {
 // InjectRXFrame wraps ethFrame in an 8-byte 0x8899 v4 CPU tag and 8-byte big-endian-length RX
 // ring descriptor, staging or queuing it for DW8051 consumption. It returns false when dropped.
 func (n *NIC) InjectRXFrame(ethFrame []byte, srcPort byte) bool {
-	return n.core.InjectRXFrame(ethFrame, srcPort)
+	return n.InjectRXFrameWithReason(ethFrame, srcPort, 0)
+}
+
+// InjectRXFrameWithReason wraps ethFrame with the given 0x8899 v4 CPU tag reason byte and
+// 8-byte big-endian-length RX ring descriptor. It returns false when dropped.
+func (n *NIC) InjectRXFrameWithReason(ethFrame []byte, srcPort, reason byte) bool {
+	return n.core.InjectRXFrameWithReason(ethFrame, srcPort, reason)
 }
 
 // PumpIRQ asserts External Interrupt 1 (TCON.3 / IE1) while NIC_IMS.RXIS is set

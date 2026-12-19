@@ -13,9 +13,18 @@ import (
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
+func enableRTL837xNICAndTrap(a *rtl837x.ASIC) {
+	a.Regs[rtl837x.RegExtCPUCtrl] = rtl837x.CPUPort
+	a.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
+	a.Regs[rtl837x.RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
+	a.Regs[rtl837x.RegCPUTagCtrl] = regmap.RTL837xCPUTagIntEnBit
+	a.Regs[rtl837x.RegCPUTagAwareCtrl] = 1 << rtl837x.CPUPort
+}
+
 func prepareRTL837xVendorL2(f fabric.Fabric) {
 	rf := f.(*rtl837x.Fabric)
 	a := rf.ASIC
+	enableRTL837xNICAndTrap(a)
 	topo := rf.Topology()
 	allPorts := uint32(topo.FrontPortMask) | (uint32(1) << topo.CPUPort)
 
@@ -481,6 +490,7 @@ func TestFabricConformance(t *testing.T) {
 				if err != nil {
 					t.Fatalf("rtl837x.NewFabric: %v", err)
 				}
+				enableRTL837xNICAndTrap(f.(*rtl837x.Fabric).ASIC)
 				return f
 			},
 			PrepareL2:           prepareRTL837xVendorL2,
@@ -518,6 +528,7 @@ func TestFabricConformance(t *testing.T) {
 				if err != nil {
 					t.Fatalf("rtl837x.NewFabric: %v", err)
 				}
+				enableRTL837xNICAndTrap(f.(*rtl837x.Fabric).ASIC)
 				return f
 			},
 			PrepareL2:           prepareRTL837xVendorL2,

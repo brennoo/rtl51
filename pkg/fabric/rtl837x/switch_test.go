@@ -6,6 +6,7 @@ import (
 	"math/bits"
 	"testing"
 
+	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
@@ -52,6 +53,11 @@ func programVendorRegs(a *ASIC) {
 	}
 	a.Regs[RegL2PortLimitAct] = 1
 	a.Regs[RegACLActCtrl+4*aclRuleLACP] = 0x24
+	a.Regs[RegExtCPUCtrl] = CPUPort
+	a.Regs[RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
+	a.Regs[RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
+	a.Regs[RegCPUTagCtrl] = regmap.RTL837xCPUTagIntEnBit
+	a.Regs[RegCPUTagAwareCtrl] = uint32(cpuMask)
 }
 
 // newVendorSwitch programs the forwarding registers as vendor firmware leaves them after boot [PROBE].
@@ -1092,5 +1098,68 @@ func TestUnsupportedReporting(t *testing.T) {
 		if !got[want] {
 			t.Fatalf("missing unsupported event %q; snapshot=%+v", want, tracker.Snapshot())
 		}
+	}
+}
+
+func TestSwitchTrapTargetAndReasons(t *testing.T) {
+	sw, a := newVendorSwitch(t, chip8373)
+	for p := range uint8(CPUPort) {
+		a.SetPortAttached(p, true)
+	}
+
+	// Default 0x6724 = 0xF drops RMA and STP-blocked BPDU traps.
+	a.Regs[RegExtCPUCtrl] = regmap.RTL837xExtCPUDefault
+	a.Regs[RegRMACtrl00] = 0x10
+	bpdu := eth(rma(0x00), macA, -1, 0x0026, 0x01)
+	if out := sw.Ingress(1, bpdu); out != nil {
+		t.Fatalf("0x6724=0xF did not drop RMA trap: %+v", out)
+	}
+	a.Regs[RegMSTPState] &^= 3 << 2 // port 1 disabled
+	if out := sw.Ingress(1, bpdu); out != nil {
+		t.Fatalf("0x6724=0xF did not drop STP-disabled BPDU trap: %+v", out)
+	}
+	a.Regs[RegMSTPState] |= 3 << 2
+
+	// 0x6724 = 9 routes RMA & LLDP traps to CPU port with expected reason codes.
+	a.Regs[RegExtCPUCtrl] = CPUPort
+	out := sw.Ingress(1, bpdu)
+	if len(out) != 1 || out[0].Port != CPUPort || out[0].Reason != TrapReasonRMA {
+		t.Fatalf("RMA trap = %+v, want Port=9 Reason=0x%02X", out, TrapReasonRMA)
+	}
+	a.Regs[RegRMACfg] = 8
+	a.Regs[RegRMACtrlLLDP] = 0x10
+	out = sw.Ingress(1, eth(rma(0x0E), macA, -1, 0x88CC, 0x01))
+	if len(out) != 1 || out[0].Port != CPUPort || out[0].Reason != TrapReasonLLDP {
+		t.Fatalf("LLDP trap = %+v, want Port=9 Reason=0x%02X", out, TrapReasonLLDP)
+	}
+
+	// 0x6724 = front port 5 routes traps to port 5 (with external CPU tag when EXT_CPUTAG_EN=1).
+	a.Regs[RegExtCPUCtrl] = 5
+	a.Regs[RegCPUTagCtrl] = regmap.RTL837xCPUTagIntEnBit | regmap.RTL837xCPUTagExtEnBit
+	out = sw.Ingress(1, bpdu)
+	if len(out) != 1 || out[0].Port != 5 || out[0].Reason != TrapReasonRMA {
+		t.Fatalf("ext CPU trap = %+v, want Port=5 Reason=0x%02X", out, TrapReasonRMA)
+	}
+	if out[0].Frame[12] != 0x88 || out[0].Frame[13] != 0x99 || out[0].Frame[15] != TrapReasonRMA {
+		t.Fatalf("ext CPU frame missing 0x8899 tag/reason: % X", out[0].Frame[:20])
+	}
+
+	// ACL rule 58 LACP always traps to internal CPU port 9 with TrapReasonACL.
+	out = sw.Ingress(1, eth(rma(0x02), macA, -1, 0x8809, 0x01))
+	if len(out) != 1 || out[0].Port != CPUPort || out[0].Reason != TrapReasonACL {
+		t.Fatalf("ACL LACP trap = %+v, want Port=9 Reason=0x%02X", out, TrapReasonACL)
+	}
+
+	// 0x50BC IGMP_TRAP_CTRL controls internal/external CPU routing with TrapReasonIGMP.
+	a.Regs[RegIGMPPortCtrl+4*1] = 0x2A
+	report := eth([6]byte{0x01, 0x00, 0x5E, 0x01, 0x02, 0x03}, macA, -1, 0x0800, ipv4([4]byte{239, 1, 2, 3}, 2, 0x16, 0, 0, 0, 239, 1, 2, 3)...)
+	a.Regs[RegIGMPTrapCtrl] = regmap.RTL837xIGMPTrapIntCPUBit | regmap.RTL837xIGMPTrapExtCPUBit
+	out = sw.Ingress(1, report)
+	if len(out) != 2 || out[0].Port != CPUPort || out[0].Reason != TrapReasonIGMP || out[1].Port != 5 || out[1].Reason != TrapReasonIGMP {
+		t.Fatalf("IGMP dual CPU trap = %+v, want Port=9 and Port=5 with Reason=0x%02X", out, TrapReasonIGMP)
+	}
+	a.Regs[RegIGMPTrapCtrl] = 0
+	if out := sw.Ingress(1, report); out != nil {
+		t.Fatalf("IGMP with CPU_PMSK=0 should drop, got %+v", out)
 	}
 }
