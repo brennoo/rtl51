@@ -77,11 +77,11 @@ const (
 	RegL2DataOutA      = regmap.RTL837xL2DataOutA
 	RegL2DataOutB      = regmap.RTL837xL2DataOutB
 	RegL2DataOutC      = regmap.RTL837xL2DataOutC
-	RegIntrLinkSts     = regmap.RTL837xIntrLinkSts  // bits 9:0: W1C per-port link-change pending status
-	RegIntrLinkMask    = regmap.RTL837xIntrLinkMask // bits 9:0: per-port link-change interrupt enable mask
-	RegIntrGlbCtrl     = regmap.RTL837xIntrGlbCtrl  // bit 1 (0x02): global link-change EX0 enable
-	RegIntrMiscCtrl    = regmap.RTL837xIntrMiscCtrl // misc switchcore interrupt control (init clears/sets bits 20:19)
-	RegClkCtrl         = regmap.RTL837xClkCtrl      // bits 5:4: DW8051 clock selector (0=125MHz, 1=62.5MHz, 2=31.25MHz, 3=20.8MHz)
+	RegIntrLinkSts     = regmap.RTL837xIntrLinkSts     // bits 9:0: W1C per-port link-change pending status
+	RegIntrLinkMask    = regmap.RTL837xIntrLinkMask    // bits 9:0: per-port link-change interrupt enable mask
+	RegIntrGlbCtrl     = regmap.RTL837xIntrGlbCtrl     // bit 1 (0x02): global link-change EX0 enable
+	RegIntrMiscCtrl    = regmap.RTL837xIntrMiscCtrl    // misc switchcore interrupt control (init clears/sets bits 20:19)
+	RegClkCtrl         = regmap.RTL837xClkCtrl         // bits 5:4: DW8051 clock selector (0=125MHz, 1=62.5MHz, 2=31.25MHz, 3=20.8MHz)
 	RegSMIPortMask     = regmap.RTL837xSMIPortMask     // bitmask of copper PHY ports polled over SMI [PROBE]
 	RegIGMPTrapCtrl    = regmap.RTL837xIGMPTrapCtrl    // bits 17:16 CPU_PMSK, bits 2:0 PRI
 	RegCPUTagTPIDCtrl  = regmap.RTL837xCPUTagTPIDCtrl  // 0x8899 TPID

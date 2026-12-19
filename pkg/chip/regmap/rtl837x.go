@@ -134,24 +134,24 @@ const (
 	RTL837xExtCPUDefault        uint32 = 0x0000000F
 
 	// NIC ring bounds and control registers (0x7844, 0x7848, 0x785C, 0x7860)
-	RTL837xNICRingStopMask     uint32 = 0x7FF
-	RTL837xNICRXStopDefault    uint32 = 0x04FF
-	RTL837xNICTXStopDefault    uint32 = 0x06FF
-	RTL837xNICRXCtrlEnBit      uint32 = 1 << 0
-	RTL837xNICRXCtrlRMCRCBit   uint32 = 1 << 1 // strip FCS on RX; no-op on FCS-less emulated wire frames (kept for 0x0000201E reset fidelity)
-	RTL837xNICRXCtrlCRCErrBit  uint32 = 1 << 2 // accept bad-FCS frames; no-op on FCS-less emulated wire frames (kept for register fidelity)
-	RTL837xNICRXCtrlL3ErrBit   uint32 = 1 << 3
-	RTL837xNICRXCtrlL4ErrBit   uint32 = 1 << 4
-	RTL837xNICRXCtrlPPSShift          = 8
-	RTL837xNICRXCtrlPPSMask    uint32 = 0x3
-	RTL837xNICRXCtrlMCBit      uint32 = 1 << 10
-	RTL837xNICRXCtrlBCBit      uint32 = 1 << 11
-	RTL837xNICRXCtrlARPBit     uint32 = 1 << 12
-	RTL837xNICRXCtrlAllBit     uint32 = 1 << 13
-	RTL837xNICRXCtrlMTUShift          = 16
-	RTL837xNICRXCtrlMTUMask    uint32 = 0x3
-	RTL837xNICRXCtrlPadBit     uint32 = 1 << 18 // 64B zero padding control; Horaco silicon runs RXPAD=0 (no-op vs standard 60/68B min frame length)
-	RTL837xNICRXCtrlDefault    uint32 = 0x0000201E
-	RTL837xNICTXCtrlEnBit      uint32 = 1 << 0
+	RTL837xNICRingStopMask      uint32 = 0x7FF
+	RTL837xNICRXStopDefault     uint32 = 0x04FF
+	RTL837xNICTXStopDefault     uint32 = 0x06FF
+	RTL837xNICRXCtrlEnBit       uint32 = 1 << 0
+	RTL837xNICRXCtrlRMCRCBit    uint32 = 1 << 1 // strip FCS on RX; no-op on FCS-less emulated wire frames (kept for 0x0000201E reset fidelity)
+	RTL837xNICRXCtrlCRCErrBit   uint32 = 1 << 2 // accept bad-FCS frames; no-op on FCS-less emulated wire frames (kept for register fidelity)
+	RTL837xNICRXCtrlL3ErrBit    uint32 = 1 << 3
+	RTL837xNICRXCtrlL4ErrBit    uint32 = 1 << 4
+	RTL837xNICRXCtrlPPSShift           = 8
+	RTL837xNICRXCtrlPPSMask     uint32 = 0x3
+	RTL837xNICRXCtrlMCBit       uint32 = 1 << 10
+	RTL837xNICRXCtrlBCBit       uint32 = 1 << 11
+	RTL837xNICRXCtrlARPBit      uint32 = 1 << 12
+	RTL837xNICRXCtrlAllBit      uint32 = 1 << 13
+	RTL837xNICRXCtrlMTUShift           = 16
+	RTL837xNICRXCtrlMTUMask     uint32 = 0x3
+	RTL837xNICRXCtrlPadBit      uint32 = 1 << 18 // 64B zero padding control; Horaco silicon runs RXPAD=0 (no-op vs standard 60/68B min frame length)
+	RTL837xNICRXCtrlDefault     uint32 = 0x0000201E
+	RTL837xNICTXCtrlEnBit       uint32 = 1 << 0
 	RTL837xNICTXCtrlLoopbackBit uint32 = 1 << 1
 )

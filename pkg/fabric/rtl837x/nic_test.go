@@ -255,9 +255,9 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 
 	// RXPPS unicast filter modes 0..3.
 	for _, tc := range []struct {
-		pps      uint32
-		wantSw   bool
-		wantOth  bool
+		pps     uint32
+		wantSw  bool
+		wantOth bool
 	}{
 		{0, false, false},
 		{1, true, false},
