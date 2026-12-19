@@ -99,8 +99,15 @@ func TestNICResetBitResetsOnlyNIC(t *testing.T) {
 	if v, _ := f.NIC.HandleASICRead(rtl837x.RegNICRXBuffData); v != 0 {
 		t.Fatalf("NIC RX buffer = %d after NIC reset, want 0", v)
 	}
+	if v, _ := f.NIC.HandleASICRead(rtl837x.RegNICTXCurrPkt); v != regmap.RTL837xNICSoftResetTXSlot {
+		t.Fatalf("RegNICTXCurrPkt = 0x%X after NIC reset, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
+	}
+	if v, _ := f.NIC.HandleASICRead(rtl837x.RegCPUTXCurrPkt); v != regmap.RTL837xNICSoftResetTXSlot {
+		t.Fatalf("RegCPUTXCurrPkt = 0x%X after NIC reset, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
+	}
+	f.ASIC.WriteReg(rtl837x.RegNICRXBuffCtrl, regmap.RTL837xNICRXStopDefault)
 	if v, _ := f.NIC.HandleASICRead(rtl837x.RegCPUTXCurrPkt); v != regmap.RTL837xNICRXStopDefault+1 {
-		t.Fatalf("NIC TX slot = %d after NIC reset, want %d", v, regmap.RTL837xNICRXStopDefault+1)
+		t.Fatalf("RegCPUTXCurrPkt after 0x7848 write = 0x%X, want 0x%X", v, regmap.RTL837xNICRXStopDefault+1)
 	}
 	if f.NIC.Core().RXQueueLen() != 0 || f.NIC.Core().IntStatus() != 0 {
 		t.Fatal("NICCore queues/int status not cleared by NIC reset")

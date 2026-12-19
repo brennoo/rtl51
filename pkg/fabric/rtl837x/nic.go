@@ -2,6 +2,7 @@ package rtl837x
 
 import (
 	"bytes"
+	"sync/atomic"
 
 	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/mcs51"
@@ -26,8 +27,9 @@ const (
 
 // NIC emulates the RTL8372/RTL8373 CPU port ring buffer DMA engine over soc.NICCore.
 type NIC struct {
-	asic *ASIC
-	core *soc.NICCore
+	asic       *ASIC
+	core       *soc.NICCore
+	txPtrReset atomic.Bool
 
 	// OnTXFrame is invoked whenever the 8051 transmits an Ethernet frame: eth has its 0x8899 CPU tag
 	// already stripped (when CPU tag aware) and requested checksums offloaded; tag/hasTag are the parsed fields.
@@ -106,8 +108,17 @@ func (n *NIC) Core() *soc.NICCore {
 
 // Reset clears the NIC DMA rings, queued RX frames, and ring pointers while preserving active CSR bounds.
 func (n *NIC) Reset() {
+	n.txPtrReset.Store(false)
 	n.core.Reset()
 	n.applyRingBounds()
+}
+
+// SoftReset emulates standalone SW_NIC_RST (0x0024 bit 2): it clears DMA rings and queues while preserving
+// active CSR bounds and resetting 0x7884/0x7890 to 0x0400 until a subsequent 0x7848 write re-latches rxStop+1.
+func (n *NIC) SoftReset() {
+	n.core.Reset()
+	n.applyRingBounds()
+	n.txPtrReset.Store(true)
 }
 
 // AttachSFRs hooks SFR_NIC_CTRL (0xB7) onto cpu for XDATA <-> NIC ring DMA transfers.
@@ -127,6 +138,9 @@ func (n *NIC) HandleASICRead(reg uint16) (uint32, bool) {
 	case RegNICTXBuffAvail:
 		return uint32(n.core.TXAvailableSlots()), true
 	case RegCPUTXCurrPkt, RegNICTXCurrPkt:
+		if n.txPtrReset.Load() {
+			return regmap.RTL837xNICSoftResetTXSlot, true
+		}
 		return uint32(n.core.TXSlot()), true
 	default:
 		return 0, false
@@ -139,7 +153,10 @@ func (n *NIC) HandleASICWrite(reg uint16, val uint32) {
 		return
 	}
 	switch reg {
-	case RegNICBuffSizeCtrl, RegNICRXBuffCtrl:
+	case RegNICRXBuffCtrl:
+		n.txPtrReset.Store(false)
+		n.applyRingBounds()
+	case RegNICBuffSizeCtrl:
 		n.applyRingBounds()
 	case RegNICRXCmd:
 		if (val & 1) != 0 {

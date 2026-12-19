@@ -377,7 +377,8 @@ func TestNICCPUTagControlAndAwareMask(t *testing.T) {
 
 func TestNICDynamicRingBoundsAndReset(t *testing.T) {
 	n, a := newEnabledNIC(chip8373)
-	a.OnNICReset = n.Reset
+	a.OnNICReset = n.SoftReset
+	a.OnSwitchReset = n.Reset
 
 	// Configure Horaco runtime bounds: RX 0x2FF (768 slots), TX 0x3FE (255 slots at base 0x300).
 	a.WriteReg(RegNICRXBuffCtrl, 0x2FF)
@@ -401,7 +402,7 @@ func TestNICDynamicRingBoundsAndReset(t *testing.T) {
 		t.Fatalf("wrap TX sent=%d resyncs=%d, want 35, 0", sent, n.TXResyncs())
 	}
 
-	// Standalone SW_NIC_RST (ResetNICBit) preserves active NIC CSR bounds/controls and resets TX pointer to txBase.
+	// Standalone SW_NIC_RST (ResetNICBit) preserves active NIC CSR bounds/controls and resets 0x7884/0x7890 to 0x400.
 	rxCtrl := a.Regs[RegNICRXCtrl]
 	txCtrl := a.Regs[RegNICTXCtrl]
 	a.WriteReg(RegReset, ResetNICBit)
@@ -412,11 +413,23 @@ func TestNICDynamicRingBoundsAndReset(t *testing.T) {
 		t.Fatalf("SW_NIC_RST altered NIC CSRs: RXB=0x%X TXB=0x%X RXC=0x%X TXC=0x%X",
 			a.Regs[RegNICRXBuffCtrl], a.Regs[RegNICBuffSizeCtrl], a.Regs[RegNICRXCtrl], a.Regs[RegNICTXCtrl])
 	}
-	if v := a.ReadReg(RegCPUTXCurrPkt); v != 0x300 {
-		t.Fatalf("RegCPUTXCurrPkt after SW_NIC_RST = 0x%X, want 0x300", v)
+	if v := a.ReadReg(RegNICTXCurrPkt); v != regmap.RTL837xNICSoftResetTXSlot {
+		t.Fatalf("RegNICTXCurrPkt after SW_NIC_RST = 0x%X, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
+	}
+	if v := a.ReadReg(RegCPUTXCurrPkt); v != regmap.RTL837xNICSoftResetTXSlot {
+		t.Fatalf("RegCPUTXCurrPkt after SW_NIC_RST = 0x%X, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
 	}
 	if v := a.ReadReg(RegNICTXBuffAvail); v != 0xFF {
 		t.Fatalf("RegNICTXBuffAvail after SW_NIC_RST = 0x%X, want 0xFF", v)
+	}
+
+	// Writing 0x7848 re-latches 0x7884/0x7890 to rxStop+1 (0x300).
+	a.WriteReg(RegNICRXBuffCtrl, 0x2FF)
+	if v := a.ReadReg(RegNICTXCurrPkt); v != 0x300 {
+		t.Fatalf("RegNICTXCurrPkt after 0x7848 write = 0x%X, want 0x300", v)
+	}
+	if v := a.ReadReg(RegCPUTXCurrPkt); v != 0x300 {
+		t.Fatalf("RegCPUTXCurrPkt after 0x7848 write = 0x%X, want 0x300", v)
 	}
 
 	// Full switchcore reset restores defaults (0x4FF / 0x7FE -> base 0x500, avail 0x2FF).
@@ -427,6 +440,9 @@ func TestNICDynamicRingBoundsAndReset(t *testing.T) {
 		a.Regs[RegNICTXCtrl] != 0 {
 		t.Fatalf("switch reset did not restore NIC defaults: RXB=0x%X TXB=0x%X RXC=0x%X TXC=0x%X",
 			a.Regs[RegNICRXBuffCtrl], a.Regs[RegNICBuffSizeCtrl], a.Regs[RegNICRXCtrl], a.Regs[RegNICTXCtrl])
+	}
+	if v := a.ReadReg(RegNICTXCurrPkt); v != 0x500 {
+		t.Fatalf("RegNICTXCurrPkt after switch reset = 0x%X, want 0x500", v)
 	}
 	if v := a.ReadReg(RegCPUTXCurrPkt); v != 0x500 {
 		t.Fatalf("RegCPUTXCurrPkt after switch reset = 0x%X, want 0x500", v)
