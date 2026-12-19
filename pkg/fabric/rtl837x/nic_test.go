@@ -401,20 +401,38 @@ func TestNICDynamicRingBoundsAndReset(t *testing.T) {
 		t.Fatalf("wrap TX sent=%d resyncs=%d, want 35, 0", sent, n.TXResyncs())
 	}
 
-	// ResetNICBit restores defaults (0x4FF / 0x6FF -> base 0x500, avail 0x200).
+	// Standalone SW_NIC_RST (ResetNICBit) preserves active NIC CSR bounds/controls and resets TX pointer to txBase.
+	rxCtrl := a.Regs[RegNICRXCtrl]
+	txCtrl := a.Regs[RegNICTXCtrl]
 	a.WriteReg(RegReset, ResetNICBit)
+	if a.Regs[RegNICRXBuffCtrl] != 0x2FF ||
+		a.Regs[RegNICBuffSizeCtrl] != 0x3FE ||
+		a.Regs[RegNICRXCtrl] != rxCtrl ||
+		a.Regs[RegNICTXCtrl] != txCtrl {
+		t.Fatalf("SW_NIC_RST altered NIC CSRs: RXB=0x%X TXB=0x%X RXC=0x%X TXC=0x%X",
+			a.Regs[RegNICRXBuffCtrl], a.Regs[RegNICBuffSizeCtrl], a.Regs[RegNICRXCtrl], a.Regs[RegNICTXCtrl])
+	}
+	if v := a.ReadReg(RegCPUTXCurrPkt); v != 0x300 {
+		t.Fatalf("RegCPUTXCurrPkt after SW_NIC_RST = 0x%X, want 0x300", v)
+	}
+	if v := a.ReadReg(RegNICTXBuffAvail); v != 0xFF {
+		t.Fatalf("RegNICTXBuffAvail after SW_NIC_RST = 0x%X, want 0xFF", v)
+	}
+
+	// Full switchcore reset restores defaults (0x4FF / 0x7FE -> base 0x500, avail 0x2FF).
+	a.WriteReg(RegReset, ResetSwitchBit)
 	if a.Regs[RegNICRXBuffCtrl] != regmap.RTL837xNICRXStopDefault ||
 		a.Regs[RegNICBuffSizeCtrl] != regmap.RTL837xNICTXStopDefault ||
 		a.Regs[RegNICRXCtrl] != regmap.RTL837xNICRXCtrlDefault ||
 		a.Regs[RegNICTXCtrl] != 0 {
-		t.Fatalf("NIC reset did not restore defaults: RXB=0x%X TXB=0x%X RXC=0x%X TXC=0x%X",
+		t.Fatalf("switch reset did not restore NIC defaults: RXB=0x%X TXB=0x%X RXC=0x%X TXC=0x%X",
 			a.Regs[RegNICRXBuffCtrl], a.Regs[RegNICBuffSizeCtrl], a.Regs[RegNICRXCtrl], a.Regs[RegNICTXCtrl])
 	}
 	if v := a.ReadReg(RegCPUTXCurrPkt); v != 0x500 {
-		t.Fatalf("RegCPUTXCurrPkt after reset = 0x%X, want 0x500", v)
+		t.Fatalf("RegCPUTXCurrPkt after switch reset = 0x%X, want 0x500", v)
 	}
-	if v := a.ReadReg(RegNICTXBuffAvail); v != 0x200 {
-		t.Fatalf("RegNICTXBuffAvail after reset = 0x%X, want 0x200", v)
+	if v := a.ReadReg(RegNICTXBuffAvail); v != 0x2FF {
+		t.Fatalf("RegNICTXBuffAvail after switch reset = 0x%X, want 0x2FF", v)
 	}
 }
 

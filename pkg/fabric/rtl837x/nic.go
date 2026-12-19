@@ -19,7 +19,7 @@ const (
 
 const (
 	NICRXRingBytes  = 0x2800 // 0x0000..0x27FF (slots 0x000..0x4FF, 8 bytes/slot)
-	NICTXRingBytes  = 0x1000
+	NICTXRingBytes  = 0x17F8 // 0x2800..0x3FF7 (slots 0x500..0x7FE, 767 slots * 8 bytes)
 	RTLTagEtherType = soc.RTLTagEtherType
 	RTLTagVersion   = soc.RTLTagVersion
 )
@@ -104,9 +104,10 @@ func (n *NIC) Core() *soc.NICCore {
 	return n.core
 }
 
-// Reset clears the NIC DMA rings, queued RX frames, and ring pointers to their power-on state.
+// Reset clears the NIC DMA rings, queued RX frames, and ring pointers while preserving active CSR bounds.
 func (n *NIC) Reset() {
 	n.core.Reset()
+	n.applyRingBounds()
 }
 
 // AttachSFRs hooks SFR_NIC_CTRL (0xB7) onto cpu for XDATA <-> NIC ring DMA transfers.
