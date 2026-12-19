@@ -30,14 +30,69 @@ const (
 	linkSpeed5G    uint32 = 0x6
 )
 
-// RegSDSModeSel (0x7B20) 5-bit SerDes mode encodings [PROBE].
+// RegSDSModeSel (0x7B20) 5-bit SerDes mode/submode encodings and external PHY select bits [PROBE/SDK].
 const (
+	sdsModeSGMII     uint32 = 0x02
 	sdsMode1000BaseX uint32 = 0x04
 	sdsMode100BaseFX uint32 = 0x05
 	sdsModeUSXGMII   uint32 = 0x0D
+	sdsModeHSGMII    uint32 = 0x12
 	sdsMode2500BaseX uint32 = 0x16
 	sdsMode10GBaseR  uint32 = 0x1A
 	sdsModeOff       uint32 = 0x1F
+
+	sdsSubModeUSXGMII uint32 = 0x00
+	sdsSubModeQXGMII  uint32 = 0x02
+
+	sdsModeMask      uint32 = 0x1F
+	sds1ModeShift           = 5
+	sds0SubModeShift        = 10
+	sds1SubModeShift        = 16
+	sds0ExtPHYBit    uint32 = 1 << 21
+	sds1ExtPHYBit    uint32 = 1 << 22
+)
+
+// SerDes indirect register pages, offsets, and status/power-down bit definitions [SDK/SILICON].
+const (
+	sds1GStatusPage   uint32 = 0x01
+	sds1GStatusReg    uint32 = 0x1D
+	sds1GSyncOK       uint16 = 1 << 0
+	sds1GLinkOK       uint16 = 1 << 4
+	sds1GSigOK        uint16 = 1 << 8
+	sds1GLinkUpVal    uint16 = sds1GSyncOK | sds1GLinkOK | sds1GSigOK
+	sds10GStatusPage  uint32 = 0x05
+	sds10GStatusReg   uint32 = 0x00
+	sds10GSyncOK      uint16 = 1 << 0
+	sds10GHiBER       uint16 = 1 << 1
+	sds10GLinkOK      uint16 = 1 << 12
+	sds10GLinkUpVal   uint16 = sds10GSyncOK | sds10GLinkOK
+	sdsSigStatusPage  uint32 = 0x1F
+	sdsSigStatusReg   uint32 = 0x15
+	sdsSigNSQ         uint16 = 1 << 6
+	sdsSigRXIdle      uint16 = 1 << 7
+	sdsPowerCtrlPage  uint32 = 0x20
+	sdsPowerCtrlReg   uint32 = 0x00
+	sdsForceRXEnBit   uint16 = 1 << 4
+	sdsForceRXValBit  uint16 = 1 << 5
+	sdsForcePDEnBit   uint16 = 1 << 6
+	sdsForcePDValBit  uint16 = 1 << 7
+	sdsForceClkEnBit  uint16 = 1 << 10
+	sdsForceClkValBit uint16 = 1 << 11
+)
+
+// Clause 45 / OCP PHY IDs and PHYSR (0xA434) bit encodings [SILICON/SDK].
+const (
+	phyOUIRealtek uint16 = 0x001C
+	phyIDInternal uint16 = 0xC849
+	phyIDRTL8221B uint16 = 0xC848
+
+	phyRegPHYSR      uint32 = 0xA434
+	physrLinkBit     uint16 = 1 << 2
+	physrDuplexBit   uint16 = 1 << 3
+	physrSpeedLShift        = 4
+	physrTXPauseBit  uint16 = 1 << 6
+	physrRXPauseBit  uint16 = 1 << 7
+	physrSpeedHShift        = 9
 )
 
 func linkSpeedForPeer(s PortSpeed) uint32 {
@@ -77,6 +132,99 @@ func sdsLanePort(sdsID uint32) uint8 {
 		return 3
 	}
 	return 8
+}
+
+// portToSDSLane maps front chip port 3 or 8 to its switchcore SerDes lane (0 or 1).
+func portToSDSLane(port uint8) (uint32, bool) {
+	switch port {
+	case 3:
+		return 0, true
+	case 8:
+		return 1, true
+	default:
+		return 0, false
+	}
+}
+
+// hasExtRTL8221B reports whether RegSDSModeSel selects an external RTL8221B PHY on port 3 or 8.
+func (a *ASIC) hasExtRTL8221B(port uint8) bool {
+	switch port {
+	case 3:
+		return a.Regs[RegSDSModeSel]&sds0ExtPHYBit != 0
+	case 8:
+		return a.Regs[RegSDSModeSel]&sds1ExtPHYBit != 0
+	default:
+		return false
+	}
+}
+
+func (a *ASIC) sdsModeAndSubMode(sdsID uint32) (mode, submode uint32) {
+	v := a.Regs[RegSDSModeSel]
+	if sdsID&1 == 1 {
+		return (v >> sds1ModeShift) & sdsModeMask, (v >> sds1SubModeShift) & sdsModeMask
+	}
+	return v & sdsModeMask, (v >> sds0SubModeShift) & sdsModeMask
+}
+
+func sdsForcedPowerDown(p20r0 uint16) bool {
+	if p20r0&sdsForceRXEnBit != 0 && p20r0&sdsForceRXValBit == 0 {
+		return true
+	}
+	if p20r0&sdsForcePDEnBit != 0 && p20r0&sdsForcePDValBit != 0 {
+		return true
+	}
+	return p20r0&sdsForceClkEnBit != 0 && p20r0&sdsForceClkValBit == 0
+}
+
+func (a *ASIC) sdsLaneUp(sdsID uint32) bool {
+	port := sdsLanePort(sdsID)
+	if a.Regs[RegLinksSts]&(uint32(1)<<port) == 0 {
+		return false
+	}
+	if mode, _ := a.sdsModeAndSubMode(sdsID); mode == sdsModeOff {
+		return false
+	}
+	return !sdsForcedPowerDown(a.SDSRegs[(sdsID<<16)|(sdsPowerCtrlPage<<8)|sdsPowerCtrlReg])
+}
+
+func (a *ASIC) syncSDSStatus(sdsID uint32, up bool) {
+	base := sdsID << 16
+	if up {
+		a.SDSRegs[base|(sds1GStatusPage<<8)|sds1GStatusReg] = sds1GLinkUpVal
+		a.SDSRegs[base|(sds10GStatusPage<<8)|sds10GStatusReg] = sds10GLinkUpVal
+		a.SDSRegs[base|(sdsSigStatusPage<<8)|sdsSigStatusReg] = sdsSigNSQ
+		return
+	}
+	a.SDSRegs[base|(sds1GStatusPage<<8)|sds1GStatusReg] = 0
+	a.SDSRegs[base|(sds10GStatusPage<<8)|sds10GStatusReg] = 0
+	a.SDSRegs[base|(sdsSigStatusPage<<8)|sdsSigStatusReg] = sdsSigRXIdle
+}
+
+// synthesizePHYSR synthesizes Clause 45 dev 31 reg 0xA434 (PHYSR) from live copper link state.
+func (a *ASIC) synthesizePHYSR(phyID uint32) uint16 {
+	if phyID >= CPUPort || ChipPortMask(a.Regs[RegModelNameInfo])>>phyID&1 == 0 {
+		return 0
+	}
+	port := uint8(phyID)
+	if _, isSDS := a.portSDSID(port); isSDS || !a.portAttached[port] {
+		return 0
+	}
+	res := a.resolveCopperConfig(port)
+	if !res.AdminEnabled || !res.LinkOK {
+		return 0
+	}
+	spd := linkSpeedForPeer(res.Speed)
+	val := physrLinkBit | uint16((spd&0x3)<<physrSpeedLShift) | uint16(((spd>>2)&0x3)<<physrSpeedHShift)
+	if res.FullDuplex {
+		val |= physrDuplexBit
+		if res.TXPause {
+			val |= physrTXPauseBit
+		}
+		if res.RXPause {
+			val |= physrRXPauseBit
+		}
+	}
+	return val
 }
 
 // isRTL8372Port3 reports whether port is chip port 3 on an RTL8372/RTL8372N, where the port can
@@ -128,13 +276,13 @@ func (a *ASIC) refreshAllFrontPorts() {
 func (a *ASIC) portSDSID(p uint8) (uint32, bool) {
 	smiMask := a.Regs[RegSMIPortMask]
 	if p == 8 {
-		return 1, smiMask&(1<<8) == 0
+		return 1, smiMask&(1<<8) == 0 && !a.hasExtRTL8221B(8)
 	}
 	if a.isRTL8372Port3(p) {
-		if smiMask&(1<<3) != 0 {
+		if smiMask&(1<<3) != 0 || a.hasExtRTL8221B(3) {
 			return 0, false
 		}
-		sds0Mode := a.Regs[RegSDSModeSel] & 0x1F
+		sds0Mode := a.Regs[RegSDSModeSel] & sdsModeMask
 		if sds0Mode == sdsModeUSXGMII {
 			return 0, false
 		}
@@ -167,6 +315,9 @@ func (a *ASIC) refreshPortStatus(port uint8) {
 		a.Regs[RegLinksDuplex] &^= bit
 		a.Regs[RegLinksPause] &^= bit
 		a.Regs[RegLinksRXPause] &^= bit
+		if sdsID, ok := portToSDSLane(port); ok {
+			a.syncSDSStatus(sdsID, false)
+		}
 		return
 	}
 
@@ -225,14 +376,14 @@ func (a *ASIC) refreshPortStatus(port uint8) {
 			a.flushLinkDownPort(port)
 		}
 	}
+	if sdsID, ok := portToSDSLane(port); ok {
+		a.syncSDSStatus(sdsID, a.sdsLaneUp(sdsID))
+	}
 }
 
 func (a *ASIC) resolveSDSConfig(port uint8, sdsID uint32) (adminEnabled, linkOK bool, speed uint32, fullDuplex, flowCtrl bool) {
-	mode := a.Regs[RegSDSModeSel] & 0x1F
-	if sdsID == 1 {
-		mode = (a.Regs[RegSDSModeSel] >> 5) & 0x1F
-	}
-	if mode == sdsModeOff {
+	mode, submode := a.sdsModeAndSubMode(sdsID)
+	if mode == sdsModeOff || sdsForcedPowerDown(a.SDSRegs[(sdsID<<16)|(sdsPowerCtrlPage<<8)|sdsPowerCtrlReg]) {
 		return false, false, 0, false, false
 	}
 
@@ -241,12 +392,35 @@ func (a *ASIC) resolveSDSConfig(port uint8, sdsID uint32) (adminEnabled, linkOK 
 	case sdsMode100BaseFX:
 		speed = linkSpeed100M
 		flowCtrl = a.SDSRegs[(sdsID<<16)|(0x02<<8)|0x04]&0x0C00 != 0
+	case sdsModeSGMII:
+		if peer != SpeedAuto {
+			speed = linkSpeedForPeer(min(peer, Speed1000M))
+		} else {
+			speed = linkSpeed1000M
+		}
+		flowCtrl = a.SDSRegs[(sdsID<<16)|(0x02<<8)|0x04]&0x0180 != 0
 	case sdsMode1000BaseX:
 		speed = linkSpeed1000M
+		flowCtrl = a.SDSRegs[(sdsID<<16)|(0x02<<8)|0x04]&0x0180 != 0
+	case sdsModeHSGMII:
+		speed = linkSpeed2500M
 		flowCtrl = a.SDSRegs[(sdsID<<16)|(0x02<<8)|0x04]&0x0180 != 0
 	case sdsMode2500BaseX:
 		speed = linkSpeed2500M
 		flowCtrl = a.SDSRegs[(sdsID<<16)|(0x02<<8)|0x04]&0x0180 != 0
+	case sdsModeUSXGMII:
+		if submode == sdsSubModeQXGMII {
+			if peer != SpeedAuto {
+				speed = linkSpeedForPeer(min(peer, Speed2500M))
+			} else {
+				speed = linkSpeed2500M
+			}
+		} else if peer != SpeedAuto {
+			speed = linkSpeedForPeer(peer)
+		} else {
+			speed = linkSpeed10G
+		}
+		flowCtrl = a.SDSRegs[(sdsID<<16)|(0x1F<<8)|0x0B]&0x000C != 0
 	case sdsMode10GBaseR, 0:
 		if peer != SpeedAuto {
 			speed = linkSpeedForPeer(peer)
@@ -275,7 +449,7 @@ func (a *ASIC) resolveCopperConfig(port uint8) fabric.LinkResult {
 	mgAdv := a.PHYRegs[(phy<<24)|(7<<16)|0x0020]
 
 	maxSpeed := Speed2500M
-	if a.isRTL8372Port3(port) {
+	if a.isRTL8372Port3(port) && !a.hasExtRTL8221B(port) {
 		maxSpeed = Speed10G
 	}
 	return fabric.ResolveCopperLink(fabric.CopperConfig{
