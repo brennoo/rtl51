@@ -19,3 +19,7 @@
 | `Hasivo-PoE-e59d1282.bin` | `update` | Hasivo PoE 4+2 port (`v1-algo1` OTP, `Hs2021cfgmg` login, `pse_system.cgi`, `pse_port.cgi`, `timed_reboot.cgi`) |
 | `rtlplayground_v0_1_alpha_4c_2s.bin` | `full-rtlplayground` | Open-source RTLPlayground v0.1 alpha 4+2 port RTL8372 (`115200` baud CLI, JSON API) |
 | `rtlplayground_v0_1_alpha_5_8c_1s.bin` | `full-rtlplayground` | Open-source RTLPlayground v0.1 alpha 8+1 port RTL8373 (`115200` baud CLI, JSON API) |
+| `TL-SG105Ev4_en_1.0.0_[20181120-rel40476]_up.bin` | `update` | TP-Link TL-SG105E v4.0 5-port RTL8367C (`38400` baud, RSA-1024 SignCheck) |
+| `TL-SG108Ev4.0_en_1.0.0_[20211021-rel.58928]_up.bin` | `update` | TP-Link TL-SG108E v4.0 8-port RTL8370B (`38400` baud, RSA-1024 SignCheck) |
+| `TL-SG105E(UN) 5.0_1.0.0 Build 20250710 Rel.71066_up.bin` | `update` | TP-Link TL-SG105E v5.0 5-port RTL8367S (`38400` baud, RSA-1024 SignCheck) |
+| `SG108PE(UN) 5.0_1.0.1 Build 20260929 Rel.57069_up.bin` | `update` | TP-Link TL-SG108PE v5.0 8-port PoE RTL8370B (`38400` baud, RSA-1024 SignCheck) |

@@ -15,3 +15,7 @@ https://img.staticdj.com/885c6bb30a2701bcebd03087303e6129.zip,HRRF_V200.1.31_ZX3
 https://cnres.appracle.com/e59d1282882446319ec28267cf94b4da.bin,Hasivo-PoE-e59d1282.bin,f8ccfb917579d1ce6f541b557acc5c8b1eb40f8c202d7a0233309a0e787bee00
 https://github.com/RTLPlayground/firmware/releases/download/v0_1_alpha/rtlplayground_v0_1_alpha_4c_2s.bin,rtlplayground_v0_1_alpha_4c_2s.bin,e0f6e9c5a57eb23648b70e6f4ec4e24cb8e6a96a14596bd65cec013897bb3ddf
 https://github.com/RTLPlayground/firmware/releases/download/v0_1_alpha/rtlplayground_v0_1_alpha_5_8c_1s.bin,rtlplayground_v0_1_alpha_5_8c_1s.bin,2cf487fe3aa6fa70d3851e3add5696e9e0534526517c9c8a3a281ddb901588b0
+https://static.tp-link.com/2018/201811/20181130/TL-SG105E(UN)_V4_20181120.zip,TL-SG105Ev4_en_1.0.0_[20181120-rel40476]_up.bin,abdb582bab431c7497dc801d13799e9801ac0344bdf639968ba19f73c1a9ee03
+https://static.tp-link.com/upload/firmware/2021/202111/20211116/TL-SG108E(UN)_V4_20211021.zip,TL-SG108Ev4.0_en_1.0.0_[20211021-rel.58928]_up.bin,98994cca956273d1243e7bbc07b5d04274b3338f1f1f28d351352ad95956ed55
+https://static.tp-link.com/upload/firmware/2025/202510/20251010/TL-SG105E(UN)_V5.0_1.0.0%20Build%2020250710.zip,TL-SG105E(UN) 5.0_1.0.0 Build 20250710 Rel.71066_up.bin,89526227218c5556add3a053e53f2d61237dab883e3df9b58fdb270099391e8b
+https://static.tp-link.com/upload/firmware/2026/202611/20261110/TL-SG108PE(UN)_5.40_1.0.1%20Build%2020260929.zip,SG108PE(UN) 5.0_1.0.1 Build 20260929 Rel.57069_up.bin,484f9bdcc159c61f594be7d01a25164e516200b14b2414e7da32f434ca9102e2

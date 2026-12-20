@@ -432,13 +432,6 @@ func TestInspectAndProvisionTPLinkFixtures(t *testing.T) {
 		wantMagic     uint32
 	}{
 		{
-			relPath:       "TL-SG108E_V5_Flash.bin",
-			wantContainer: ContainerFull,
-			wantChipID:    0x6368,
-			wantBoard:     "8GT",
-			wantMagic:     0x12341085,
-		},
-		{
 			relPath:       "SG108PE(UN) 5.0_1.0.1 Build 20260929 Rel.57069_up.bin",
 			wantContainer: ContainerUpdate,
 			wantChipID:    0x6368,

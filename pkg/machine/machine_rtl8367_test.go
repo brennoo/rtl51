@@ -283,26 +283,50 @@ func TestRTL8367NetbridgeUDPAndPcap(t *testing.T) {
 	}
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) Contains(s string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Contains(b.buf.Bytes(), []byte(s))
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TP-Link v4/v5 RSA-1024 SignCheck prints "SignCheck Pass." within ~424-465M DW8051 cycles
+// (observed at 450M-464M on TL-SG108E v4.0 tplink.save.bin); 600M provides ~30% headroom.
+const tplinkSignCheckMaxCycles = 600_000_000
+
 func TestBootTPLinkSignCheckPass(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping long firmware boot test in -short mode")
 	}
 
 	fixtures := []string{
-		"TL-SG108E_V5_Flash.bin",
 		"SG108PE(UN) 5.0_1.0.1 Build 20260929 Rel.57069_up.bin",
 		"TL-SG108Ev4.0_en_1.0.0_[20211021-rel.58928]_up.bin",
 		"TL-SG105E(UN) 5.0_1.0.0 Build 20250710 Rel.71066_up.bin",
 		"TL-SG105Ev4_en_1.0.0_[20181120-rel40476]_up.bin",
 	}
 
-	// TP-Link v4 RSA-1024 SignCheck prints "SignCheck Pass." at ~424-465M DW8051 cycles
-	// (observed at 450M-464M on TL-SG108E v4.0 tplink.save.bin); 600M provides ~30% headroom.
-	const maxBootCycles = 600_000_000
 	const batchSteps = 50_000
 
 	for _, relPath := range fixtures {
 		t.Run(relPath, func(t *testing.T) {
+			t.Parallel()
 			p := filepath.Join("..", "..", "firmwares", relPath)
 			testfw.Require(t, p)
 
@@ -317,13 +341,13 @@ func TestBootTPLinkSignCheckPass(t *testing.T) {
 				t.Fatalf("machine.New: %v", err)
 			}
 
-			for m.Cycles() < maxBootCycles {
+			for m.Cycles() < tplinkSignCheckMaxCycles {
 				m.StepBatch(batchSteps)
 				if bytes.Contains(uart.Bytes(), []byte("SignCheck Pass.")) {
 					return
 				}
 			}
-			t.Fatalf("UART output did not reach \"SignCheck Pass.\" within %d cycles:\n%s", maxBootCycles, uart.String())
+			t.Fatalf("UART output did not reach \"SignCheck Pass.\" within %d cycles:\n%s", tplinkSignCheckMaxCycles, uart.String())
 		})
 	}
 }
@@ -334,7 +358,6 @@ func TestBootTPLinkDHCPAndHTTP(t *testing.T) {
 	}
 
 	fixtures := []string{
-		"TL-SG108E_V5_Flash.bin",
 		"SG108PE(UN) 5.0_1.0.1 Build 20260929 Rel.57069_up.bin",
 		"TL-SG108Ev4.0_en_1.0.0_[20211021-rel.58928]_up.bin",
 		"TL-SG105E(UN) 5.0_1.0.0 Build 20250710 Rel.71066_up.bin",
@@ -343,6 +366,7 @@ func TestBootTPLinkDHCPAndHTTP(t *testing.T) {
 
 	for _, relPath := range fixtures {
 		t.Run(relPath, func(t *testing.T) {
+			t.Parallel()
 			p := filepath.Join("..", "..", "firmwares", relPath)
 			testfw.Require(t, p)
 
@@ -351,7 +375,7 @@ func TestBootTPLinkDHCPAndHTTP(t *testing.T) {
 				t.Fatalf("LoadReadOnly: %v", err)
 			}
 
-			var uart bytes.Buffer
+			var uart syncBuffer
 			m, err := machine.New(raw, info, machine.Options{SerialOut: &uart})
 			if err != nil {
 				t.Fatalf("machine.New: %v", err)
@@ -367,6 +391,20 @@ func TestBootTPLinkDHCPAndHTTP(t *testing.T) {
 			}
 			defer bridge.Close()
 
+			// Step synchronously to "SignCheck Pass." with a deterministic cycle budget so
+			// RSA-1024 verification is immune to wall-clock slowdowns (e.g., under -race).
+			passed := false
+			for m.Cycles() < tplinkSignCheckMaxCycles {
+				m.StepBatch(50_000)
+				if uart.Contains("SignCheck Pass.") {
+					passed = true
+					break
+				}
+			}
+			if !passed {
+				t.Fatalf("UART output did not reach \"SignCheck Pass.\" within %d cycles:\n%s", tplinkSignCheckMaxCycles, uart.String())
+			}
+
 			ctx, cancel := context.WithCancel(t.Context())
 			var wg sync.WaitGroup
 			wg.Go(func() {
@@ -381,14 +419,7 @@ func TestBootTPLinkDHCPAndHTTP(t *testing.T) {
 			}()
 
 			deadline := time.Now().Add(60 * time.Second)
-			for !strings.Contains(uart.String(), "SignCheck Pass.") {
-				if time.Now().After(deadline) {
-					t.Fatalf("timed out before SignCheck Pass.:\n%s", uart.String())
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-
-			for time.Now().Before(deadline) {
+			for time.Until(deadline) > 0 {
 				_, pending, _ := m.ReadConfigIP()
 				if !pending {
 					break
@@ -402,16 +433,29 @@ func TestBootTPLinkDHCPAndHTTP(t *testing.T) {
 			}
 			defer ln.Close()
 
-			client := &http.Client{Timeout: 10 * time.Second}
-			resp, err := client.Get("http://" + ln.Addr().String() + "/")
-			if err != nil {
-				t.Fatalf("HTTP GET /: %v", err)
+			client := &http.Client{
+				Timeout:   30 * time.Second,
+				Transport: &http.Transport{DisableKeepAlives: true},
 			}
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(resp.Body)
-			if resp.StatusCode != http.StatusOK || len(body) == 0 {
-				t.Fatalf("HTTP status=%d bodyLen=%d", resp.StatusCode, len(body))
+			var lastErr error
+			var lastStatus, lastBodyLen int
+			for time.Until(deadline) > 0 {
+				resp, err := client.Get("http://" + ln.Addr().String() + "/")
+				if err != nil {
+					lastErr = err
+				} else {
+					body, readErr := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					lastStatus = resp.StatusCode
+					lastBodyLen = len(body)
+					if readErr == nil && resp.StatusCode == http.StatusOK && len(body) > 0 {
+						return
+					}
+					lastErr = readErr
+				}
+				time.Sleep(100 * time.Millisecond)
 			}
+			t.Fatalf("HTTP GET / did not succeed before deadline: status=%d bodyLen=%d err=%v\n%s", lastStatus, lastBodyLen, lastErr, uart.String())
 		})
 	}
 }

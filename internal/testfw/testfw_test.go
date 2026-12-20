@@ -25,8 +25,8 @@ func TestManifestAndReadmeConsistency(t *testing.T) {
 			localNames = append(localNames, name)
 		}
 	}
-	if len(localNames) != len(pinnedLocalFixtures) {
-		t.Fatalf("local TP-Link fixture count = %d, want %d (len(pinnedLocalFixtures))", len(localNames), len(pinnedLocalFixtures))
+	if len(localNames) != 0 {
+		t.Fatalf("local-only fixture count = %d (%v), want 0 (all fixtures must be in firmwares.txt)", len(localNames), localNames)
 	}
 
 	root, err := repoRoot()
@@ -160,11 +160,15 @@ func TestRequireEnforcement(t *testing.T) {
 		}
 	})
 
-	t.Run("missing local-only TP-Link fixture skips even in CI", func(t *testing.T) {
-		p := filepath.Join(tmp, "TL-SG108E_V5_Flash.bin")
-		fatal, skipped, _ := runRequireProbe(t, p, true)
-		if fatal || !skipped {
-			t.Fatalf("got fatal=%v skipped=%v, want skip", fatal, skipped)
+	t.Run("missing TP-Link fixture skips locally and fails in CI", func(t *testing.T) {
+		p := filepath.Join(tmp, "TL-SG105Ev4_en_1.0.0_[20181120-rel40476]_up.bin")
+		fatalLocal, skippedLocal, _ := runRequireProbe(t, p, false)
+		if fatalLocal || !skippedLocal {
+			t.Fatalf("local missing: fatal=%v skipped=%v, want skip", fatalLocal, skippedLocal)
+		}
+		fatalCI, skippedCI, msgCI := runRequireProbe(t, p, true)
+		if !fatalCI || skippedCI || !strings.Contains(msgCI, "required CI firmware image") {
+			t.Fatalf("CI missing: fatal=%v skipped=%v msg=%q, want fatal", fatalCI, skippedCI, msgCI)
 		}
 	})
 }
