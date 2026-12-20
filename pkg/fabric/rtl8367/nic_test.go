@@ -332,7 +332,7 @@ func TestNIC16BitRingBoundsAndNICReset(t *testing.T) {
 	}
 
 	eth := makeIPv4UDPFrame([6]byte{0x02, 0, 0, 0, 0, 1}, [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, 18) // 60B
-	pkt := txPacket16(eth, 0x00)                                                                          // 68B -> 9 slots
+	pkt := txPacket16(eth, 0x00)                                                                           // 68B -> 9 slots
 	xdata := make([]byte, 0x2000)
 	var txCount int
 	n.OnTXFrame = func([]byte, soc.CPUTag, bool) { txCount++ }

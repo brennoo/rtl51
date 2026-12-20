@@ -215,10 +215,10 @@ const (
 
 	RTL8367CPUCtrlTagRXByteCountBit uint16 = 1 << 7
 
-	RTL8367NICIntRXIS        uint16 = 0x0080
-	RTL8367NICIntRXIE        uint16 = 0x0080
-	RTL8367NICRXStopDefault  uint16 = 0x01FF // 512 slots = 4 KB (0x0000..0x0FFF)
-	RTL8367NICTXStopDefault  uint16 = 0x03FF // 512 TX slots = 4 KB (0x1000..0x1FFF)
+	RTL8367NICIntRXIS       uint16 = 0x0080
+	RTL8367NICIntRXIE       uint16 = 0x0080
+	RTL8367NICRXStopDefault uint16 = 0x01FF // 512 slots = 4 KB (0x0000..0x0FFF)
+	RTL8367NICTXStopDefault uint16 = 0x03FF // 512 TX slots = 4 KB (0x1000..0x1FFF)
 
 	RTL8367RLDPEnableBit     uint16 = 1 << 0
 	RTL8367RLDPTxMaskDefault uint16 = 0x07FF
