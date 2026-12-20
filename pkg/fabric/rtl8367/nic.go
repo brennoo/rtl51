@@ -61,14 +61,13 @@ func (n *NIC) applyRingBounds() {
 	if n.asic == nil {
 		return
 	}
-	rxStop := ((n.asic.Regs[RegNICRXBuffCtrlH] & 0xFF) << 8) | (n.asic.Regs[RegNICRXBuffCtrlL] & 0xFF)
-	txStop := ((n.asic.Regs[RegNICTXBuffCtrlH] & 0xFF) << 8) | (n.asic.Regs[RegNICTXBuffCtrlL] & 0xFF)
+	rxStop := (((n.asic.Regs[RegNICRXBuffCtrlH] & 0xFF) << 8) | (n.asic.Regs[RegNICRXBuffCtrlL] & 0xFF)) & regmap.RTL8367NICRXStopMask
+	txStop := (((n.asic.Regs[RegNICTXBuffCtrlH] & 0xFF) << 8) | (n.asic.Regs[RegNICTXBuffCtrlL] & 0xFF)) & regmap.RTL8367NICTXStopMask
 	rxBytes := int(rxStop+1) * 8
+	txBase := rxStop + 1
 	var txBytes int
-	var txBase uint16
 	if txStop > rxStop {
 		txBytes = int(txStop-rxStop) * 8
-		txBase = rxStop + 1
 	}
 	n.core.SetRingBounds(rxBytes, txBytes, txBase)
 }

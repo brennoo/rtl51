@@ -94,20 +94,85 @@ func NewNICCore(cfg NICConfig) *NICCore {
 }
 
 // SetRingBounds dynamically resizes the RX and/or TX DMA rings and updates txBaseSlot.
-// Zero or non-8-byte-aligned sizes leave the respective ring unchanged.
+// Negative or non-8-byte-aligned sizes leave the respective ring unchanged.
+// A zero rxBytes leaves RX unchanged; a zero txBytes disables TX (0 available slots).
 func (n *NICCore) SetRingBounds(rxBytes, txBytes int, txBaseSlot uint16) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if rxBytes > 0 && rxBytes%8 == 0 && rxBytes != len(n.rxRing) {
-		n.rxRing = make([]byte, rxBytes)
-		n.stageNextRXLocked()
-	}
-	if txBytes > 0 && txBytes%8 == 0 && (txBytes != len(n.txRing) || txBaseSlot != n.txBaseSlot) {
-		n.txRing = make([]byte, txBytes)
-		n.txSlots = uint16(txBytes / 8)
-		n.txBaseSlot = txBaseSlot
-		n.txSlot = 0
-		n.txHead = 0
+	var (
+		rxDropped  int
+		txResynced bool
+		txSlot     uint16
+	)
+	func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if rxBytes > 0 && rxBytes%8 == 0 && rxBytes != len(n.rxRing) {
+			n.rxRing = make([]byte, rxBytes)
+			before := len(n.rxQueue)
+			n.stageNextRXLocked()
+			rxDropped = before - len(n.rxQueue)
+		}
+		if txBytes >= 0 && txBytes%8 == 0 && (txBytes != len(n.txRing) || txBaseSlot != n.txBaseSlot) {
+			var pending uint16
+			if n.txSlots > 0 {
+				pending = ringDist(n.txSlot, n.txHead, n.txSlots)
+			}
+			newSlots := uint16(txBytes / 8)
+			switch {
+			case txBytes == 0:
+				n.txRing = nil
+				n.txSlots = 0
+				n.txBaseSlot = txBaseSlot
+				n.txSlot = 0
+				n.txHead = 0
+				if pending > 0 {
+					n.txResyncs++
+					txResynced = true
+				}
+			case pending > 0 && txBaseSlot == n.txBaseSlot && pending < newSlots:
+				newRing := make([]byte, txBytes)
+				if n.txHead >= n.txSlot && int(n.txHead) < int(newSlots) {
+					copy(newRing[int(n.txSlot)*8:int(n.txHead)*8], n.txRing[int(n.txSlot)*8:int(n.txHead)*8])
+				} else {
+					copyFromRing(newRing[:int(pending)*8], n.txRing, int(n.txSlot)*8)
+					n.txSlot = 0
+					n.txHead = pending
+				}
+				n.txRing = newRing
+				n.txSlots = newSlots
+			default:
+				n.txRing = make([]byte, txBytes)
+				n.txSlots = newSlots
+				n.txBaseSlot = txBaseSlot
+				n.txSlot = 0
+				n.txHead = 0
+				if pending > 0 {
+					n.txResyncs++
+					txResynced = true
+				}
+			}
+			txSlot = n.txBaseSlot + n.txSlot
+		}
+	}()
+
+	if tr := n.tracer.Load(); tr.Enabled(TraceNIC) {
+		if rxDropped > 0 {
+			tr.Emit(TraceNIC, TraceEvent{
+				Op:       "rx-drop",
+				Target:   "nic",
+				Value:    uint32(rxDropped),
+				HasValue: true,
+				Detail:   "ring-resize",
+			})
+		}
+		if txResynced {
+			tr.Emit(TraceNIC, TraceEvent{
+				Op:       "tx-resync",
+				Target:   "nic",
+				Value:    uint32(txSlot),
+				HasValue: true,
+				Detail:   "ring-resize",
+			})
+		}
 	}
 }
 
@@ -166,6 +231,11 @@ func (n *NICCore) writeTXDMA(ringOff int, xdata []byte, addr uint16, count int, 
 	func() {
 		n.mu.Lock()
 		defer n.mu.Unlock()
+		if len(n.txRing) == 0 || n.txSlots == 0 {
+			n.txResyncs++
+			resync = true
+			return
+		}
 		off := ringOff
 		if n.txBaseSlot > 0 {
 			baseBytes := int(n.txBaseSlot) * 8
@@ -263,9 +333,10 @@ func (n *NICCore) InjectRXFrameWithReason(ethFrame []byte, srcPort, reason byte)
 	}
 
 	var (
-		accepted  bool
-		qlen      int
-		taggedLen int
+		accepted   bool
+		qlen       int
+		taggedLen  int
+		dropDetail string
 	)
 	func() {
 		n.mu.Lock()
@@ -278,15 +349,22 @@ func (n *NICCore) InjectRXFrameWithReason(ethFrame []byte, srcPort, reason byte)
 		}
 		if len(n.rxQueue) >= limit {
 			qlen = len(n.rxQueue)
+			dropDetail = "queue-full"
 			return
 		}
 
-		n.rxSeq++
 		if insertTag {
 			taggedLen = max(len(ethFrame)+8, minRXLen)
 		} else {
 			taggedLen = max(len(ethFrame), max(minRXLen-8, 60))
 		}
+		if 8+taggedLen > len(n.rxRing) {
+			qlen = len(n.rxQueue)
+			dropDetail = "ring-too-small"
+			return
+		}
+
+		n.rxSeq++
 
 		pkt := make([]byte, 8+taggedLen)
 		pkt[0] = n.rxSeq
@@ -332,7 +410,7 @@ func (n *NICCore) InjectRXFrameWithReason(ethFrame []byte, srcPort, reason byte)
 				Target:   "nic",
 				Value:    uint32(srcPort),
 				HasValue: true,
-				Detail:   "queue-full",
+				Detail:   dropDetail,
 				Fields:   map[string]any{"queueLen": qlen},
 			})
 		}
@@ -497,7 +575,11 @@ func (n *NICCore) PumpIRQ(cpu *mcs51.CPU, rxIEEnabled bool) {
 
 func (n *NICCore) stageNextRXLocked() {
 	clear(n.rxRing)
+	for len(n.rxQueue) > 0 && len(n.rxQueue[0]) > len(n.rxRing) {
+		n.rxQueue = n.rxQueue[1:]
+	}
 	if len(n.rxQueue) == 0 {
+		n.rxIntSts.And(^n.cfg.RXIntBit)
 		return
 	}
 	copy(n.rxRing, n.rxQueue[0])
@@ -511,6 +593,9 @@ func ringDist(from, to, slots uint16) uint16 {
 }
 
 func (n *NICCore) extractTXFrameLocked() (NICTXFrame, bool) {
+	if len(n.txRing) < 8 || n.txSlots == 0 {
+		return NICTXFrame{}, false
+	}
 	ringLen := len(n.txRing)
 	start := int(n.txSlot) * 8
 	offloadFlags := n.txRing[(start+1)%ringLen]

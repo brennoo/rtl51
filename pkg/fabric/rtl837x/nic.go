@@ -94,11 +94,10 @@ func (n *NIC) applyRingBoundsWithBase(txBaseOverride uint16, useOverride bool) {
 	rxStop := n.asic.Regs[RegNICRXBuffCtrl] & regmap.RTL837xNICRingStopMask
 	txStop := n.asic.Regs[RegNICBuffSizeCtrl] & regmap.RTL837xNICRingStopMask
 	rxBytes := int(rxStop+1) * 8
+	txBase := uint16(rxStop + 1)
 	var txBytes int
-	var txBase uint16
 	if txStop > rxStop {
 		txBytes = int(txStop-rxStop) * 8
-		txBase = uint16(rxStop + 1)
 	}
 	if useOverride {
 		txBase = txBaseOverride

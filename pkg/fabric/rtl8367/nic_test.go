@@ -397,3 +397,70 @@ func TestNIC16BitRingBoundsAndNICReset(t *testing.T) {
 		t.Fatalf("missing nic-reset trace event: %q", s)
 	}
 }
+
+func TestNIC16BitRingBoundsValidation(t *testing.T) {
+	a := NewASIC(ChipIDRTL8367C)
+	n := NewNIC(a)
+	a.OnRegRead = n.HandleASICRead
+	a.OnRegWrite = n.HandleASICWrite
+
+	readPair := func(lo, hi uint16) uint16 {
+		return (a.ReadReg16(hi) << 8) | a.ReadReg16(lo)
+	}
+	eth := makeIPv4UDPFrame([6]byte{0x02, 0, 0, 0, 0, 1}, [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, 18) // 60B
+	pkt := txPacket16(eth, 0x00)
+	xdata := make([]byte, 0x2000)
+
+	var gotTX int
+	n.OnTXFrame = func([]byte, soc.CPUTag, bool) { gotTX++ }
+
+	// 1. Invalid txStop <= rxStop disables TX and restoring txStop > rxStop re-enables it.
+	a.WriteReg16(RegNICRXBuffCtrlL, 0xFF)
+	a.WriteReg16(RegNICRXBuffCtrlH, 0x03) // rxStop = 0x03FF
+	a.WriteReg16(RegNICTXBuffCtrlL, 0xFF)
+	a.WriteReg16(RegNICTXBuffCtrlH, 0x02) // txStop = 0x02FF <= rxStop
+	if got := readPair(RegNICTXASRL, RegNICTXASRH); got != 0 {
+		t.Fatalf("invalid bounds TXASRH:L = 0x%04X, want 0", got)
+	}
+	txDMA16(n, xdata, 0x0400*8, pkt)
+	a.WriteReg16(RegNICTXCMDR, 1)
+	if gotTX != 0 || n.TXResyncs() != 1 {
+		t.Fatalf("invalid bounds TX: sent=%d resyncs=%d, want (0, 1)", gotTX, n.TXResyncs())
+	}
+
+	a.WriteReg16(RegNICTXBuffCtrlL, 0xFE)
+	a.WriteReg16(RegNICTXBuffCtrlH, 0x04) // txStop = 0x04FE > 0x03FF
+	if got := readPair(RegNICTXASRL, RegNICTXASRH); got != 0x00FF {
+		t.Fatalf("restored bounds TXASRH:L = 0x%04X, want 0x00FF", got)
+	}
+	txDMA16(n, xdata, 0x0400*8, pkt)
+	a.WriteReg16(RegNICTXCMDR, 1)
+	if gotTX != 1 || n.TXResyncs() != 1 {
+		t.Fatalf("restored bounds TX: sent=%d resyncs=%d, want (1, 1)", gotTX, n.TXResyncs())
+	}
+
+	// 2. Out-of-range stop registers clamp to DMA-addressable masks (0x07FF / 0x0FFF).
+	a.WriteReg16(RegNICRXBuffCtrlL, 0xFF)
+	a.WriteReg16(RegNICRXBuffCtrlH, 0xFF) // clamped to 0x07FF -> 0x4000 bytes
+	a.WriteReg16(RegNICTXBuffCtrlL, 0xFF)
+	a.WriteReg16(RegNICTXBuffCtrlH, 0xFF) // clamped to 0x0FFF -> 2048 slots at 0x0800
+	if got := readPair(RegNICCTXCPRL, RegNICCTXCPRH); got != 0x0800 {
+		t.Fatalf("clamped CTXCPRH:L = 0x%04X, want 0x0800", got)
+	}
+	if got := readPair(RegNICTXASRL, RegNICTXASRH); got != 0x0800 {
+		t.Fatalf("clamped TXASRH:L = 0x%04X, want 0x0800", got)
+	}
+
+	// 3. Pending TX packet at 0x0300 survives byte-split 0x1A44=0xFF then 0x1A45=0x04 resize.
+	a.WriteReg16(RegNICRXBuffCtrlL, 0xFF)
+	a.WriteReg16(RegNICRXBuffCtrlH, 0x02) // rxStop = 0x02FF -> txBase = 0x0300
+	a.WriteReg16(RegNICTXBuffCtrlL, 0xFE)
+	a.WriteReg16(RegNICTXBuffCtrlH, 0x03) // txStop = 0x03FE (255 slots)
+	txDMA16(n, xdata, 0x0300*8, pkt)
+	a.WriteReg16(RegNICTXBuffCtrlL, 0xFF) // intermediate txStop = 0x03FF (256 slots)
+	a.WriteReg16(RegNICTXBuffCtrlH, 0x04) // final txStop = 0x04FF (512 slots)
+	a.WriteReg16(RegNICTXCMDR, 1)
+	if gotTX != 2 || n.TXResyncs() != 1 {
+		t.Fatalf("pending TX across L/H resize: sent=%d resyncs=%d, want (2, 1)", gotTX, n.TXResyncs())
+	}
+}
