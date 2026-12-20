@@ -23,7 +23,10 @@ const (
 	tplinkUserConfigOffset = 0x1FF000
 )
 
-var tplinkConfigMagicBytes = [4]byte{0x23, 0x89, 0x23, 0x89}
+var tplinkConfigMagics = [][4]byte{
+	{0x23, 0x89, 0x23, 0x89}, // v4 Easy Smart sys_config magic
+	{0x23, 0x53, 0x23, 0x53}, // v5 Easy Smart sys_config magic ("#S#S")
+}
 
 type tplinkProfile struct{}
 
@@ -113,8 +116,11 @@ func (tplinkProfile) PopulateInfo(data []byte, info *ImageInfo) {
 	if info.Kind == ImageKindFullManaged && len(data) >= ConfigMACOffset+6 {
 		info.MACOffset = ConfigMACOffset
 		info.MAC = bytes.Clone(data[ConfigMACOffset : ConfigMACOffset+6])
-		if ip, _, ok := readFlashConfigIP(tplinkConfigMagicBytes, data, tplinkUserConfigOffset, true, true); ok {
-			info.IP = net.IPv4(ip[0], ip[1], ip[2], ip[3])
+		for _, magic := range tplinkConfigMagics {
+			if ip, _, ok := readFlashConfigIP(magic, data, tplinkUserConfigOffset, true, true); ok {
+				info.IP = net.IPv4(ip[0], ip[1], ip[2], ip[3])
+				break
+			}
 		}
 	}
 
@@ -155,5 +161,10 @@ func (tplinkProfile) ResolveBoard(info ImageInfo) (board.Profile, bool) {
 }
 
 func (tplinkProfile) ReadLiveIP(xdata, flash []byte) (ip [4]byte, dhcpPending, ok bool) {
-	return scanLiveIP(tplinkConfigMagicBytes, true, xdata, flash, tplinkUserConfigOffset)
+	for _, magic := range tplinkConfigMagics {
+		if ip, pending, ok := scanLiveIP(magic, true, xdata, flash, tplinkUserConfigOffset); ok || pending {
+			return ip, pending, ok
+		}
+	}
+	return [4]byte{}, false, false
 }

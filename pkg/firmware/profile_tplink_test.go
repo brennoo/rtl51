@@ -174,52 +174,81 @@ func TestTPLinkInspectExpandUpdateAndOverrideMAC(t *testing.T) {
 			t.Fatalf("seeded model = %q, want TL-SG108PE", model)
 		}
 
-		// Flash user config at 0x1FF000 overrides default IP when DHCP == 0.
-		binary.BigEndian.PutUint32(full[0x1FF000:0x1FF004], 0x23892389)
-		full[0x1FF004] = 0
-		copy(full[0x1FF005:0x1FF009], []byte{192, 168, 50, 10})
-		reInfo, err := Inspect(full, "sg108pe.bin")
-		if err != nil {
-			t.Fatalf("Inspect(with static IP): %v", err)
-		}
-		if reInfo.IP.String() != "192.168.50.10" {
-			t.Fatalf("reInfo.IP = %s, want 192.168.50.10", reInfo.IP)
-		}
+		// Flash user config at 0x1FF000 overrides default IP when DHCP == 0 (both v4 and v5 magics).
+		for _, tc := range []struct {
+			name   string
+			magic  uint32
+			wantIP string
+		}{
+			{"v4", 0x23892389, "192.168.50.10"},
+			{"v5", 0x23532353, "192.168.60.10"},
+		} {
+			binary.BigEndian.PutUint32(full[0x1FF000:0x1FF004], tc.magic)
+			full[0x1FF004] = 0
+			ip := net.ParseIP(tc.wantIP).To4()
+			copy(full[0x1FF005:0x1FF009], ip)
+			reInfo, err := Inspect(full, "sg108pe.bin")
+			if err != nil {
+				t.Fatalf("Inspect(%s static IP): %v", tc.name, err)
+			}
+			if reInfo.IP.String() != tc.wantIP {
+				t.Fatalf("%s reInfo.IP = %s, want %s", tc.name, reInfo.IP, tc.wantIP)
+			}
 
-		// DHCP == 1 must keep the default 192.168.0.1 in Inspect even if a stale IP is present.
-		full[0x1FF004] = 1
-		dhcpInfo, err := Inspect(full, "sg108pe.bin")
-		if err != nil {
-			t.Fatalf("Inspect(with DHCP=1): %v", err)
-		}
-		if dhcpInfo.IP.String() != "192.168.0.1" {
-			t.Fatalf("dhcpInfo.IP = %s, want 192.168.0.1", dhcpInfo.IP)
+			// DHCP == 1 must keep the default 192.168.0.1 in Inspect even if a stale IP is present.
+			full[0x1FF004] = 1
+			dhcpInfo, err := Inspect(full, "sg108pe.bin")
+			if err != nil {
+				t.Fatalf("Inspect(%s DHCP=1): %v", tc.name, err)
+			}
+			if dhcpInfo.IP.String() != "192.168.0.1" {
+				t.Fatalf("%s dhcpInfo.IP = %s, want 192.168.0.1", tc.name, dhcpInfo.IP)
+			}
 		}
 	})
 }
 
 func TestTPLinkReadLiveIP(t *testing.T) {
 	info := ImageInfo{Profile: ProfileTPLinkEasySmart}
-	flash := make([]byte, 0x200000)
-	binary.BigEndian.PutUint32(flash[0x1FF000:], 0x23892389)
-	flash[0x1FF004] = 0
-	copy(flash[0x1FF005:0x1FF009], []byte{192, 168, 0, 55})
+	for _, tc := range []struct {
+		name  string
+		magic uint32
+	}{
+		{"v4", 0x23892389},
+		{"v5", 0x23532353},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flash := make([]byte, 0x200000)
+			binary.BigEndian.PutUint32(flash[0x1FF000:], tc.magic)
+			flash[0x1FF004] = 0
+			copy(flash[0x1FF005:0x1FF009], []byte{192, 168, 0, 55})
 
-	ip, pending, ok := ReadLiveIP(info, make([]byte, 128), flash)
-	if !ok || pending || ip != ([4]byte{192, 168, 0, 55}) {
-		t.Fatalf("flash ReadLiveIP = (%v, %v, %v)", ip, pending, ok)
-	}
+			ip, pending, ok := ReadLiveIP(info, make([]byte, 128), flash)
+			if !ok || pending || ip != ([4]byte{192, 168, 0, 55}) {
+				t.Fatalf("flash ReadLiveIP = (%v, %v, %v)", ip, pending, ok)
+			}
 
-	xdata := make([]byte, 128)
-	binary.BigEndian.PutUint32(xdata[16:], 0x23892389)
-	xdata[20] = 1 // dhcp == 1 with 0.0.0.0 -> dhcpPending
-	if _, pending, ok := ReadLiveIP(info, xdata, flash); ok || !pending {
-		t.Fatalf("xdata dhcpPending = (%v, %v), want pending=true, ok=false", pending, ok)
-	}
+			xdata := make([]byte, 128)
+			binary.BigEndian.PutUint32(xdata[16:], tc.magic)
+			xdata[20] = 1 // dhcp == 1 with 0.0.0.0 -> dhcpPending
+			if _, pending, ok := ReadLiveIP(info, xdata, flash); ok || !pending {
+				t.Fatalf("xdata dhcpPending = (%v, %v), want pending=true, ok=false", pending, ok)
+			}
 
-	copy(xdata[21:25], []byte{10, 0, 0, 88})
-	if ip, pending, ok := ReadLiveIP(info, xdata, flash); !ok || pending || ip != ([4]byte{10, 0, 0, 88}) {
-		t.Fatalf("xdata leased IP = (%v, %v, %v)", ip, pending, ok)
+			copy(xdata[21:25], []byte{10, 0, 0, 88})
+			if ip, pending, ok := ReadLiveIP(info, xdata, flash); !ok || pending || ip != ([4]byte{10, 0, 0, 88}) {
+				t.Fatalf("xdata leased IP = (%v, %v, %v)", ip, pending, ok)
+			}
+
+			if tc.name == "v5" {
+				// Trailing v5 credential/header sentinel "#S#S\x00\x0001234" must not yield a false-positive IP.
+				trailing := make([]byte, 128)
+				copy(trailing[16:], "#S#S\x00\x0001234")
+				if ip, pending, ok := ReadLiveIP(info, trailing, nil); ok || pending {
+					t.Fatalf("trailing #S#S sentinel yielded (%v, %v, %v), want (zero, false, false)", ip, pending, ok)
+				}
+			}
+		})
 	}
 }
 

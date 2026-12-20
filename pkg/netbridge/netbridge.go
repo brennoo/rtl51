@@ -12,6 +12,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -92,7 +93,27 @@ type Bridge struct {
 	activeHTTP    atomic.Int32
 	switchIP      netip.Addr
 	activeDialIP  [4]byte
+	cookieNames   []string
 	configuredSub map[[3]byte]bool
+}
+
+func (b *Bridge) sessionCookieNames() []string {
+	b.mu.RLock()
+	names := b.cookieNames
+	b.mu.RUnlock()
+	return names
+}
+
+func (b *Bridge) learnSessionCookie(name string) {
+	if name == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.cookieNames) >= maxLearnedCookieNames || slices.Contains(b.cookieNames, name) {
+		return
+	}
+	b.cookieNames = append(slices.Clone(b.cookieNames), name)
 }
 
 // Busy reports whether the TCP proxy is actively forwarding a request to the switch.
@@ -608,6 +629,7 @@ func (b *Bridge) StartTCPProxy(ctx context.Context, hostAddr string, switchPort 
 const (
 	maxHTTPHeaderBytes       = 64 << 10
 	maxHTTPRequestBytes      = 5 << 20
+	maxLearnedCookieNames    = 16
 	max413DrainBytes         = 256 << 10
 	drain413Timeout          = 100 * time.Millisecond
 	keepAliveIdleTimeout     = 15 * time.Second
@@ -715,7 +737,7 @@ func (b *Bridge) forwardProxyRequest(ctx context.Context, clientConn net.Conn, s
 	// switch IP resolved by dialSwitchTCP (no redundant SwitchIP lookup or stale IP race).
 	reqBytes := rawHdr
 	if hasHeaders {
-		reqBytes = normalizeHTTPHeaders(rawHdr, rawBody, swIP)
+		reqBytes = normalizeHTTPHeadersForCookie(rawHdr, rawBody, swIP, b.sessionCookieNames())
 	}
 
 	// Enforce a single bounded absolute deadline across both legs while holding proxyMu so a stalled
@@ -753,7 +775,7 @@ func (b *Bridge) forwardProxyRequest(ctx context.Context, clientConn net.Conn, s
 		}
 	}
 
-	return streamSwitchResponse(swConn, clientConn, isIPPost, isHEAD, keepAlive, clientIsHTTP11, onHeadersWritten)
+	return streamSwitchResponseWithCookie(swConn, clientConn, isIPPost, isHEAD, keepAlive, clientIsHTTP11, onHeadersWritten, b.learnSessionCookie)
 }
 
 func proxyTransferTimeout(reqBytes []byte) time.Duration {
@@ -883,6 +905,10 @@ func readResponseHeaders(swBR *bufio.Reader) (hdr []byte, hasHeaders bool, err e
 }
 
 func streamSwitchResponse(swConn io.Reader, clientConn io.Writer, isIPPost, isHEAD, keepAlive, clientIsHTTP11 bool, onHeadersWritten func()) bool {
+	return streamSwitchResponseWithCookie(swConn, clientConn, isIPPost, isHEAD, keepAlive, clientIsHTTP11, onHeadersWritten, nil)
+}
+
+func streamSwitchResponseWithCookie(swConn io.Reader, clientConn io.Writer, isIPPost, isHEAD, keepAlive, clientIsHTTP11 bool, onHeadersWritten func(), onSetCookie func(string)) bool {
 	swBR := bufio.NewReaderSize(swConn, 4096)
 	rawHdr, hasHeaders, readErr := readResponseHeaders(swBR)
 	if len(rawHdr) == 0 && !hasHeaders {
@@ -962,6 +988,11 @@ func streamSwitchResponse(swConn io.Reader, clientConn io.Writer, isIPPost, isHE
 		}
 		if !clientIsHTTP11 && strings.EqualFold(trimmedName, "trailer") {
 			continue
+		}
+		if onSetCookie != nil && strings.EqualFold(trimmedName, "set-cookie") {
+			if cookieName := parseSetCookieName(val); cookieName != "" {
+				onSetCookie(cookieName)
+			}
 		}
 		kept = append(kept, line)
 	}
@@ -1278,12 +1309,67 @@ var keptHeaders = map[string]string{
 	"content-length": "Content-Length",
 }
 
+func parseSetCookieName(val string) string {
+	pair, _, _ := strings.Cut(val, ";")
+	name, _, ok := strings.Cut(pair, "=")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(name)
+}
+
+func extractCookie(headerVal, name string) (string, bool) {
+	if name == "" {
+		return "", false
+	}
+	for part := range strings.SplitSeq(headerVal, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if ok && strings.TrimSpace(k) == name {
+			return name + "=" + strings.TrimSpace(v), true
+		}
+	}
+	return "", false
+}
+
+func filterCookies(headerVal string, allowed []string) string {
+	var kept []string
+	for part := range strings.SplitSeq(headerVal, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		if slices.Contains(allowed, k) {
+			kept = append(kept, k+"="+strings.TrimSpace(v))
+		}
+	}
+	return strings.Join(kept, "; ")
+}
+
+func normalizeCookieHeader(val string, allowedCookies []string) string {
+	if len(allowedCookies) > 0 {
+		return filterCookies(val, allowedCookies)
+	}
+	if c, ok := extractCookie(val, "admin"); ok {
+		return c
+	}
+	if c, ok := extractCookie(val, "H_P_SSID"); ok {
+		return c
+	}
+	return val
+}
+
 // normalizeHTTPHeaders ensures that:
-//  1. If a Cookie header contains "admin=<md5>" alongside other localhost cookies, it is rewritten to
-//     "Cookie: admin=<md5>" so the 8051 httpd's `for (i=0; i<3; i++) strncmp(cookie+i, "admin=", 6)` check succeeds.
+//  1. Unrelated localhost cookies are stripped so exact-match 8051 httpd parsers see only cookies issued by this switch
+//     (preferring cookie names learned from Set-Cookie such as H_P_SSID or session, and otherwise falling back to
+//     exact-name extraction of admin= or H_P_SSID= for JS-set cookies).
 //  2. Non-essential browser headers (Sec-Fetch-*, Sec-Ch-Ua*, User-Agent, Accept-*) are trimmed so the entire
 //     HTTP request fits inside a single 8051 uIP packet buffer.
 func normalizeHTTPHeaders(hdr, body []byte, switchIP netip.Addr) []byte {
+	return normalizeHTTPHeadersForCookie(hdr, body, switchIP, nil)
+}
+
+func normalizeHTTPHeadersForCookie(hdr, body []byte, switchIP netip.Addr, allowedCookies []string) []byte {
 	var out bytes.Buffer
 	first := true
 	hasReferer := false
@@ -1318,9 +1404,9 @@ func normalizeHTTPHeaders(hdr, body []byte, switchIP netip.Addr) []byte {
 			}
 			seenCL = true
 		case "Cookie":
-			if _, after, found := strings.Cut(val, "admin="); found {
-				adminVal, _, _ := strings.Cut(after, ";")
-				val = "admin=" + strings.TrimSpace(adminVal)
+			val = normalizeCookieHeader(val, allowedCookies)
+			if val == "" {
+				continue
 			}
 		}
 		out.WriteString(canon + ": " + val + "\r\n")
