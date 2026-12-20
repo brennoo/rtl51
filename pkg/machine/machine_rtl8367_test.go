@@ -36,7 +36,7 @@ func buildSyntheticRTL8367TXMachine(t *testing.T, chipID uint16, frame []byte) *
 	code := []byte{
 		0x75, rtl8367.SFR_NIC_DATA_H, 0x02,
 		0x75, rtl8367.SFR_NIC_DATA_L, 0x00,
-		0x75, rtl8367.SFR_NIC_RING_H, 0x80,
+		0x75, rtl8367.SFR_NIC_RING_H, 0x80 | byte(rtl8367.NICRXRingBytes>>8),
 		0x75, rtl8367.SFR_NIC_RING_L, 0x00,
 		0x75, rtl8367.SFR_NIC_CTRL, words8,
 		0x75, soc.SFR_REG_ADDRH, byte(rtl8367.RegNICTXCMDR >> 8),
@@ -741,5 +741,78 @@ func TestRTL8367ResetModesClearAllVolatileState(t *testing.T) {
 				t.Fatalf("trace log %q missing %q", traceBuf.String(), tc.wantTraceOp)
 			}
 		})
+	}
+}
+
+func TestRTL8367NICResetBitPreservesSwitchcoreAndCPU(t *testing.T) {
+	raw := bytes.Repeat([]byte{0xFF}, 0x80000)
+	raw[0], raw[1] = 0x00, 0x40
+	raw[2] = 0x80 // SJMP $
+	raw[3] = 0xFE
+
+	var traceBuf bytes.Buffer
+	tr := soc.NewTracer(&traceBuf, soc.TraceReset, soc.TraceJSONL)
+	m, err := machine.New(raw, firmware.ImageInfo{
+		Kind:           firmware.ImageKindFullManaged,
+		ChipFamily:     chip.FamilyRTL8367,
+		ExpectedChipID: uint32(rtl8367.ChipIDRTL8367C),
+	}, machine.Options{Tracer: tr})
+	if err != nil {
+		t.Fatalf("machine.New: %v", err)
+	}
+	f := m.Fabric.(*rtl8367.Fabric)
+	a := f.ASIC
+
+	// Configure stock TP-Link ring bounds (rxStop=0x02FF, txStop=0x03FE), dirty switchcore, MIB, CPU, and NIC.
+	a.WriteReg16(rtl8367.RegNICRXBuffCtrlL, 0xFF)
+	a.WriteReg16(rtl8367.RegNICRXBuffCtrlH, 0x02)
+	a.WriteReg16(rtl8367.RegNICTXBuffCtrlL, 0xFE)
+	a.WriteReg16(rtl8367.RegNICTXBuffCtrlH, 0x03)
+	a.WriteReg16(rtl8367.RegVLANCtrl, rtl8367.VLANCtrlEnableBit)
+	mac := [6]byte{0x02, 0x36, 0x70, 0x12, 0x34, 0x56}
+	rec := rtl8367.EncodeL2Unicast(mac, 1, 0, true, 1, true, 0)
+	for i := range uint16(6) {
+		a.WriteReg16(rtl8367.RegTableWriteData0+i, rec[i])
+	}
+	a.WriteReg16(rtl8367.RegTableAccessCtrl, rtl8367.TableCmdWrite|rtl8367.TableTypeL2)
+	a.CountRX(1, make([]byte, 64))
+	f.InjectCPURX(make([]byte, 60), 1, 0)
+
+	m.CPU.PC = 0x0002
+	m.CPU.IRAM[0x40] = 0xA5
+	m.CPU.XDATA[0x0042] = 0x5A
+
+	a.WriteReg16(rtl8367.RegChipReset, rtl8367.NICResetBit)
+
+	if got := a.ReadReg16(rtl8367.RegChipReset); got != 0 {
+		t.Fatalf("RegChipReset = %#04x, want 0", got)
+	}
+	if f.NIC.Core().RXQueueLen() != 0 || a.ReadReg16(rtl8367.RegNICIMS) != 0 {
+		t.Fatalf("NIC state not cleared: rxQueue=%d ims=%#04x", f.NIC.Core().RXQueueLen(), a.ReadReg16(rtl8367.RegNICIMS))
+	}
+	if got := (a.ReadReg16(rtl8367.RegNICTXBuffCtrlH) << 8) | a.ReadReg16(rtl8367.RegNICTXBuffCtrlL); got != 0x03FE {
+		t.Fatalf("txStop after NICResetBit = %#04x, want 0x03FE", got)
+	}
+	if got := (a.ReadReg16(rtl8367.RegNICRXBuffCtrlH) << 8) | a.ReadReg16(rtl8367.RegNICRXBuffCtrlL); got != 0x02FF {
+		t.Fatalf("rxStop after NICResetBit = %#04x, want 0x02FF", got)
+	}
+	if got := (a.ReadReg16(rtl8367.RegNICCTXCPRH) << 8) | a.ReadReg16(rtl8367.RegNICCTXCPRL); got != 0x0300 {
+		t.Fatalf("TX slot pointer after NICResetBit = %#04x, want 0x0300", got)
+	}
+	if !a.VLANEnabled() {
+		t.Fatal("VLAN control cleared by NICResetBit")
+	}
+	if _, ok := a.LookupL2Unicast(mac, 1, 0, true); !ok {
+		t.Fatal("L2 LUT entry cleared by NICResetBit")
+	}
+	if got := a.ReadMIB32(1, rtl8367.MIBOffIfInUcastPkts); got != 1 {
+		t.Fatalf("MIB counter cleared by NICResetBit: got %d, want 1", got)
+	}
+	if m.ResetCount() != 0 || m.CPU.PC != 0x0002 || m.CPU.IRAM[0x40] != 0xA5 || m.CPU.XDATA[0x0042] != 0x5A {
+		t.Fatalf("CPU state altered by NICResetBit: resets=%d pc=%#04x iram=%#02x xdata=%#02x",
+			m.ResetCount(), m.CPU.PC, m.CPU.IRAM[0x40], m.CPU.XDATA[0x0042])
+	}
+	if !strings.Contains(traceBuf.String(), `"nic-reset"`) {
+		t.Fatalf("trace log %q missing nic-reset", traceBuf.String())
 	}
 }

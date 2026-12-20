@@ -1,6 +1,7 @@
 package rtl8367
 
 import (
+	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
@@ -15,8 +16,11 @@ const (
 )
 
 const (
-	NICRXRingBytes = 0x1800 // 0x0000..0x17FF
-	NICTXRingBytes = 0x1000 // 0x0000..0x0FFF
+	// Cold-reset shared-SRAM defaults verified on physical RTL8367S silicon:
+	// rxStop = 0x01FF (512 slots = 4 KB), txStop = 0x03FF (512 TX slots = 4 KB).
+	// Stock firmware expands RX to 0x1800 via 0x1A46:47 = 0x02FF and sets TX via 0x1A44:45 = 0x03FE.
+	NICRXRingBytes = int(regmap.RTL8367NICRXStopDefault+1) * 8
+	NICTXRingBytes = int(regmap.RTL8367NICTXStopDefault-regmap.RTL8367NICRXStopDefault) * 8
 )
 
 // NIC emulates the RTL8367C / RTL8370B 16-bit CPU port DMA rings over soc.NICCore.
@@ -31,11 +35,12 @@ type NIC struct {
 
 // NewNIC creates a 16-bit NIC DMA controller backed by asic.
 func NewNIC(asic *ASIC) *NIC {
-	return &NIC{
+	n := &NIC{
 		asic: asic,
 		core: soc.NewNICCore(soc.NICConfig{
 			RXRingBytes:      NICRXRingBytes,
 			TXRingBytes:      NICTXRingBytes,
+			TXBaseSlot:       regmap.RTL8367NICRXStopDefault + 1,
 			DescLenOffset:    6,
 			DescLenBigEndian: true,
 			MinRXTaggedLen:   72,
@@ -48,6 +53,24 @@ func NewNIC(asic *ASIC) *NIC {
 			RXIntBit: uint32(NICIntRXIS),
 		}),
 	}
+	n.applyRingBounds()
+	return n
+}
+
+func (n *NIC) applyRingBounds() {
+	if n.asic == nil {
+		return
+	}
+	rxStop := ((n.asic.Regs[RegNICRXBuffCtrlH] & 0xFF) << 8) | (n.asic.Regs[RegNICRXBuffCtrlL] & 0xFF)
+	txStop := ((n.asic.Regs[RegNICTXBuffCtrlH] & 0xFF) << 8) | (n.asic.Regs[RegNICTXBuffCtrlL] & 0xFF)
+	rxBytes := int(rxStop+1) * 8
+	var txBytes int
+	var txBase uint16
+	if txStop > rxStop {
+		txBytes = int(txStop-rxStop) * 8
+		txBase = rxStop + 1
+	}
+	n.core.SetRingBounds(rxBytes, txBytes, txBase)
 }
 
 // Core returns the underlying shared DMA ring core.
@@ -55,9 +78,10 @@ func (n *NIC) Core() *soc.NICCore {
 	return n.core
 }
 
-// Reset clears queued RX frames, DMA rings, and ring slot pointers back to power-on state.
+// Reset clears queued RX frames, DMA rings, and ring slot pointers while preserving active 0x1A44..0x1A47 bounds.
 func (n *NIC) Reset() {
 	n.core.Reset()
+	n.applyRingBounds()
 }
 
 // AttachSFRs hooks SFR_NIC_CTRL (0xB7) onto cpu for synchronous XDATA <-> NIC ring DMA transfers.
@@ -69,29 +93,31 @@ func (n *NIC) AttachSFRs(cpu *mcs51.CPU) {
 func (n *NIC) HandleASICRead(reg uint16) (uint16, bool) {
 	switch reg {
 	case RegNICRXRDRL:
-		return uint16(n.core.RXAvailableBytes()), true
+		return uint16(n.core.RXAvailableBytes() & 0xFF), true
 	case RegNICRXRDRH:
-		return uint16(n.core.RXAvailableBytes() >> 16), true
+		return uint16((n.core.RXAvailableBytes() >> 8) & 0xFF), true
 	case RegNICTXASRL:
-		return n.core.TXSlots(), true
+		return n.core.TXAvailableSlots() & 0xFF, true
 	case RegNICTXASRH:
-		return 0, true
+		return (n.core.TXAvailableSlots() >> 8) & 0xFF, true
 	case RegNICIMS:
 		return uint16(n.core.IntStatus()), true
 	case RegNICCRXCPRL, RegNICCRXCPRH:
 		return 0, true
 	case RegNICCTXCPRL, RegNICSTXCURPKTRL:
-		return n.core.TXSlot(), true
+		return n.core.TXSlot() & 0xFF, true
 	case RegNICCTXCPRH, RegNICSTXCURPKTRH:
-		return 0, true
+		return (n.core.TXSlot() >> 8) & 0xFF, true
 	default:
 		return 0, false
 	}
 }
 
-// HandleASICWrite handles writes to 16-bit NIC command and interrupt status registers.
+// HandleASICWrite handles writes to 16-bit NIC ring bound, command, and interrupt status registers.
 func (n *NIC) HandleASICWrite(reg uint16, val uint16) {
 	switch reg {
+	case RegNICTXBuffCtrlL, RegNICTXBuffCtrlH, RegNICRXBuffCtrlL, RegNICRXBuffCtrlH:
+		n.applyRingBounds()
 	case RegNICRXCMDR:
 		if val&1 != 0 {
 			n.core.ConsumeRX()

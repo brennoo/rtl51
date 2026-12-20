@@ -29,7 +29,7 @@ const (
 type NICConfig struct {
 	RXRingBytes         int
 	TXRingBytes         int
-	TXBaseSlot          uint16 // hardware slot offset of TX ring start in shared NIC SRAM (0 on RTL8367, rxStop+1 on RTL837x)
+	TXBaseSlot          uint16 // hardware slot offset of TX ring start in shared NIC SRAM (rxStop+1 on both RTL8367 and RTL837x)
 	DescLenOffset       int    // byte offset of 16-bit frame length inside 8-byte RX/TX descriptors (4 or 6)
 	DescLenBigEndian    bool   // false on RTL837x (LE), true on RTL8367 (BE)
 	MinRXTaggedLen      int    // baseline minimum padded tagged frame length on CPU RX (68 or 72)

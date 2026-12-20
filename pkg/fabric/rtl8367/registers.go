@@ -118,6 +118,10 @@ const (
 	RegNICTXCMDR              = regmap.RTL8367RegNICTXCMDR
 	RegNICIMS                 = regmap.RTL8367RegNICIMS
 	RegNICIMR                 = regmap.RTL8367RegNICIMR
+	RegNICTXBuffCtrlL         = regmap.RTL8367RegNICTXBuffCtrlL
+	RegNICTXBuffCtrlH         = regmap.RTL8367RegNICTXBuffCtrlH
+	RegNICRXBuffCtrlL         = regmap.RTL8367RegNICRXBuffCtrlL
+	RegNICRXBuffCtrlH         = regmap.RTL8367RegNICRXBuffCtrlH
 	RegNICCRXCPRL             = regmap.RTL8367RegNICCRXCPRL
 	RegNICCRXCPRH             = regmap.RTL8367RegNICCRXCPRH
 	RegNICCTXCPRL             = regmap.RTL8367RegNICCTXCPRL
@@ -262,6 +266,7 @@ const (
 	ChipResetBit   = regmap.RTL8367ChipResetBit   // full chip reset
 	SwitchResetBit = regmap.RTL8367SwitchResetBit // switchcore reset without rebooting DW8051
 	DW8051ResetBit = regmap.RTL8367DW8051ResetBit // DW8051_RST_MASK
+	NICResetBit    = regmap.RTL8367NICResetBit    // NIC-only reset (preserves 0x1A44..0x1A47 bounds)
 )
 
 // RegDW8051Rdy (0x1336) clock strap default and unlock key (0x13C2).
@@ -366,6 +371,7 @@ type ASIC struct {
 
 	OnRegRead     func(reg uint16) (uint16, bool)
 	OnRegWrite    func(reg uint16, val uint16)
+	OnNICReset    func()
 	OnSwitchReset func()
 	OnSoftReset   func()
 }
@@ -484,6 +490,10 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegUnknMCFloodMask] = regmap.RTL8367FloodMaskDefault
 	a.Regs[RegBCFloodMask] = regmap.RTL8367FloodMaskDefault
 	a.Regs[RegRLDPTxPortMask] = RLDPTxMaskDefault
+	a.Regs[RegNICRXBuffCtrlL] = regmap.RTL8367NICRXStopDefault & 0xFF
+	a.Regs[RegNICRXBuffCtrlH] = regmap.RTL8367NICRXStopDefault >> 8
+	a.Regs[RegNICTXBuffCtrlL] = regmap.RTL8367NICTXStopDefault & 0xFF
+	a.Regs[RegNICTXBuffCtrlH] = regmap.RTL8367NICTXStopDefault >> 8
 
 	a.Regs[RegPort0Status+uint16(a.cpuPort)] = PortStatusSpeed1000M | PortStatusDuplexBit | PortStatusLinkBit
 	for p := range uint16(maxFrontPorts) {
@@ -552,7 +562,7 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 		phy, ocpAddr := a.decodeDirectPHYAddr(reg)
 		a.writePHYOCP(phy, ocpAddr, val)
 	case reg == RegChipReset:
-		a.Regs[RegChipReset] = val &^ (ChipResetBit | SwitchResetBit | DW8051ResetBit)
+		a.Regs[RegChipReset] = val &^ (ChipResetBit | SwitchResetBit | DW8051ResetBit | NICResetBit)
 		if val&(ChipResetBit|DW8051ResetBit) != 0 {
 			if a.OnSoftReset != nil {
 				a.OnSoftReset()
@@ -569,20 +579,13 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 			if a.OnSwitchReset != nil {
 				a.OnSwitchReset()
 			}
-			if tr := a.Tracer(); tr.Enabled(soc.TraceReset) {
-				ev := soc.TraceEvent{
-					Op:     "switch-reset",
-					Target: "rtl8367",
-					Detail: "reg=0x1322",
-				}
-				if a.cpu != nil {
-					ev.Cycle = a.cpu.Cycles
-					ev.PC = a.cpu.PC
-					ev.Bank = a.cpu.RawSFR(mcs51.SFR_PSBANK)
-					ev.HasCPU = true
-				}
-				tr.Emit(soc.TraceReset, ev)
+			a.emitResetTrace("switch-reset")
+		} else if val&NICResetBit != 0 {
+			a.Regs[RegNICIMS] = 0
+			if a.OnNICReset != nil {
+				a.OnNICReset()
 			}
+			a.emitResetTrace("nic-reset")
 		}
 	case reg == RegGPIOIn0 || reg == RegGPIOIn1 || reg == RegGPIOIn2 || reg == RegGPIOIn3:
 		// GPIO input registers are hardware-driven and read-only to firmware writes.
@@ -655,6 +658,23 @@ func (a *ASIC) SwitchMAC() ([6]byte, bool) {
 		return [6]byte{}, false
 	}
 	return [6]byte{byte(w2 >> 8), byte(w2), byte(w1 >> 8), byte(w1), byte(w0 >> 8), byte(w0)}, true
+}
+
+func (a *ASIC) emitResetTrace(op string) {
+	if tr := a.Tracer(); tr.Enabled(soc.TraceReset) {
+		ev := soc.TraceEvent{
+			Op:     op,
+			Target: "rtl8367",
+			Detail: "reg=0x1322",
+		}
+		if a.cpu != nil {
+			ev.Cycle = a.cpu.Cycles
+			ev.PC = a.cpu.PC
+			ev.Bank = a.cpu.RawSFR(mcs51.SFR_PSBANK)
+			ev.HasCPU = true
+		}
+		tr.Emit(soc.TraceReset, ev)
+	}
 }
 
 func (a *ASIC) execIndirectPHY(ctrl uint16) {
