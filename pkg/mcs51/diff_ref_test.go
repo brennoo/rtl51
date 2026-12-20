@@ -3,6 +3,7 @@ package mcs51
 import (
 	"math/bits"
 	"math/rand/v2"
+	"sort"
 	"testing"
 )
 
@@ -714,11 +715,21 @@ func assertRefEqual(t *testing.T, label string, c *CPU, r *ref8051, divByZero bo
 		t.Fatalf("%s: Cycles got=%d ref=%d", label, c.Cycles, r.cycles)
 	}
 	if divByZero {
-		// Architectural DIV AB with B=0 leaves A/B undefined; check CY=0, OV=1, parity preserved.
+		// Architectural DIV AB with B=0 leaves A and B undefined; verify CY=0, OV=1,
+		// preserved PSW flags, parity consistency with A, and all unrelated state.
+		gotPSW := c.PSW()
+		wantPSW := r.rdDirect(SFR_PSW)
 		if c.CY() || !c.OV() {
-			t.Fatalf("%s: DIV/0 flags got PSW=0x%02X, want CY=0 OV=1", label, c.PSW())
+			t.Fatalf("%s: DIV/0 flags got PSW=0x%02X, want CY=0 OV=1", label, gotPSW)
 		}
-		return
+		const pswPreserved = PSW_AC | PSW_F0 | PSW_RS1 | PSW_RS0 | PSW_F1
+		if (gotPSW & pswPreserved) != (wantPSW & pswPreserved) {
+			t.Fatalf("%s: DIV/0 preserved PSW bits got=0x%02X ref=0x%02X", label, gotPSW&pswPreserved, wantPSW&pswPreserved)
+		}
+		wantP := byte(bits.OnesCount8(c.A()) & 1)
+		if (gotPSW & PSW_P) != wantP {
+			t.Fatalf("%s: DIV/0 parity got=%d want=%d (A=0x%02X PSW=0x%02X)", label, gotPSW&PSW_P, wantP, c.A(), gotPSW)
+		}
 	}
 	if c.IRAM != r.iram {
 		for i := range 256 {
@@ -728,6 +739,9 @@ func assertRefEqual(t *testing.T, label string, c *CPU, r *ref8051, divByZero bo
 		}
 	}
 	for _, sfr := range diffWatchedSFRs {
+		if divByZero && (sfr == SFR_ACC || sfr == SFR_B || sfr == SFR_PSW) {
+			continue
+		}
 		got := c.ReadDirect(sfr)
 		want := r.rdDirect(sfr)
 		if got != want {
@@ -751,11 +765,51 @@ func assertRefXDATAEqual(t *testing.T, label string, c *CPU, r *ref8051) {
 }
 
 func syncState(c *CPU, r *ref8051) {
+	c.Reset()
 	c.PC = r.pc
 	c.Cycles = r.cycles
 	c.IRAM = r.iram
 	c.SFR = r.sfr
 	c.XDATA = r.xdata
+}
+
+func isModeledDiffSFR(addr byte) bool {
+	switch addr {
+	case SFR_ACC, SFR_B, SFR_PSW, SFR_SP,
+		SFR_DPL, SFR_DPH, SFR_DPL1, SFR_DPH1, SFR_DPS,
+		SFR_MPAGE, SFR_P0, SFR_P1, SFR_P2, SFR_P3,
+		SFR_CKCON, SFR_PSBANK:
+		return true
+	}
+	return false
+}
+
+func writesUnmodeledSFR(rom *[65536]byte, pc uint16) bool {
+	op := rom[pc]
+	switch op {
+	case 0x05, 0x15, 0x42, 0x43, 0x52, 0x53, 0x62, 0x63, 0x75,
+		0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F,
+		0xC5, 0xD0, 0xD5, 0xF5:
+		addr := rom[pc+1]
+		return addr >= 0x80 && !isModeledDiffSFR(addr)
+	case 0x85: // MOV dst, src (dst is second operand)
+		dst := rom[pc+2]
+		return dst >= 0x80 && !isModeledDiffSFR(dst)
+	case 0x10, 0x92, 0xB2, 0xC2, 0xD2:
+		b := rom[pc+1]
+		return b >= 0x80 && !isModeledDiffSFR(b&0xF8)
+	}
+	return false
+}
+
+func relBranchOffsetIdx(op byte) int {
+	switch op {
+	case 0x40, 0x50, 0x60, 0x70, 0x80, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF:
+		return 1
+	case 0x10, 0x20, 0x30, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xD5:
+		return 2
+	}
+	return 0
 }
 
 func TestDifferentialAll256Opcodes(t *testing.T) {
@@ -888,12 +942,13 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 		numPrograms = 1000
 	}
 	const stepsPerProgram = 64
+	const progRegion = 2048 // 0x0000..0x07FF covers all eight 256-byte AJMP/ACALL blocks
 
 	safeSFRs := []byte{
 		SFR_ACC, SFR_B, SFR_PSW, SFR_SP,
 		SFR_DPL, SFR_DPH, SFR_DPL1, SFR_DPH1, SFR_DPS,
 		SFR_MPAGE, SFR_P0, SFR_P1, SFR_P2, SFR_P3,
-		SFR_PSBANK,
+		SFR_CKCON, SFR_PSBANK,
 	}
 	safeBitSFRs := []byte{SFR_P0, SFR_P1, SFR_P2, SFR_P3, SFR_PSW, SFR_ACC, SFR_B}
 
@@ -914,20 +969,37 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 		return byte(rng.IntN(0x80))
 	}
 
+	var instPCs []uint16
+	var blockPCs [8][]uint16
+	totalSteps := 0
+
 	for prog := range numPrograms {
-		// Fill a small region of ROM with valid random instructions across all 256 opcodes.
-		for pc := 0; pc < 512; {
+		// Pass 1: lay out aligned instructions across all 256 opcodes in [0, progRegion).
+		instPCs = instPCs[:0]
+		for i := range blockPCs {
+			blockPCs[i] = blockPCs[i][:0]
+		}
+		pc := 0
+		for pc <= progRegion-6 {
 			op := byte(rng.IntN(256))
+			instPCs = append(instPCs, uint16(pc))
+			blockPCs[pc>>8] = append(blockPCs[pc>>8], uint16(pc))
 			rom[pc] = op
 			switch op {
-			case 0x02, 0x12, 0x90: // LJMP, LCALL, MOV DPTR
-				target := uint16(rng.IntN(256))
+			case 0x02, 0x12: // LJMP, LCALL (target patched in pass 2)
+				pc += 3
+			case 0x90: // MOV DPTR, #imm16
+				var target uint16
+				if rng.IntN(2) == 0 {
+					target = uint16(rng.IntN(progRegion))
+				} else {
+					target = uint16(rng.IntN(65536))
+				}
 				rom[pc+1] = byte(target >> 8)
 				rom[pc+2] = byte(target)
 				pc += 3
-			case 0x10, 0x20, 0x30: // JBC, JB, JNB
+			case 0x10, 0x20, 0x30: // JBC, JB, JNB (rel patched in pass 2)
 				rom[pc+1] = pickBit()
-				rom[pc+2] = byte(int8(rng.IntN(32) - 16))
 				pc += 3
 			case 0x72, 0x82, 0x92, 0xA0, 0xA2, 0xB0, 0xB2, 0xC2, 0xD2: // bit ops
 				rom[pc+1] = pickBit()
@@ -945,9 +1017,8 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 				rom[pc+1] = pickDirect()
 				rom[pc+2] = pickDirect()
 				pc += 3
-			case 0xB5, 0xD5: // CJNE A, direct, rel / DJNZ direct, rel
+			case 0xB5, 0xD5: // CJNE A, direct, rel / DJNZ direct, rel (rel patched in pass 2)
 				rom[pc+1] = pickDirect()
-				rom[pc+2] = byte(int8(rng.IntN(32) - 16))
 				pc += 3
 			default:
 				l := InstructionLen(op)
@@ -957,73 +1028,87 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 				pc += l
 			}
 		}
+		codeEnd := pc
+		rom[codeEnd] = 0x02
+		rom[codeEnd+1] = byte(instPCs[0] >> 8)
+		rom[codeEnd+2] = byte(instPCs[0])
+		instPCs = append(instPCs, uint16(codeEnd))
+		blockPCs[codeEnd>>8] = append(blockPCs[codeEnd>>8], uint16(codeEnd))
+		for i := codeEnd + 3; i < progRegion; i++ {
+			rom[i] = 0
+		}
+
+		// Pass 2: patch control-flow targets to valid aligned instruction boundaries.
+		for _, ipc := range instPCs[:len(instPCs)-1] {
+			op := rom[ipc]
+			switch {
+			case op == 0x02 || op == 0x12: // LJMP, LCALL
+				target := instPCs[rng.IntN(len(instPCs))]
+				rom[ipc+1] = byte(target >> 8)
+				rom[ipc+2] = byte(target)
+			case op&0x1F == 0x01 || op&0x1F == 0x11: // AJMP, ACALL
+				cands := blockPCs[op>>5]
+				target := cands[rng.IntN(len(cands))]
+				rom[ipc+1] = byte(target)
+			default:
+				if relIdx := relBranchOffsetIdx(op); relIdx > 0 {
+					base := int(ipc) + relIdx + 1
+					lo := sort.Search(len(instPCs), func(i int) bool { return int(instPCs[i]) >= base-128 })
+					hi := sort.Search(len(instPCs), func(i int) bool { return int(instPCs[i]) > base+127 })
+					target := instPCs[lo+rng.IntN(hi-lo)]
+					rom[ipc+uint16(relIdx)] = byte(int8(int(target) - base))
+				}
+			}
+		}
 
 		ref := newRef8051(rom)
-		ref.pc = uint16(rng.IntN(128))
+		ref.pc = instPCs[rng.IntN(len(instPCs)-1)]
 		ref.sfr[SFR_ACC-0x80] = byte(rng.IntN(256))
 		ref.sfr[SFR_B-0x80] = byte(rng.IntN(256))
 		ref.sfr[SFR_PSW-0x80] = byte(rng.IntN(256))
 		ref.sfr[SFR_SP-0x80] = byte(rng.IntN(256))
 		ref.sfr[SFR_DPL-0x80] = byte(rng.IntN(256))
-		ref.sfr[SFR_DPH-0x80] = byte(rng.IntN(4))
+		ref.sfr[SFR_DPH-0x80] = byte(rng.IntN(8))
 		ref.sfr[SFR_DPL1-0x80] = byte(rng.IntN(256))
-		ref.sfr[SFR_DPH1-0x80] = byte(rng.IntN(4))
+		ref.sfr[SFR_DPH1-0x80] = byte(rng.IntN(8))
 		ref.sfr[SFR_DPS-0x80] = byte(rng.IntN(2))
-		ref.sfr[SFR_MPAGE-0x80] = byte(rng.IntN(4))
+		ref.sfr[SFR_MPAGE-0x80] = byte(rng.IntN(8))
 		ref.sfr[SFR_CKCON-0x80] = byte(rng.IntN(8)) // stretch bits 0..7 only
 		for i := range 256 {
 			ref.iram[i] = byte(rng.IntN(256))
 		}
-		for i := range 1024 {
+		for i := range progRegion {
 			ref.xdata[i] = byte(rng.IntN(256))
 		}
 		syncState(cpu, ref)
 
 		for step := range stepsPerProgram {
-			// Ensure PC stays inside the generated region and prevent misaligned jumps into
-			// random operand bytes from enabling unmodeled timers/IRQs/Idle/Stop mode.
-			if ref.pc >= 508 {
-				ref.pc &= 0x00FF
-				cpu.PC = ref.pc
+			// Stop before stepping if RET/RETI/JMP @A+DPTR landed on an instruction that writes
+			// an unmodeled control SFR; never clamp PC or reset SFRs between steps.
+			if writesUnmodeledSFR(rom, ref.pc) {
+				break
 			}
-			cpu.SFR[SFR_PCON-0x80] = pconReset
-			ref.sfr[SFR_PCON-0x80] = pconReset
-			cpu.SFR[SFR_IE-0x80] = 0
-			ref.sfr[SFR_IE-0x80] = 0
-			cpu.SFR[SFR_EICON-0x80] = eiconReset
-			ref.sfr[SFR_EICON-0x80] = eiconReset
-			cpu.SFR[SFR_TCON-0x80] = 0
-			ref.sfr[SFR_TCON-0x80] = 0
-			cpu.SFR[SFR_T2CON-0x80] = 0
-			ref.sfr[SFR_T2CON-0x80] = 0
-			cpu.SFR[SFR_SCON-0x80] = 0
-			ref.sfr[SFR_SCON-0x80] = 0
-			cpu.SFR[SFR_SCON1-0x80] = 0
-			ref.sfr[SFR_SCON1-0x80] = 0
-			cpu.SFR[SFR_CKCON-0x80] &= ckconStretch
-			ref.sfr[SFR_CKCON-0x80] &= ckconStretch
-			cpu.serial0TXRemaining = 0
 
 			prevPC := ref.pc
 			op := rom[prevPC]
 			op1 := rom[prevPC+1]
 			op2 := rom[prevPC+2]
+			label := "prog=" + itoa(prog) + " step=" + itoa(step) + " pc=" + byteHex(byte(prevPC>>8)) + byteHex(byte(prevPC)) + " op=" + byteHex(op) + " " + byteHex(op1) + " " + byteHex(op2)
 			ref.wroteX = false
 			div0 := ref.step()
 			cpu.Step()
+			totalSteps++
 			if div0 {
-				assertRefEqual(t, "prog", cpu, ref, true)
+				assertRefEqual(t, label, cpu, ref, true)
 				break
 			}
-			// Stop the sequence early if a misaligned jump executes an instruction that writes
-			// unmodeled control SFRs (PCON/IE/EICON). CKCON and all other watched SFRs are
-			// strictly verified by assertRefEqual below.
-			if cpu.SFR[SFR_PCON-0x80] != pconReset || cpu.SFR[SFR_IE-0x80] != 0 || cpu.SFR[SFR_EICON-0x80] != eiconReset {
-				break
-			}
-			assertRefEqual(t, "prog="+itoa(prog)+" step="+itoa(step)+" pc="+byteHex(byte(prevPC>>8))+byteHex(byte(prevPC))+" op="+byteHex(op)+" "+byteHex(op1)+" "+byteHex(op2), cpu, ref, false)
+			assertRefEqual(t, label, cpu, ref, false)
 		}
 		assertRefXDATAEqual(t, "prog="+itoa(prog), cpu, ref)
+	}
+
+	if totalSteps < numPrograms*stepsPerProgram/2 {
+		t.Fatalf("too few executed steps: got=%d want>=%d", totalSteps, numPrograms*stepsPerProgram/2)
 	}
 }
 
