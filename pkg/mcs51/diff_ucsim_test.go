@@ -47,22 +47,26 @@ type ucsimSnapshot struct {
 }
 
 var (
-	reUCSimStopPC = regexp.MustCompile(`Stop at 0x([0-9a-fA-F]+):`)
-	reUCSimRegA   = regexp.MustCompile(`\bACC=\s*0x([0-9a-fA-F]+)`)
-	reUCSimRegB   = regexp.MustCompile(`\bB=\s*0x([0-9a-fA-F]+)`)
-	reUCSimRegSP  = regexp.MustCompile(`\bSP\s+(?:=\s*)?0x([0-9a-fA-F]+)`)
-	reUCSimRegPSW = regexp.MustCompile(`\bPSW=\s*0x([0-9a-fA-F]+)`)
-	reUCSimDPTR   = regexp.MustCompile(`(?:^|\s)DPTR=\s*0x([0-9a-fA-F]+)`)
-	reUCSimDump   = regexp.MustCompile(`(?m)^0x([0-9a-fA-F]{2,4})\s+((?:[0-9a-fA-F]{2}(?:[ \t]+|$)){1,16})`)
+	reUCSimStopPC   = regexp.MustCompile(`Stop at 0x([0-9a-fA-F]+):`)
+	reUCSimRegA     = regexp.MustCompile(`\bACC=\s*0x([0-9a-fA-F]+)\b`)
+	reUCSimRegB     = regexp.MustCompile(`\bB=\s*0x([0-9a-fA-F]+)\b`)
+	reUCSimRegSP    = regexp.MustCompile(`\bSP\s+(?:=\s*)?0x([0-9a-fA-F]+)\b`)
+	reUCSimRegPSW   = regexp.MustCompile(`\bPSW=\s*0x([0-9a-fA-F]+)\b`)
+	reUCSimDPTR     = regexp.MustCompile(`(?:^|\s)DPTR=\s*0x([0-9a-fA-F]+)\b`)
+	reUCSimRegBlock = regexp.MustCompile(`(?m)^\s*R0 R1 R2 R3 R4 R5 R6 R7\s*$`)
+	reUCSimDump     = regexp.MustCompile(`(?m)^0x([0-9a-fA-F]{2,4})\s+((?:[0-9a-fA-F]{2}(?:[ \t]+|$)){1,16})`)
 )
 
-func parseLastHex(re *regexp.Regexp, s, field string) (uint64, error) {
+func parseHexField(re *regexp.Regexp, s, field string, bitSize int) (uint64, error) {
 	matches := re.FindAllStringSubmatch(s, -1)
 	if len(matches) == 0 {
-		return 0, fmt.Errorf("missing %s in ucsim output", field)
+		return 0, fmt.Errorf("missing %s in final ucsim register block", field)
 	}
-	raw := matches[len(matches)-1][1]
-	v, err := strconv.ParseUint(raw, 16, 64)
+	if len(matches) > 1 {
+		return 0, fmt.Errorf("ambiguous %s (%d matches) in final ucsim register block", field, len(matches))
+	}
+	raw := matches[0][1]
+	v, err := strconv.ParseUint(raw, 16, bitSize)
 	if err != nil {
 		return 0, fmt.Errorf("invalid %s %q in ucsim output: %w", field, raw, err)
 	}
@@ -117,38 +121,44 @@ func parseUCSimOutput(raw string) (ucsimSnapshot, error) {
 	snap.pc = uint16(pcVal)
 
 	tail := raw[lastStop[0]:]
-	a, err := parseLastHex(reUCSimRegA, tail, "ACC")
+
+	// Split the post-step dump region on the `R0 R1 R2` register blocks: the first follows `step`,
+	// the last is emitted by `info reg`. IRAM dump lies between them; the final register snapshot
+	// and XRAM dump lie after the last block.
+	regBlocks := reUCSimRegBlock.FindAllStringIndex(tail, -1)
+	if len(regBlocks) < 2 {
+		return snap, fmt.Errorf("missing info reg separator between IRAM and XRAM dumps (found %d register blocks)", len(regBlocks))
+	}
+	iramSection := tail[regBlocks[0][1]:regBlocks[len(regBlocks)-1][0]]
+	afterFinalReg := tail[regBlocks[len(regBlocks)-1][1]:]
+	finalRegSection := afterFinalReg
+	xramSection := afterFinalReg
+	if firstDump := reUCSimDump.FindStringIndex(afterFinalReg); firstDump != nil {
+		finalRegSection = afterFinalReg[:firstDump[0]]
+		xramSection = afterFinalReg[firstDump[0]:]
+	}
+
+	a, err := parseHexField(reUCSimRegA, finalRegSection, "ACC", 8)
 	if err != nil {
 		return snap, err
 	}
-	b, err := parseLastHex(reUCSimRegB, tail, "B")
+	b, err := parseHexField(reUCSimRegB, finalRegSection, "B", 8)
 	if err != nil {
 		return snap, err
 	}
-	sp, err := parseLastHex(reUCSimRegSP, tail, "SP")
+	sp, err := parseHexField(reUCSimRegSP, finalRegSection, "SP", 8)
 	if err != nil {
 		return snap, err
 	}
-	psw, err := parseLastHex(reUCSimRegPSW, tail, "PSW")
+	psw, err := parseHexField(reUCSimRegPSW, finalRegSection, "PSW", 8)
 	if err != nil {
 		return snap, err
 	}
-	dptr, err := parseLastHex(reUCSimDPTR, tail, "DPTR")
+	dptr, err := parseHexField(reUCSimDPTR, finalRegSection, "DPTR", 16)
 	if err != nil {
 		return snap, err
 	}
 	snap.a, snap.b, snap.sp, snap.psw, snap.dptr = byte(a), byte(b), byte(sp), byte(psw), uint16(dptr)
-
-	// Split the post-step dump region on the second `R0 R1 R2` register block emitted by `info reg`.
-	// IRAM dump lies before `info reg`, XRAM dump lies after `info reg`.
-	afterStep := tail
-	regBlockRe := regexp.MustCompile(`(?m)^\s*R0 R1 R2 R3 R4 R5 R6 R7\s*$`)
-	regBlocks := regBlockRe.FindAllStringIndex(afterStep, -1)
-	if len(regBlocks) < 2 {
-		return snap, fmt.Errorf("missing info reg separator between IRAM and XRAM dumps (found %d register blocks)", len(regBlocks))
-	}
-	iramSection := afterStep[regBlocks[0][1]:regBlocks[len(regBlocks)-1][0]]
-	xramSection := afterStep[regBlocks[len(regBlocks)-1][1]:]
 
 	if err := parseUCSimDumpSection("iram", iramSection, 0x00, snap.iram[:]); err != nil {
 		return snap, err
@@ -213,17 +223,49 @@ func TestUCSimIntelHexAndParser(t *testing.T) {
 		t.Fatal("parsed XRAM mismatch")
 	}
 
-	// Negative cases: missing PC, missing register, missing separator, or truncated dumps must fail strictly.
+	regBlockEarlier := strings.Join([]string{
+		"     R0 R1 R2 R3 R4 R5 R6 R7",
+		"     41 58 fc c9 8b bc 95 6b",
+		"@R0 76 v  ACC= 0x11  17 .  B= 0x22",
+		"@R1 73 s  PSW= 0x33 CY=0 AC=0 OV=0 P=0",
+		"SP 0x44 -> 41",
+		"   DPTR= 0x5678 @DPTR= 0x83 131 .",
+	}, "\n")
+	sampleDistinct := "Stop at 0x000015: (109) stepped 12 ticks\n" + regBlockEarlier + "\n" + iramDump + regBlock + "\n" + xramDump
+	snapDistinct, err := parseUCSimOutput(sampleDistinct)
+	if err != nil {
+		t.Fatalf("parseUCSimOutput distinct register blocks: %v", err)
+	}
+	if snapDistinct.a != 0x65 || snapDistinct.b != 0x02 || snapDistinct.sp != 0x80 || snapDistinct.psw != 0x41 || snapDistinct.dptr != 0x1234 {
+		t.Fatalf("expected final block registers, got: %+v", snapDistinct)
+	}
+
+	// Negative cases: missing/out-of-range PC or registers, missing final-block registers,
+	// missing separator, or truncated dumps must fail strictly.
+	replaceFinal := func(old, new string) string {
+		return "Stop at 0x000015: (109) stepped 12 ticks\n" + regBlock + "\n" + iramDump + strings.Replace(regBlock, old, new, 1) + "\n" + xramDump
+	}
 	for _, tc := range []struct {
 		name string
 		raw  string
 	}{
 		{"missing_pc", regBlock + "\n" + iramDump + regBlock + "\n" + xramDump},
+		{"out_of_range_pc", strings.Replace(sample, "Stop at 0x000015:", "Stop at 0x010000:", 1)},
 		{"missing_acc", strings.ReplaceAll(sample, "ACC= 0x65", "XXX= 0x65")},
 		{"missing_b", strings.ReplaceAll(sample, "B= 0x02", "Y= 0x02")},
 		{"missing_sp", strings.ReplaceAll(sample, "SP 0x80", "XX 0x80")},
 		{"missing_psw", strings.ReplaceAll(sample, "PSW= 0x41", "ZZZ= 0x41")},
 		{"missing_dptr", strings.ReplaceAll(sample, "DPTR= 0x1234", "DDDD= 0x1234")},
+		{"out_of_range_acc", replaceFinal("ACC= 0x65", "ACC= 0x165")},
+		{"out_of_range_b", replaceFinal("B= 0x02", "B= 0x102")},
+		{"out_of_range_sp", replaceFinal("SP 0x80", "SP 0x180")},
+		{"out_of_range_psw", replaceFinal("PSW= 0x41", "PSW= 0x141")},
+		{"out_of_range_dptr", replaceFinal("DPTR= 0x1234", "DPTR= 0x11234")},
+		{"missing_acc_in_final_block", replaceFinal("ACC= 0x65", "XXX= 0x65")},
+		{"missing_b_in_final_block", replaceFinal("B= 0x02", "Y= 0x02")},
+		{"missing_sp_in_final_block", replaceFinal("SP 0x80", "XX 0x80")},
+		{"missing_psw_in_final_block", replaceFinal("PSW= 0x41", "ZZZ= 0x41")},
+		{"missing_dptr_in_final_block", replaceFinal("DPTR= 0x1234", "DDDD= 0x1234")},
 		{"missing_separator", "Stop at 0x000015: (109) stepped 12 ticks\n" + regBlock + "\n" + iramDump + xramDump},
 		{"truncated_iram", "Stop at 0x000015: (109) stepped 12 ticks\n" + regBlock + "\n" + formatSyntheticDump(0x00, 2, wantIRAM[:240]) + regBlock + "\n" + xramDump},
 		{"truncated_xram", "Stop at 0x000015: (109) stepped 12 ticks\n" + regBlock + "\n" + iramDump + regBlock + "\n" + formatSyntheticDump(0x0000, 4, wantXRAM[:16])},
