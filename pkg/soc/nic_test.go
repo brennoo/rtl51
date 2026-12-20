@@ -674,29 +674,45 @@ func TestNICCoreSetRingBoundsEdgeCases(t *testing.T) {
 			t.Fatalf("missing ring-too-small rx-drop trace: %s", buf.String())
 		}
 
-		// Queue a large frame (270B total with tag+desc) and a small frame (80B total).
+		// Queue [small1 (76B), large (270B), small2 (76B)] so an oversized frame sits behind a smaller one.
 		buf.Reset()
 		large := makeTestFrame(dst, src, 0x88B5, 240) // 254 + 8 + 8 = 270B
-		small := makeTestFrame(dst, src, 0x88B5, 46)  // 60 + 8 + 8 = 76B
-		if !n.InjectRXFrame(large, 1) || !n.InjectRXFrame(small, 2) {
+		small1 := makeTestFrame(dst, src, 0x88B5, 46) // 60 + 8 + 8 = 76B
+		small2 := makeTestFrame(dst, src, 0x88B5, 46) // 60 + 8 + 8 = 76B
+		if !n.InjectRXFrame(small1, 1) || !n.InjectRXFrame(large, 2) || !n.InjectRXFrame(small2, 3) {
 			t.Fatal("failed to queue frames before shrink")
 		}
-		// Shrink to 128B: drops large, preserves small.
+		// Shrink to 128B: prunes the middle large frame immediately and preserves small1 & small2.
+		buf.Reset()
 		n.SetRingBounds(128, 0x200, 0)
-		if got := n.RXQueueLen(); got != 1 {
-			t.Fatalf("RXQueueLen after partial shrink = %d, want 1", got)
+		if got := n.RXQueueLen(); got != 2 {
+			t.Fatalf("RXQueueLen after partial shrink = %d, want 2", got)
 		}
 		if got := n.RXAvailableBytes(); got != 76 {
 			t.Fatalf("RXAvailableBytes after partial shrink = %d, want 76", got)
 		}
 		if n.IntStatus()&0x80 == 0 {
-			t.Fatal("RXIS cleared even though small frame still fits")
+			t.Fatal("RXIS cleared even though small frames still fit")
 		}
-		if !strings.Contains(buf.String(), `"ring-resize"`) {
-			t.Fatalf("missing ring-resize rx-drop trace: %s", buf.String())
+		var dropRec struct {
+			Op     string `json:"op"`
+			Detail string `json:"detail"`
+			Value  uint32 `json:"value"`
+		}
+		line := strings.TrimSpace(buf.String())
+		if err := jsonv2.Unmarshal([]byte(line), &dropRec); err != nil {
+			t.Fatalf("unmarshal rx-drop trace %q: %v", line, err)
+		}
+		if dropRec.Op != "rx-drop" || dropRec.Detail != "ring-resize" || dropRec.Value != 1 {
+			t.Fatalf("unexpected rx-drop trace: %+v", dropRec)
+		}
+		n.ConsumeRX()
+		if n.RXQueueLen() != 1 || n.RXAvailableBytes() != 76 {
+			t.Fatalf("after ConsumeRX post-shrink: qlen=%d avail=%d, want (1, 76)",
+				n.RXQueueLen(), n.RXAvailableBytes())
 		}
 
-		// Shrink to 64B: drops small too, clears RXIS.
+		// Shrink to 64B: drops small2 too, clears RXIS.
 		buf.Reset()
 		n.SetRingBounds(64, 0x200, 0)
 		if n.RXQueueLen() != 0 || n.RXAvailableBytes() != 0 || n.IntStatus() != 0 {
@@ -723,19 +739,27 @@ func TestNICCoreSetRingBoundsEdgeCases(t *testing.T) {
 		n.SetTracer(tr)
 		var xdata [0x100]byte
 
-		// Non-wrapped pending frame: grow ring from 16 to 32 slots, same base.
+		// Non-wrapped pending frame at non-zero slot: grow ring in-place, then write pkt2 at
+		// original producer offset before draining.
 		pkt1, count1 := makeTXPkt(0xA1, 18) // 32+8=40B -> 5 slots
+		pkt2, count2 := makeTXPkt(0xA2, 18) // 5 slots
+		n.mu.Lock()
+		n.txSlot = 2
+		n.txHead = 2
+		n.mu.Unlock()
 		copy(xdata[:], pkt1)
-		n.WriteTXDMA(0x20*8, xdata[:], 0, count1)
-		n.SetRingBounds(0x100, 0x100, 0x20)
-		if n.TXResyncs() != 0 {
-			t.Fatalf("unexpected resync on grow: %d", n.TXResyncs())
+		n.WriteTXDMA((0x20+2)*8, xdata[:], 0, count1) // 2 -> 7
+		n.SetRingBounds(0x100, 0x100, 0x20)           // 16 -> 32 slots
+		if n.TXSlot() != 0x22 || n.TXResyncs() != 0 {
+			t.Fatalf("after non-wrapped grow: slot=0x%X resyncs=%d, want (0x22, 0)", n.TXSlot(), n.TXResyncs())
 		}
-		if out := n.DrainTX(); len(out) != 1 || out[0].Eth[14] != 0xA1 {
-			t.Fatalf("non-wrapped pending frame lost on grow: %+v", out)
+		copy(xdata[:], pkt2)
+		n.WriteTXDMA((0x20+7)*8, xdata[:], 0, count2) // post-resize write before drain
+		if out := n.DrainTX(); len(out) != 2 || out[0].Eth[14] != 0xA1 || out[1].Eth[14] != 0xA2 || n.TXResyncs() != 0 {
+			t.Fatalf("non-wrapped grow + post-resize write: len=%d resyncs=%d, want (2, 0)", len(out), n.TXResyncs())
 		}
 
-		// Wrapped pending frames: position txSlot near end of 16-slot ring, write across end.
+		// Wrapped pending frames: resync instead of silently relocating guest-visible DMA pointers.
 		n.SetRingBounds(0x100, 0x80, 0x20)
 		pktWrap1, cw1 := makeTXPkt(0xB1, 18) // 5 slots
 		pktWrap2, cw2 := makeTXPkt(0xB2, 18) // 5 slots
@@ -747,31 +771,48 @@ func TestNICCoreSetRingBoundsEdgeCases(t *testing.T) {
 		n.WriteTXDMA((0x20+13)*8, xdata[:], 0, cw1) // wraps 13 -> 2
 		copy(xdata[:], pktWrap2)
 		n.WriteTXDMA((0x20+2)*8, xdata[:], 0, cw2) // 2 -> 7 (10 slots pending)
-		n.SetRingBounds(0x100, 0xC0, 0x20)         // 24 slots > 10 pending
-		if n.TXResyncs() != 0 {
-			t.Fatalf("unexpected resync on wrapped grow: %d", n.TXResyncs())
+		buf.Reset()
+		n.SetRingBounds(0x100, 0xC0, 0x20) // 24 slots > 10 pending, but wrapped
+		if n.TXResyncs() != 1 {
+			t.Fatalf("wrapped grow TXResyncs = %d, want 1", n.TXResyncs())
 		}
-		out := n.DrainTX()
-		if len(out) != 2 || out[0].Eth[14] != 0xB1 || out[1].Eth[14] != 0xB2 {
-			t.Fatalf("wrapped pending frames lost/corrupted: len=%d", len(out))
+		if !strings.Contains(buf.String(), `"tx-resync"`) || !strings.Contains(buf.String(), `"ring-resize"`) {
+			t.Fatalf("missing tx-resync ring-resize trace on wrapped grow: %s", buf.String())
+		}
+		if n.TXSlot() != 0x20 {
+			t.Fatalf("wrapped grow TXSlot = 0x%X, want 0x20", n.TXSlot())
+		}
+		if out := n.DrainTX(); len(out) != 0 {
+			t.Fatalf("DrainTX returned %d frames after wrapped resync, want 0", len(out))
+		}
+		copy(xdata[:], pkt1)
+		n.WriteTXDMA(0x20*8, xdata[:], 0, count1)
+		if out := n.DrainTX(); len(out) != 1 || out[0].Eth[14] != 0xA1 || n.TXResyncs() != 1 {
+			t.Fatalf("post-wrapped-resync write: len=%d resyncs=%d, want (1, 1)", len(out), n.TXResyncs())
 		}
 
-		// Shrink below pending+1 triggers resync and emits tx-resync ring-resize.
-		var wantResyncs uint64
+		// Resizes that shrink below pending+1, clip txHead, change base, or disable TX all resync.
+		wantResyncs := uint64(1)
 		for _, tc := range []struct {
-			name    string
-			txBytes int
-			txBase  uint16
+			name      string
+			startSlot uint16
+			txBytes   int
+			txBase    uint16
 		}{
-			{"shrink_too_small", 0x28, 0x20}, // 5 slots <= 5 pending
-			{"base_changed", 0x100, 0x30},    // txBaseSlot changed
-			{"disabled", 0, 0x30},            // txBytes == 0
+			{"shrink_too_small", 0, 0x28, 0x20},  // 5 slots <= 5 pending
+			{"shrink_past_head", 10, 0x60, 0x20}, // 12 slots > 5 pending, but txHead (15) >= 12
+			{"base_changed", 0, 0x100, 0x30},     // txBaseSlot changed
+			{"disabled", 0, 0, 0x30},             // txBytes == 0
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				buf.Reset()
 				n.SetRingBounds(0x100, 0x80, 0x20)
+				n.mu.Lock()
+				n.txSlot = tc.startSlot
+				n.txHead = tc.startSlot
+				n.mu.Unlock()
 				copy(xdata[:], pkt1)
-				n.WriteTXDMA(0x20*8, xdata[:], 0, count1) // 5 slots pending
+				n.WriteTXDMA((0x20+int(tc.startSlot))*8, xdata[:], 0, count1) // 5 slots pending
 				n.SetRingBounds(0x100, tc.txBytes, tc.txBase)
 				wantResyncs++
 				if n.TXResyncs() != wantResyncs {

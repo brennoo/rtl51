@@ -439,28 +439,30 @@ func TestNIC16BitRingBoundsValidation(t *testing.T) {
 		t.Fatalf("restored bounds TX: sent=%d resyncs=%d, want (1, 1)", gotTX, n.TXResyncs())
 	}
 
-	// 2. Out-of-range stop registers clamp to DMA-addressable masks (0x07FF / 0x0FFF).
+	// 2. Out-of-range stop registers are masked to DMA-addressable ranges (0x07FF / 0x0FFF).
 	a.WriteReg16(RegNICRXBuffCtrlL, 0xFF)
-	a.WriteReg16(RegNICRXBuffCtrlH, 0xFF) // clamped to 0x07FF -> 0x4000 bytes
+	a.WriteReg16(RegNICRXBuffCtrlH, 0xFF) // masked to 0x07FF -> 0x4000 bytes
 	a.WriteReg16(RegNICTXBuffCtrlL, 0xFF)
-	a.WriteReg16(RegNICTXBuffCtrlH, 0xFF) // clamped to 0x0FFF -> 2048 slots at 0x0800
+	a.WriteReg16(RegNICTXBuffCtrlH, 0xFF) // masked to 0x0FFF -> 2048 slots at 0x0800
 	if got := readPair(RegNICCTXCPRL, RegNICCTXCPRH); got != 0x0800 {
-		t.Fatalf("clamped CTXCPRH:L = 0x%04X, want 0x0800", got)
+		t.Fatalf("masked CTXCPRH:L = 0x%04X, want 0x0800", got)
 	}
 	if got := readPair(RegNICTXASRL, RegNICTXASRH); got != 0x0800 {
-		t.Fatalf("clamped TXASRH:L = 0x%04X, want 0x0800", got)
+		t.Fatalf("masked TXASRH:L = 0x%04X, want 0x0800", got)
 	}
 
-	// 3. Pending TX packet at 0x0300 survives byte-split 0x1A44=0xFF then 0x1A45=0x04 resize.
+	// 3. Pending TX packet at 0x0300 survives byte-split 0x1A44=0xFF then 0x1A45=0x04 resize,
+	// and a second packet written at the original producer offset before draining also drains cleanly.
 	a.WriteReg16(RegNICRXBuffCtrlL, 0xFF)
 	a.WriteReg16(RegNICRXBuffCtrlH, 0x02) // rxStop = 0x02FF -> txBase = 0x0300
 	a.WriteReg16(RegNICTXBuffCtrlL, 0xFE)
 	a.WriteReg16(RegNICTXBuffCtrlH, 0x03) // txStop = 0x03FE (255 slots)
-	txDMA16(n, xdata, 0x0300*8, pkt)
+	pktBytes := txDMA16(n, xdata, 0x0300*8, pkt)
 	a.WriteReg16(RegNICTXBuffCtrlL, 0xFF) // intermediate txStop = 0x03FF (256 slots)
 	a.WriteReg16(RegNICTXBuffCtrlH, 0x04) // final txStop = 0x04FF (512 slots)
+	txDMA16(n, xdata, 0x0300*8+pktBytes, pkt)
 	a.WriteReg16(RegNICTXCMDR, 1)
-	if gotTX != 2 || n.TXResyncs() != 1 {
-		t.Fatalf("pending TX across L/H resize: sent=%d resyncs=%d, want (2, 1)", gotTX, n.TXResyncs())
+	if gotTX != 3 || n.TXResyncs() != 1 {
+		t.Fatalf("pending TX across L/H resize: sent=%d resyncs=%d, want (3, 1)", gotTX, n.TXResyncs())
 	}
 }

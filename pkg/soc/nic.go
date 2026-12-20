@@ -96,6 +96,14 @@ func NewNICCore(cfg NICConfig) *NICCore {
 // SetRingBounds dynamically resizes the RX and/or TX DMA rings and updates txBaseSlot.
 // Negative or non-8-byte-aligned sizes leave the respective ring unchanged.
 // A zero rxBytes leaves RX unchanged; a zero txBytes disables TX (0 available slots).
+// Shrinking RX immediately prunes all queued packets exceeding the new ring size and emits
+// rx-drop (detail="ring-resize").
+// Pending TX packets are preserved in-place only when txBaseSlot is unchanged and the pending
+// range is non-wrapped and fits strictly within the new ring (txHead > txSlot && txHead < newSlots),
+// so guest-visible DMA slot offsets are never silently relocated. When pending TX is wrapped or
+// extends to/past the new ring end (physical SRAM does not compact/relocate descriptors and
+// hardware behavior for in-flight wrapped resizes is unverified), SetRingBounds resets txSlot and
+// txHead to 0, increments txResyncs, and emits tx-resync (detail="ring-resize").
 func (n *NICCore) SetRingBounds(rxBytes, txBytes int, txBaseSlot uint16) {
 	var (
 		rxDropped  int
@@ -108,8 +116,11 @@ func (n *NICCore) SetRingBounds(rxBytes, txBytes int, txBaseSlot uint16) {
 		if rxBytes > 0 && rxBytes%8 == 0 && rxBytes != len(n.rxRing) {
 			n.rxRing = make([]byte, rxBytes)
 			before := len(n.rxQueue)
-			n.stageNextRXLocked()
+			n.rxQueue = slices.DeleteFunc(n.rxQueue, func(pkt []byte) bool {
+				return len(pkt) > len(n.rxRing)
+			})
 			rxDropped = before - len(n.rxQueue)
+			n.stageNextRXLocked()
 		}
 		if txBytes >= 0 && txBytes%8 == 0 && (txBytes != len(n.txRing) || txBaseSlot != n.txBaseSlot) {
 			var pending uint16
@@ -128,15 +139,9 @@ func (n *NICCore) SetRingBounds(rxBytes, txBytes int, txBaseSlot uint16) {
 					n.txResyncs++
 					txResynced = true
 				}
-			case pending > 0 && txBaseSlot == n.txBaseSlot && pending < newSlots:
+			case pending > 0 && txBaseSlot == n.txBaseSlot && n.txHead > n.txSlot && int(n.txHead) < int(newSlots):
 				newRing := make([]byte, txBytes)
-				if n.txHead >= n.txSlot && int(n.txHead) < int(newSlots) {
-					copy(newRing[int(n.txSlot)*8:int(n.txHead)*8], n.txRing[int(n.txSlot)*8:int(n.txHead)*8])
-				} else {
-					copyFromRing(newRing[:int(pending)*8], n.txRing, int(n.txSlot)*8)
-					n.txSlot = 0
-					n.txHead = pending
-				}
+				copy(newRing[int(n.txSlot)*8:int(n.txHead)*8], n.txRing[int(n.txSlot)*8:int(n.txHead)*8])
 				n.txRing = newRing
 				n.txSlots = newSlots
 			default:
