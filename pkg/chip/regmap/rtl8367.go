@@ -93,6 +93,10 @@ const (
 	RTL8367RegNICTXCMDR              uint16 = 0x1A0D
 	RTL8367RegNICIMS                 uint16 = 0x1A0E
 	RTL8367RegNICIMR                 uint16 = 0x1A0F
+	RTL8367RegNICTXBuffCtrlL         uint16 = 0x1A44
+	RTL8367RegNICTXBuffCtrlH         uint16 = 0x1A45
+	RTL8367RegNICRXBuffCtrlL         uint16 = 0x1A46
+	RTL8367RegNICRXBuffCtrlH         uint16 = 0x1A47
 	RTL8367RegNICCRXCPRL             uint16 = 0x1A50
 	RTL8367RegNICCRXCPRH             uint16 = 0x1A51
 	RTL8367RegNICCTXCPRL             uint16 = 0x1A52
@@ -211,8 +215,12 @@ const (
 
 	RTL8367CPUCtrlTagRXByteCountBit uint16 = 1 << 7
 
-	RTL8367NICIntRXIS uint16 = 0x0080
-	RTL8367NICIntRXIE uint16 = 0x0080
+	RTL8367NICIntRXIS       uint16 = 0x0080
+	RTL8367NICIntRXIE       uint16 = 0x0080
+	RTL8367NICRXStopDefault uint16 = 0x01FF // 512 slots = 4 KB (0x0000..0x0FFF)
+	RTL8367NICTXStopDefault uint16 = 0x03FF // 512 TX slots = 4 KB (0x1000..0x1FFF)
+	RTL8367NICRXStopMask    uint16 = 0x07FF // 11-bit slot index: max 0x4000 bytes (matches SFR RX DMA 0x3FFF mask)
+	RTL8367NICTXStopMask    uint16 = 0x0FFF // 12-bit slot index: max 0x8000 bytes (matches SFR TX DMA 0x7FFF mask)
 
 	RTL8367RLDPEnableBit     uint16 = 1 << 0
 	RTL8367RLDPTxMaskDefault uint16 = 0x07FF
@@ -223,6 +231,7 @@ const (
 	RTL8367ChipResetBit   uint16 = 1 << 0
 	RTL8367SwitchResetBit uint16 = 1 << 1
 	RTL8367DW8051ResetBit uint16 = 1 << 4
+	RTL8367NICResetBit    uint16 = 1 << 5
 
 	RTL8367DW8051RdyDefault uint16 = 0x0041
 	RTL8367MagicIDUnlock    uint16 = 0x0249
