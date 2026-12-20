@@ -265,15 +265,12 @@ func runUCSimCase(t *testing.T, bin string, rom *[65536]byte, initSP, initA, ini
 	fmt.Fprintf(&script, "set mem sfr 0x83 0x%02x\n", byte(initDPTR>>8))
 	// Synchronize P2 = MPAGE (0x00) so classic 8052 MOVX @Ri matches DW8051 MPAGE=0x00.
 	script.WriteString("set mem sfr 0xA0 0x00\n")
+	// uCsim initializes IRAM and XRAM with non-zero bytes, so write all 256 entries explicitly.
 	for i := range 256 {
-		if initIRAM[i] != 0 {
-			fmt.Fprintf(&script, "set mem iram 0x%02x 0x%02x\n", i, initIRAM[i])
-		}
+		fmt.Fprintf(&script, "set mem iram 0x%02x 0x%02x\n", i, initIRAM[i])
 	}
 	for i := range 256 {
-		if initXDATA[i] != 0 {
-			fmt.Fprintf(&script, "set mem xram 0x%04x 0x%02x\n", i, initXDATA[i])
-		}
+		fmt.Fprintf(&script, "set mem xram 0x%04x 0x%02x\n", i, initXDATA[i])
 	}
 	fmt.Fprintf(&script, "pc 0x%04x\n", initPC)
 	for range steps {
