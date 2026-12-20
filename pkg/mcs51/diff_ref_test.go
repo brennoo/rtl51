@@ -1,0 +1,1044 @@
+package mcs51
+
+import (
+	"math/bits"
+	"math/rand/v2"
+	"testing"
+)
+
+// ref8051 is a clean-room, independent MCS-51 / DW8051 reference interpreter written from the
+// Synopsys DW8051 Databook and Intel MCS-51 Programmer's Guide for differential testing against CPU.
+// It intentionally uses a different decoding structure (class/mode dispatch + textbook bit-level ALU
+// helpers) so bugs in opcodes.go or cpu.go cannot be mirrored silently.
+type ref8051 struct {
+	pc        uint16
+	cycles    uint64
+	iram      [256]byte
+	sfr       [128]byte
+	xdata     [65536]byte
+	rom       *[65536]byte
+	wroteX    bool
+	lastXAddr uint16
+}
+
+func newRef8051(rom *[65536]byte) *ref8051 {
+	r := &ref8051{rom: rom}
+	r.sfr[SFR_SP-0x80] = 0x07
+	r.sfr[SFR_P0-0x80] = 0xFF
+	r.sfr[SFR_P1-0x80] = 0xFF
+	r.sfr[SFR_P2-0x80] = 0xFF
+	r.sfr[SFR_P3-0x80] = 0xFF
+	r.sfr[SFR_PCON-0x80] = pconReset
+	r.sfr[SFR_CKCON-0x80] = ckconReset
+	r.sfr[SFR_EXIF-0x80] = exifReset
+	r.sfr[SFR_IP-0x80] = ipReset
+	r.sfr[SFR_EICON-0x80] = eiconReset
+	r.sfr[SFR_EIE-0x80] = eieReset
+	r.sfr[SFR_EIP-0x80] = eipReset
+	r.sfr[SFR_PSBANK-0x80] = 0x01
+	return r
+}
+
+func (r *ref8051) parity() byte {
+	return byte(bits.OnesCount8(r.sfr[SFR_ACC-0x80]) & 1)
+}
+
+func (r *ref8051) normSFR(addr, val byte) byte {
+	switch addr {
+	case SFR_DPS:
+		return val & 0x01
+	case SFR_SPC_FNC:
+		return val & 0x01
+	case SFR_PCON:
+		return val | 0x30
+	case SFR_EXIF:
+		return (val &^ 0x07) | 0x08
+	case SFR_IP:
+		return val | 0x80
+	case SFR_EICON:
+		return (val &^ 0x07) | 0x40
+	case SFR_EIE, SFR_EIP:
+		return val | 0xE0
+	}
+	return val
+}
+
+func (r *ref8051) rdDirect(addr byte) byte {
+	if addr < 0x80 {
+		return r.iram[addr]
+	}
+	if addr == SFR_PSW {
+		r.sfr[SFR_PSW-0x80] = (r.sfr[SFR_PSW-0x80] &^ PSW_P) | r.parity()
+	}
+	return r.normSFR(addr, r.sfr[addr-0x80])
+}
+
+func (r *ref8051) wrDirect(addr, val byte) {
+	if addr < 0x80 {
+		r.iram[addr] = val
+		return
+	}
+	v := r.normSFR(addr, val)
+	if addr == SFR_PSW {
+		v = (v &^ PSW_P) | r.parity()
+	}
+	r.sfr[addr-0x80] = v
+	if addr == SFR_ACC {
+		r.sfr[SFR_PSW-0x80] = (r.sfr[SFR_PSW-0x80] &^ PSW_P) | r.parity()
+	}
+}
+
+func (r *ref8051) rdBit(b byte) bool {
+	if b < 0x80 {
+		return (r.iram[0x20+(b>>3)] & (1 << (b & 7))) != 0
+	}
+	return (r.rdDirect(b&0xF8) & (1 << (b & 7))) != 0
+}
+
+func (r *ref8051) wrBit(b byte, set bool) {
+	mask := byte(1 << (b & 7))
+	if b < 0x80 {
+		if set {
+			r.iram[0x20+(b>>3)] |= mask
+		} else {
+			r.iram[0x20+(b>>3)] &^= mask
+		}
+		return
+	}
+	addr := b & 0xF8
+	v := r.rdDirect(addr)
+	if set {
+		v |= mask
+	} else {
+		v &^= mask
+	}
+	r.wrDirect(addr, v)
+}
+
+func (r *ref8051) bankReg(i byte) byte {
+	return (r.sfr[SFR_PSW-0x80] & 0x18) + (i & 7)
+}
+
+func (r *ref8051) dptrAddr() (lo, hi byte) {
+	if (r.sfr[SFR_DPS-0x80] & 1) != 0 {
+		return SFR_DPL1 - 0x80, SFR_DPH1 - 0x80
+	}
+	return SFR_DPL - 0x80, SFR_DPH - 0x80
+}
+
+func (r *ref8051) getDPTR() uint16 {
+	lo, hi := r.dptrAddr()
+	return uint16(r.sfr[lo]) | (uint16(r.sfr[hi]) << 8)
+}
+
+func (r *ref8051) setDPTR(v uint16) {
+	lo, hi := r.dptrAddr()
+	r.sfr[lo] = byte(v)
+	r.sfr[hi] = byte(v >> 8)
+}
+
+func (r *ref8051) fetch() byte {
+	b := r.rom[r.pc]
+	r.pc++
+	return b
+}
+
+func (r *ref8051) push(v byte) {
+	sp := r.sfr[SFR_SP-0x80] + 1
+	r.sfr[SFR_SP-0x80] = sp
+	r.iram[sp] = v
+}
+
+func (r *ref8051) pop() byte {
+	sp := r.sfr[SFR_SP-0x80]
+	v := r.iram[sp]
+	r.sfr[SFR_SP-0x80] = sp - 1
+	return v
+}
+
+func (r *ref8051) refAdd(b byte, cin bool) {
+	a := r.sfr[SFR_ACC-0x80]
+	var c int
+	if cin {
+		c = 1
+	}
+	// Bit-level ripple carry to avoid mirroring add() expression.
+	var res byte
+	var c3, c6, c7 int
+	carry := c
+	for bit := range 8 {
+		ai := int((a >> bit) & 1)
+		bi := int((b >> bit) & 1)
+		sum := ai + bi + carry
+		res |= byte(sum&1) << bit
+		carry = sum >> 1
+		switch bit {
+		case 3:
+			c3 = carry
+		case 6:
+			c6 = carry
+		case 7:
+			c7 = carry
+		}
+	}
+	psw := r.sfr[SFR_PSW-0x80] &^ (PSW_CY | PSW_AC | PSW_OV)
+	if c7 == 1 {
+		psw |= PSW_CY
+	}
+	if c3 == 1 {
+		psw |= PSW_AC
+	}
+	if c6 != c7 {
+		psw |= PSW_OV
+	}
+	r.sfr[SFR_PSW-0x80] = psw
+	r.wrDirect(SFR_ACC, res)
+}
+
+func (r *ref8051) refSubb(b byte) {
+	a := r.sfr[SFR_ACC-0x80]
+	borrow := 0
+	if (r.sfr[SFR_PSW-0x80] & PSW_CY) != 0 {
+		borrow = 1
+	}
+	var res byte
+	var b3, b6, b7 int
+	for bit := range 8 {
+		ai := int((a >> bit) & 1)
+		bi := int((b >> bit) & 1)
+		diff := ai - bi - borrow
+		if diff < 0 {
+			diff += 2
+			borrow = 1
+		} else {
+			borrow = 0
+		}
+		res |= byte(diff&1) << bit
+		switch bit {
+		case 3:
+			b3 = borrow
+		case 6:
+			b6 = borrow
+		case 7:
+			b7 = borrow
+		}
+	}
+	psw := r.sfr[SFR_PSW-0x80] &^ (PSW_CY | PSW_AC | PSW_OV)
+	if b7 == 1 {
+		psw |= PSW_CY
+	}
+	if b3 == 1 {
+		psw |= PSW_AC
+	}
+	if b6 != b7 {
+		psw |= PSW_OV
+	}
+	r.sfr[SFR_PSW-0x80] = psw
+	r.wrDirect(SFR_ACC, res)
+}
+
+func (r *ref8051) refCycleLen(op byte) uint64 {
+	// Independent cycle count table matching Synopsys DW8051 Databook Table 2-4.
+	switch op {
+	case 0xE0, 0xE2, 0xE3, 0xF0, 0xF2, 0xF3:
+		return 2 + uint64(r.sfr[SFR_CKCON-0x80]&7)
+	case 0x84, 0xA4:
+		return 5
+	case 0x02, 0x10, 0x12, 0x20, 0x22, 0x30, 0x32, 0xD5:
+		return 4
+	case 0x43, 0x53, 0x63, 0x73, 0x75, 0x80, 0x83, 0x85, 0x90, 0x93, 0xA3, 0x40, 0x50, 0x60, 0x70:
+		return 3
+	case 0x05, 0x15, 0x42, 0x44, 0x45, 0x52, 0x54, 0x55, 0x62, 0x64, 0x65,
+		0x24, 0x25, 0x34, 0x35, 0x94, 0x95, 0x72, 0x82, 0x92, 0xA0, 0xA2, 0xB0, 0xB2, 0xC2, 0xD2,
+		0x74, 0xC0, 0xC5, 0xD0, 0xE5, 0xF5,
+		0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x7F,
+		0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F,
+		0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF:
+		return 2
+	}
+	if op&0x0F == 0x01 { // AJMP / ACALL
+		return 3
+	}
+	if op >= 0xB4 && op <= 0xBF { // CJNE
+		return 4
+	}
+	if op >= 0xD8 && op <= 0xDF { // DJNZ Rn
+		return 3
+	}
+	return 1
+}
+
+func (r *ref8051) step() bool {
+	op := r.fetch()
+	r.cycles += r.refCycleLen(op)
+	hi := op >> 4
+	lo := op & 0x0F
+
+	// Handle AJMP / ACALL uniformly by low nibble 0x1.
+	if lo == 1 {
+		target := (r.pc & 0xF800) | (uint16(op&0xE0) << 3) | uint16(r.fetch())
+		if hi&1 == 1 { // ACALL
+			r.push(byte(r.pc))
+			r.push(byte(r.pc >> 8))
+		}
+		r.pc = target
+		return false
+	}
+
+	// Read operand value for ALU/MOV rows using low nibble (4=#imm, 5=direct, 6/7=@Ri, 8..F=Rn).
+	readSrc := func() byte {
+		switch {
+		case lo == 4:
+			return r.fetch()
+		case lo == 5:
+			return r.rdDirect(r.fetch())
+		case lo == 6 || lo == 7:
+			return r.iram[r.iram[r.bankReg(lo&1)]]
+		default:
+			return r.iram[r.bankReg(lo&7)]
+		}
+	}
+
+	switch hi {
+	case 0x0:
+		switch {
+		case lo == 0: // NOP
+		case lo == 2: // LJMP
+			h := uint16(r.fetch())
+			l := uint16(r.fetch())
+			r.pc = (h << 8) | l
+		case lo == 3: // RR A
+			a := r.sfr[SFR_ACC-0x80]
+			r.wrDirect(SFR_ACC, (a>>1)|(a<<7))
+		case lo == 4: // INC A
+			r.wrDirect(SFR_ACC, r.sfr[SFR_ACC-0x80]+1)
+		case lo == 5: // INC direct
+			a := r.fetch()
+			r.wrDirect(a, r.rdDirect(a)+1)
+		case lo == 6 || lo == 7: // INC @Ri
+			p := r.iram[r.bankReg(lo&1)]
+			r.iram[p]++
+		default: // INC Rn
+			r.iram[r.bankReg(lo&7)]++
+		}
+	case 0x1:
+		switch {
+		case lo == 0: // JBC
+			b := r.fetch()
+			rel := int8(r.fetch())
+			if r.rdBit(b) {
+				r.wrBit(b, false)
+				r.pc = uint16(int32(r.pc) + int32(rel))
+			}
+		case lo == 2: // LCALL
+			h := uint16(r.fetch())
+			l := uint16(r.fetch())
+			r.push(byte(r.pc))
+			r.push(byte(r.pc >> 8))
+			r.pc = (h << 8) | l
+		case lo == 3: // RRC A
+			a := r.sfr[SFR_ACC-0x80]
+			c := (r.sfr[SFR_PSW-0x80] & PSW_CY) != 0
+			if a&1 != 0 {
+				r.sfr[SFR_PSW-0x80] |= PSW_CY
+			} else {
+				r.sfr[SFR_PSW-0x80] &^= PSW_CY
+			}
+			v := a >> 1
+			if c {
+				v |= 0x80
+			}
+			r.wrDirect(SFR_ACC, v)
+		case lo == 4: // DEC A
+			r.wrDirect(SFR_ACC, r.sfr[SFR_ACC-0x80]-1)
+		case lo == 5: // DEC direct
+			a := r.fetch()
+			r.wrDirect(a, r.rdDirect(a)-1)
+		case lo == 6 || lo == 7: // DEC @Ri
+			p := r.iram[r.bankReg(lo&1)]
+			r.iram[p]--
+		default: // DEC Rn
+			r.iram[r.bankReg(lo&7)]--
+		}
+	case 0x2:
+		switch lo {
+		case 0: // JB
+			b := r.fetch()
+			rel := int8(r.fetch())
+			if r.rdBit(b) {
+				r.pc = uint16(int32(r.pc) + int32(rel))
+			}
+		case 2: // RET
+			h := r.pop()
+			l := r.pop()
+			r.pc = (uint16(h) << 8) | uint16(l)
+		case 3: // RL A
+			a := r.sfr[SFR_ACC-0x80]
+			r.wrDirect(SFR_ACC, (a<<1)|(a>>7))
+		default: // ADD
+			r.refAdd(readSrc(), false)
+		}
+	case 0x3:
+		switch lo {
+		case 0: // JNB
+			b := r.fetch()
+			rel := int8(r.fetch())
+			if !r.rdBit(b) {
+				r.pc = uint16(int32(r.pc) + int32(rel))
+			}
+		case 2: // RETI
+			h := r.pop()
+			l := r.pop()
+			r.pc = (uint16(h) << 8) | uint16(l)
+		case 3: // RLC A
+			a := r.sfr[SFR_ACC-0x80]
+			c := (r.sfr[SFR_PSW-0x80] & PSW_CY) != 0
+			if a&0x80 != 0 {
+				r.sfr[SFR_PSW-0x80] |= PSW_CY
+			} else {
+				r.sfr[SFR_PSW-0x80] &^= PSW_CY
+			}
+			v := a << 1
+			if c {
+				v |= 1
+			}
+			r.wrDirect(SFR_ACC, v)
+		default: // ADDC
+			r.refAdd(readSrc(), (r.sfr[SFR_PSW-0x80]&PSW_CY) != 0)
+		}
+	case 0x4:
+		switch lo {
+		case 0: // JC
+			rel := int8(r.fetch())
+			if (r.sfr[SFR_PSW-0x80] & PSW_CY) != 0 {
+				r.pc = uint16(int32(r.pc) + int32(rel))
+			}
+		case 2: // ORL direct, A
+			a := r.fetch()
+			r.wrDirect(a, r.rdDirect(a)|r.sfr[SFR_ACC-0x80])
+		case 3: // ORL direct, #imm
+			a := r.fetch()
+			imm := r.fetch()
+			r.wrDirect(a, r.rdDirect(a)|imm)
+		default: // ORL A, src
+			r.wrDirect(SFR_ACC, r.sfr[SFR_ACC-0x80]|readSrc())
+		}
+	case 0x5:
+		switch lo {
+		case 0: // JNC
+			rel := int8(r.fetch())
+			if (r.sfr[SFR_PSW-0x80] & PSW_CY) == 0 {
+				r.pc = uint16(int32(r.pc) + int32(rel))
+			}
+		case 2: // ANL direct, A
+			a := r.fetch()
+			r.wrDirect(a, r.rdDirect(a)&r.sfr[SFR_ACC-0x80])
+		case 3: // ANL direct, #imm
+			a := r.fetch()
+			imm := r.fetch()
+			r.wrDirect(a, r.rdDirect(a)&imm)
+		default: // ANL A, src
+			r.wrDirect(SFR_ACC, r.sfr[SFR_ACC-0x80]&readSrc())
+		}
+	case 0x6:
+		switch lo {
+		case 0: // JZ
+			rel := int8(r.fetch())
+			if r.sfr[SFR_ACC-0x80] == 0 {
+				r.pc = uint16(int32(r.pc) + int32(rel))
+			}
+		case 2: // XRL direct, A
+			a := r.fetch()
+			r.wrDirect(a, r.rdDirect(a)^r.sfr[SFR_ACC-0x80])
+		case 3: // XRL direct, #imm
+			a := r.fetch()
+			imm := r.fetch()
+			r.wrDirect(a, r.rdDirect(a)^imm)
+		default: // XRL A, src
+			r.wrDirect(SFR_ACC, r.sfr[SFR_ACC-0x80]^readSrc())
+		}
+	case 0x7:
+		switch {
+		case lo == 0: // JNZ
+			rel := int8(r.fetch())
+			if r.sfr[SFR_ACC-0x80] != 0 {
+				r.pc = uint16(int32(r.pc) + int32(rel))
+			}
+		case lo == 2: // ORL C, bit
+			if r.rdBit(r.fetch()) {
+				r.sfr[SFR_PSW-0x80] |= PSW_CY
+			}
+		case lo == 3: // JMP @A+DPTR
+			r.pc = uint16(r.sfr[SFR_ACC-0x80]) + r.getDPTR()
+		case lo == 4: // MOV A, #imm
+			r.wrDirect(SFR_ACC, r.fetch())
+		case lo == 5: // MOV direct, #imm
+			a := r.fetch()
+			r.wrDirect(a, r.fetch())
+		case lo == 6 || lo == 7: // MOV @Ri, #imm
+			r.iram[r.iram[r.bankReg(lo&1)]] = r.fetch()
+		default: // MOV Rn, #imm
+			r.iram[r.bankReg(lo&7)] = r.fetch()
+		}
+	case 0x8:
+		switch {
+		case lo == 0: // SJMP
+			rel := int8(r.fetch())
+			r.pc = uint16(int32(r.pc) + int32(rel))
+		case lo == 2: // ANL C, bit
+			if !r.rdBit(r.fetch()) {
+				r.sfr[SFR_PSW-0x80] &^= PSW_CY
+			}
+		case lo == 3: // MOVC A, @A+PC
+			r.wrDirect(SFR_ACC, r.rom[r.pc+uint16(r.sfr[SFR_ACC-0x80])])
+		case lo == 4: // DIV AB
+			b := r.sfr[SFR_B-0x80]
+			r.sfr[SFR_PSW-0x80] &^= PSW_CY | PSW_OV
+			if b == 0 {
+				r.sfr[SFR_PSW-0x80] |= PSW_OV
+				return true
+			}
+			a := r.sfr[SFR_ACC-0x80]
+			r.wrDirect(SFR_ACC, a/b)
+			r.sfr[SFR_B-0x80] = a % b
+		case lo == 5: // MOV dst, src (src fetched first)
+			src := r.fetch()
+			dst := r.fetch()
+			r.wrDirect(dst, r.rdDirect(src))
+		case lo == 6 || lo == 7: // MOV direct, @Ri
+			a := r.fetch()
+			r.wrDirect(a, r.iram[r.iram[r.bankReg(lo&1)]])
+		default: // MOV direct, Rn
+			a := r.fetch()
+			r.wrDirect(a, r.iram[r.bankReg(lo&7)])
+		}
+	case 0x9:
+		switch lo {
+		case 0: // MOV DPTR, #imm16
+			h := uint16(r.fetch())
+			l := uint16(r.fetch())
+			r.setDPTR((h << 8) | l)
+		case 2: // MOV bit, C
+			r.wrBit(r.fetch(), (r.sfr[SFR_PSW-0x80]&PSW_CY) != 0)
+		case 3: // MOVC A, @A+DPTR
+			r.wrDirect(SFR_ACC, r.rom[r.getDPTR()+uint16(r.sfr[SFR_ACC-0x80])])
+		default: // SUBB
+			r.refSubb(readSrc())
+		}
+	case 0xA:
+		switch {
+		case lo == 0: // ORL C, /bit
+			if !r.rdBit(r.fetch()) {
+				r.sfr[SFR_PSW-0x80] |= PSW_CY
+			}
+		case lo == 2: // MOV C, bit
+			if r.rdBit(r.fetch()) {
+				r.sfr[SFR_PSW-0x80] |= PSW_CY
+			} else {
+				r.sfr[SFR_PSW-0x80] &^= PSW_CY
+			}
+		case lo == 3: // INC DPTR
+			r.setDPTR(r.getDPTR() + 1)
+		case lo == 4: // MUL AB
+			p := uint16(r.sfr[SFR_ACC-0x80]) * uint16(r.sfr[SFR_B-0x80])
+			r.wrDirect(SFR_ACC, byte(p))
+			r.sfr[SFR_B-0x80] = byte(p >> 8)
+			r.sfr[SFR_PSW-0x80] &^= PSW_CY | PSW_OV
+			if p > 0xFF {
+				r.sfr[SFR_PSW-0x80] |= PSW_OV
+			}
+		case lo == 5: // DW8051 reserved 0xA5: 1-byte, 1-cycle NOP
+		case lo == 6 || lo == 7: // MOV @Ri, direct
+			r.iram[r.iram[r.bankReg(lo&1)]] = r.rdDirect(r.fetch())
+		default: // MOV Rn, direct
+			r.iram[r.bankReg(lo&7)] = r.rdDirect(r.fetch())
+		}
+	case 0xB:
+		switch {
+		case lo == 0: // ANL C, /bit
+			if r.rdBit(r.fetch()) {
+				r.sfr[SFR_PSW-0x80] &^= PSW_CY
+			}
+		case lo == 2: // CPL bit
+			b := r.fetch()
+			r.wrBit(b, !r.rdBit(b))
+		case lo == 3: // CPL C
+			r.sfr[SFR_PSW-0x80] ^= PSW_CY
+		default: // CJNE
+			var lhs, rhs byte
+			switch {
+			case lo == 4:
+				lhs, rhs = r.sfr[SFR_ACC-0x80], r.fetch()
+			case lo == 5:
+				lhs, rhs = r.sfr[SFR_ACC-0x80], r.rdDirect(r.fetch())
+			case lo == 6 || lo == 7:
+				lhs, rhs = r.iram[r.iram[r.bankReg(lo&1)]], r.fetch()
+			default:
+				lhs, rhs = r.iram[r.bankReg(lo&7)], r.fetch()
+			}
+			rel := int8(r.fetch())
+			if lhs < rhs {
+				r.sfr[SFR_PSW-0x80] |= PSW_CY
+			} else {
+				r.sfr[SFR_PSW-0x80] &^= PSW_CY
+			}
+			if lhs != rhs {
+				r.pc = uint16(int32(r.pc) + int32(rel))
+			}
+		}
+	case 0xC:
+		switch {
+		case lo == 0: // PUSH direct
+			r.push(r.rdDirect(r.fetch()))
+		case lo == 2: // CLR bit
+			r.wrBit(r.fetch(), false)
+		case lo == 3: // CLR C
+			r.sfr[SFR_PSW-0x80] &^= PSW_CY
+		case lo == 4: // SWAP A
+			a := r.sfr[SFR_ACC-0x80]
+			r.wrDirect(SFR_ACC, (a<<4)|(a>>4))
+		case lo == 5: // XCH A, direct
+			addr := r.fetch()
+			a := r.sfr[SFR_ACC-0x80]
+			r.wrDirect(SFR_ACC, r.rdDirect(addr))
+			r.wrDirect(addr, a)
+		case lo == 6 || lo == 7: // XCH A, @Ri
+			p := r.iram[r.bankReg(lo&1)]
+			a := r.sfr[SFR_ACC-0x80]
+			r.wrDirect(SFR_ACC, r.iram[p])
+			r.iram[p] = a
+		default: // XCH A, Rn
+			idx := r.bankReg(lo & 7)
+			a := r.sfr[SFR_ACC-0x80]
+			r.wrDirect(SFR_ACC, r.iram[idx])
+			r.iram[idx] = a
+		}
+	case 0xD:
+		switch {
+		case lo == 0: // POP direct
+			r.wrDirect(r.fetch(), r.pop())
+		case lo == 2: // SETB bit
+			r.wrBit(r.fetch(), true)
+		case lo == 3: // SETB C
+			r.sfr[SFR_PSW-0x80] |= PSW_CY
+		case lo == 4: // DA A
+			a := uint16(r.sfr[SFR_ACC-0x80])
+			cy := (r.sfr[SFR_PSW-0x80] & PSW_CY) != 0
+			ac := (r.sfr[SFR_PSW-0x80] & PSW_AC) != 0
+			if (a&0x0F) > 9 || ac {
+				a += 0x06
+				if a > 0xFF {
+					cy = true
+				}
+			}
+			if (byte(a)&0xF0) > 0x90 || cy {
+				a += 0x60
+				if a > 0xFF {
+					cy = true
+				}
+			}
+			if cy {
+				r.sfr[SFR_PSW-0x80] |= PSW_CY
+			}
+			r.wrDirect(SFR_ACC, byte(a))
+		case lo == 5: // DJNZ direct, rel
+			addr := r.fetch()
+			rel := int8(r.fetch())
+			v := r.rdDirect(addr) - 1
+			r.wrDirect(addr, v)
+			if v != 0 {
+				r.pc = uint16(int32(r.pc) + int32(rel))
+			}
+		case lo == 6 || lo == 7: // XCHD A, @Ri
+			p := r.iram[r.bankReg(lo&1)]
+			a := r.sfr[SFR_ACC-0x80]
+			m := r.iram[p]
+			r.wrDirect(SFR_ACC, (a&0xF0)|(m&0x0F))
+			r.iram[p] = (m & 0xF0) | (a & 0x0F)
+		default: // DJNZ Rn, rel
+			idx := r.bankReg(lo & 7)
+			rel := int8(r.fetch())
+			r.iram[idx]--
+			if r.iram[idx] != 0 {
+				r.pc = uint16(int32(r.pc) + int32(rel))
+			}
+		}
+	case 0xE:
+		switch {
+		case lo == 0: // MOVX A, @DPTR
+			r.wrDirect(SFR_ACC, r.xdata[r.getDPTR()])
+		case lo == 2 || lo == 3: // MOVX A, @Ri (DW8051 uses MPAGE)
+			addr := (uint16(r.sfr[SFR_MPAGE-0x80]) << 8) | uint16(r.iram[r.bankReg(lo&1)])
+			r.wrDirect(SFR_ACC, r.xdata[addr])
+		case lo == 4: // CLR A
+			r.wrDirect(SFR_ACC, 0)
+		default: // MOV A, direct/@Ri/Rn
+			r.wrDirect(SFR_ACC, readSrc())
+		}
+	case 0xF:
+		switch {
+		case lo == 0: // MOVX @DPTR, A
+			addr := r.getDPTR()
+			r.xdata[addr] = r.sfr[SFR_ACC-0x80]
+			r.wroteX, r.lastXAddr = true, addr
+		case lo == 2 || lo == 3: // MOVX @Ri, A (DW8051 uses MPAGE)
+			addr := (uint16(r.sfr[SFR_MPAGE-0x80]) << 8) | uint16(r.iram[r.bankReg(lo&1)])
+			r.xdata[addr] = r.sfr[SFR_ACC-0x80]
+			r.wroteX, r.lastXAddr = true, addr
+		case lo == 4: // CPL A
+			r.wrDirect(SFR_ACC, ^r.sfr[SFR_ACC-0x80])
+		case lo == 5: // MOV direct, A
+			r.wrDirect(r.fetch(), r.sfr[SFR_ACC-0x80])
+		case lo == 6 || lo == 7: // MOV @Ri, A
+			r.iram[r.iram[r.bankReg(lo&1)]] = r.sfr[SFR_ACC-0x80]
+		default: // MOV Rn, A
+			r.iram[r.bankReg(lo&7)] = r.sfr[SFR_ACC-0x80]
+		}
+	}
+	return false
+}
+
+var diffWatchedSFRs = []byte{
+	SFR_ACC, SFR_B, SFR_PSW, SFR_SP,
+	SFR_DPL, SFR_DPH, SFR_DPL1, SFR_DPH1, SFR_DPS,
+	SFR_MPAGE, SFR_P0, SFR_P1, SFR_P2, SFR_P3,
+	SFR_CKCON, SFR_PSBANK,
+}
+
+func assertRefEqual(t *testing.T, label string, c *CPU, r *ref8051, divByZero bool) {
+	t.Helper()
+	if c.PC != r.pc {
+		t.Fatalf("%s: PC got=0x%04X ref=0x%04X", label, c.PC, r.pc)
+	}
+	if c.Cycles != r.cycles {
+		t.Fatalf("%s: Cycles got=%d ref=%d", label, c.Cycles, r.cycles)
+	}
+	if divByZero {
+		// Architectural DIV AB with B=0 leaves A/B undefined; check CY=0, OV=1, parity preserved.
+		if c.CY() || !c.OV() {
+			t.Fatalf("%s: DIV/0 flags got PSW=0x%02X, want CY=0 OV=1", label, c.PSW())
+		}
+		return
+	}
+	if c.IRAM != r.iram {
+		for i := range 256 {
+			if c.IRAM[i] != r.iram[i] {
+				t.Fatalf("%s: IRAM[0x%02X] got=0x%02X ref=0x%02X", label, i, c.IRAM[i], r.iram[i])
+			}
+		}
+	}
+	for _, sfr := range diffWatchedSFRs {
+		got := c.ReadDirect(sfr)
+		want := r.rdDirect(sfr)
+		if got != want {
+			t.Fatalf("%s: SFR[0x%02X] got=0x%02X ref=0x%02X", label, sfr, got, want)
+		}
+	}
+	if r.wroteX && c.XDATA[r.lastXAddr] != r.xdata[r.lastXAddr] {
+		t.Fatalf("%s: XDATA[0x%04X] got=0x%02X ref=0x%02X", label, r.lastXAddr, c.XDATA[r.lastXAddr], r.xdata[r.lastXAddr])
+	}
+}
+
+func assertRefXDATAEqual(t *testing.T, label string, c *CPU, r *ref8051) {
+	t.Helper()
+	if c.XDATA != r.xdata {
+		for i := range 65536 {
+			if c.XDATA[i] != r.xdata[i] {
+				t.Fatalf("%s: XDATA[0x%04X] got=0x%02X ref=0x%02X", label, i, c.XDATA[i], r.xdata[i])
+			}
+		}
+	}
+}
+
+func syncState(c *CPU, r *ref8051) {
+	c.PC = r.pc
+	c.Cycles = r.cycles
+	c.IRAM = r.iram
+	c.SFR = r.sfr
+	c.XDATA = r.xdata
+}
+
+func TestDifferentialAll256Opcodes(t *testing.T) {
+	rom := new([65536]byte)
+	cpu := NewCPU(func(pc uint16) byte { return rom[pc] })
+	ref := newRef8051(rom)
+
+	// Distinct ROM bytes so MOVC observes meaningful values across wraps.
+	for i := range rom {
+		rom[i] = byte((i*29 + (i>>8)*17) & 0xFF)
+	}
+
+	edgeStates := []struct {
+		name  string
+		setup func(*ref8051)
+	}{
+		{
+			name: "bank0_zero_flags",
+			setup: func(r *ref8051) {
+				r.pc = 0x1000
+				r.sfr[SFR_ACC-0x80] = 0x00
+				r.sfr[SFR_B-0x80] = 0x00
+				r.sfr[SFR_PSW-0x80] = 0x00
+				r.sfr[SFR_SP-0x80] = 0x07
+				r.sfr[SFR_DPS-0x80] = 0x00
+				r.sfr[SFR_CKCON-0x80] = 0x00
+				r.sfr[SFR_MPAGE-0x80] = 0x02
+			},
+		},
+		{
+			name: "bank3_all_flags_upper_iram_dptr1_stretch7",
+			setup: func(r *ref8051) {
+				r.pc = 0x07FE // AJMP/ACALL page boundary
+				r.sfr[SFR_ACC-0x80] = 0xFA
+				r.sfr[SFR_B-0x80] = 0x07
+				r.sfr[SFR_PSW-0x80] = PSW_CY | PSW_AC | PSW_OV | PSW_RS1 | PSW_RS0 | PSW_F0
+				r.sfr[SFR_SP-0x80] = 0xFF // wraparound stack
+				r.sfr[SFR_DPL1-0x80] = 0xF0
+				r.sfr[SFR_DPH1-0x80] = 0xFF
+				r.sfr[SFR_DPS-0x80] = 0x01
+				r.sfr[SFR_CKCON-0x80] = 0x07
+				r.sfr[SFR_MPAGE-0x80] = 0x81
+				for reg := byte(0); reg < 8; reg++ {
+					r.iram[0x18+reg] = 0x80 + reg*7
+				}
+			},
+		},
+		{
+			name: "pc_ffff_wrap_dptr_wrap",
+			setup: func(r *ref8051) {
+				r.pc = 0xFFFF
+				r.sfr[SFR_ACC-0x80] = 0x7F
+				r.sfr[SFR_B-0x80] = 0x80
+				r.sfr[SFR_PSW-0x80] = PSW_CY | PSW_RS0
+				r.sfr[SFR_SP-0x80] = 0x7F
+				r.sfr[SFR_DPL-0x80] = 0xFF
+				r.sfr[SFR_DPH-0x80] = 0xFF
+				r.sfr[SFR_DPS-0x80] = 0x00
+				r.sfr[SFR_CKCON-0x80] = 0x03
+				r.sfr[SFR_MPAGE-0x80] = 0xFF
+			},
+		},
+	}
+
+	operands := [][2]byte{
+		{0x40, 0x05},
+		{0x90, 0xFE},
+		{SFR_ACC, 0x01},
+		{SFR_PSW, 0x81},
+		{SFR_SP, 0xFF},
+		{0xD0, 0x04},
+	}
+
+	for _, st := range edgeStates {
+		for op := range 256 {
+			for _, ops := range operands {
+				ref = newRef8051(rom)
+				st.setup(ref)
+				ref.iram[0x40] = 0x33
+				ref.iram[0x80] = 0x99
+				ref.iram[0x81] = 0x55
+				ref.iram[0x90] = 0xA5
+				ref.iram[0x28] = 0xAA
+				ref.xdata[0x0280] = 0x6C
+				ref.xdata[0xFFFF] = 0x4E
+				ref.xdata[0x8180] = 0xD1
+				rom[ref.pc] = byte(op)
+				rom[ref.pc+1] = ops[0]
+				rom[ref.pc+2] = ops[1]
+
+				// Avoid targeting timer/IE/PCON control SFRs where ref8051 omits timers/IRQ/stop mode.
+				if ops[0] >= 0x80 && ops[0] != SFR_ACC && ops[0] != SFR_B && ops[0] != SFR_PSW && ops[0] != SFR_SP &&
+					ops[0] != SFR_DPL && ops[0] != SFR_DPH && ops[0] != SFR_DPL1 && ops[0] != SFR_DPH1 &&
+					ops[0] != SFR_DPS && ops[0] != SFR_MPAGE && ops[0] != SFR_P0 && ops[0] != SFR_P1 &&
+					ops[0] != SFR_P2 && ops[0] != SFR_P3 {
+					continue
+				}
+				// For 0x85 (MOV dst, src), skip when dst is an unmodeled SFR.
+				if op == 0x85 && ops[1] >= 0x80 && ops[1] != SFR_ACC && ops[1] != SFR_PSW && ops[1] != SFR_SP && ops[1] != SFR_P1 {
+					continue
+				}
+				// For bit ops, restrict SFR bit targets to ACC/PSW/P0/P1/P2/P3.
+				if (op == 0x10 || op == 0x20 || op == 0x30 || op == 0x72 || op == 0x82 || op == 0x92 || op == 0xA0 || op == 0xA2 || op == 0xB0 || op == 0xB2 || op == 0xC2 || op == 0xD2) && ops[0] >= 0x80 {
+					base := ops[0] & 0xF8
+					if base != SFR_ACC && base != SFR_PSW && base != SFR_P0 && base != SFR_P1 && base != SFR_P2 && base != SFR_P3 && base != SFR_B {
+						continue
+					}
+				}
+
+				syncState(cpu, ref)
+				ref.wroteX = false
+				div0 := ref.step()
+				cpu.Step()
+				label := st.name + " op=" + byteHex(byte(op)) + " ops=" + byteHex(ops[0]) + "," + byteHex(ops[1])
+				assertRefEqual(t, label, cpu, ref, div0)
+				assertRefXDATAEqual(t, label, cpu, ref)
+			}
+		}
+	}
+}
+
+func byteHex(b byte) string {
+	const digits = "0123456789ABCDEF"
+	return string([]byte{digits[b>>4], digits[b&0x0F]})
+}
+
+func TestDifferentialRandomPrograms(t *testing.T) {
+	numPrograms := 3000
+	if testing.Short() {
+		numPrograms = 1000
+	}
+	const stepsPerProgram = 64
+
+	safeSFRs := []byte{
+		SFR_ACC, SFR_B, SFR_PSW, SFR_SP,
+		SFR_DPL, SFR_DPH, SFR_DPL1, SFR_DPH1, SFR_DPS,
+		SFR_MPAGE, SFR_P0, SFR_P1, SFR_P2, SFR_P3,
+		SFR_PSBANK,
+	}
+	safeBitSFRs := []byte{SFR_P0, SFR_P1, SFR_P2, SFR_P3, SFR_PSW, SFR_ACC, SFR_B}
+
+	rng := rand.New(rand.NewPCG(0x8051_2026, 0xD8051_0001))
+	rom := new([65536]byte)
+	cpu := NewCPU(func(pc uint16) byte { return rom[pc] })
+
+	pickDirect := func() byte {
+		if rng.IntN(3) == 0 {
+			return safeSFRs[rng.IntN(len(safeSFRs))]
+		}
+		return byte(rng.IntN(0x80))
+	}
+	pickBit := func() byte {
+		if rng.IntN(3) == 0 {
+			return safeBitSFRs[rng.IntN(len(safeBitSFRs))] | byte(rng.IntN(8))
+		}
+		return byte(rng.IntN(0x80))
+	}
+
+	for prog := range numPrograms {
+		// Fill a small region of ROM with valid random instructions across all 256 opcodes.
+		for pc := 0; pc < 512; {
+			op := byte(rng.IntN(256))
+			rom[pc] = op
+			switch op {
+			case 0x02, 0x12, 0x90: // LJMP, LCALL, MOV DPTR
+				target := uint16(rng.IntN(256))
+				rom[pc+1] = byte(target >> 8)
+				rom[pc+2] = byte(target)
+				pc += 3
+			case 0x10, 0x20, 0x30: // JBC, JB, JNB
+				rom[pc+1] = pickBit()
+				rom[pc+2] = byte(int8(rng.IntN(32) - 16))
+				pc += 3
+			case 0x72, 0x82, 0x92, 0xA0, 0xA2, 0xB0, 0xB2, 0xC2, 0xD2: // bit ops
+				rom[pc+1] = pickBit()
+				pc += 2
+			case 0x05, 0x15, 0x25, 0x35, 0x42, 0x45, 0x52, 0x55, 0x62, 0x65, 0x86, 0x87,
+				0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x95, 0xA6, 0xA7,
+				0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xC0, 0xC5, 0xD0, 0xE5, 0xF5:
+				rom[pc+1] = pickDirect()
+				pc += 2
+			case 0x43, 0x53, 0x63, 0x75: // op direct, #imm
+				rom[pc+1] = pickDirect()
+				rom[pc+2] = byte(rng.IntN(256))
+				pc += 3
+			case 0x85: // MOV dst, src (src first, dst second)
+				rom[pc+1] = pickDirect()
+				rom[pc+2] = pickDirect()
+				pc += 3
+			case 0xB5, 0xD5: // CJNE A, direct, rel / DJNZ direct, rel
+				rom[pc+1] = pickDirect()
+				rom[pc+2] = byte(int8(rng.IntN(32) - 16))
+				pc += 3
+			default:
+				l := InstructionLen(op)
+				for i := 1; i < l; i++ {
+					rom[pc+i] = byte(rng.IntN(256))
+				}
+				pc += l
+			}
+		}
+
+		ref := newRef8051(rom)
+		ref.pc = uint16(rng.IntN(128))
+		ref.sfr[SFR_ACC-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_B-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_PSW-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_SP-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_DPL-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_DPH-0x80] = byte(rng.IntN(4))
+		ref.sfr[SFR_DPL1-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_DPH1-0x80] = byte(rng.IntN(4))
+		ref.sfr[SFR_DPS-0x80] = byte(rng.IntN(2))
+		ref.sfr[SFR_MPAGE-0x80] = byte(rng.IntN(4))
+		ref.sfr[SFR_CKCON-0x80] = byte(rng.IntN(8)) // stretch bits 0..7 only
+		for i := range 256 {
+			ref.iram[i] = byte(rng.IntN(256))
+		}
+		for i := range 1024 {
+			ref.xdata[i] = byte(rng.IntN(256))
+		}
+		syncState(cpu, ref)
+
+		for step := range stepsPerProgram {
+			// Ensure PC stays inside the generated region and prevent misaligned jumps into
+			// random operand bytes from enabling unmodeled timers/IRQs/Idle/Stop mode.
+			if ref.pc >= 508 {
+				ref.pc &= 0x00FF
+				cpu.PC = ref.pc
+			}
+			cpu.SFR[SFR_PCON-0x80] = pconReset
+			ref.sfr[SFR_PCON-0x80] = pconReset
+			cpu.SFR[SFR_IE-0x80] = 0
+			ref.sfr[SFR_IE-0x80] = 0
+			cpu.SFR[SFR_EICON-0x80] = eiconReset
+			ref.sfr[SFR_EICON-0x80] = eiconReset
+			cpu.SFR[SFR_TCON-0x80] = 0
+			ref.sfr[SFR_TCON-0x80] = 0
+			cpu.SFR[SFR_T2CON-0x80] = 0
+			ref.sfr[SFR_T2CON-0x80] = 0
+			cpu.SFR[SFR_SCON-0x80] = 0
+			ref.sfr[SFR_SCON-0x80] = 0
+			cpu.SFR[SFR_SCON1-0x80] = 0
+			ref.sfr[SFR_SCON1-0x80] = 0
+			cpu.SFR[SFR_CKCON-0x80] &= ckconStretch
+			ref.sfr[SFR_CKCON-0x80] &= ckconStretch
+			cpu.serial0TXRemaining = 0
+
+			prevPC := ref.pc
+			op := rom[prevPC]
+			op1 := rom[prevPC+1]
+			op2 := rom[prevPC+2]
+			ref.wroteX = false
+			div0 := ref.step()
+			cpu.Step()
+			if div0 {
+				assertRefEqual(t, "prog", cpu, ref, true)
+				break
+			}
+			// If a misaligned jump executed an instruction writing PCON/IE/EICON/TCON/T2CON/SCON/CKCON,
+			// re-sync those non-ALU SFRs on the next step unless they are in diffWatchedSFRs (CKCON checked only if not written).
+			if cpu.SFR[SFR_PCON-0x80] != pconReset || cpu.SFR[SFR_IE-0x80] != 0 || cpu.SFR[SFR_EICON-0x80] != eiconReset {
+				break
+			}
+			if cpu.SFR[SFR_CKCON-0x80] != ref.sfr[SFR_CKCON-0x80] {
+				ref.sfr[SFR_CKCON-0x80] = cpu.SFR[SFR_CKCON-0x80]
+			}
+			assertRefEqual(t, "prog="+itoa(prog)+" step="+itoa(step)+" pc="+byteHex(byte(prevPC>>8))+byteHex(byte(prevPC))+" op="+byteHex(op)+" "+byteHex(op1)+" "+byteHex(op2), cpu, ref, false)
+		}
+		assertRefXDATAEqual(t, "prog="+itoa(prog), cpu, ref)
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
