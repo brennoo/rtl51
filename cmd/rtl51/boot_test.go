@@ -288,7 +288,7 @@ func TestAllChipFamiliesHaveMachineDescriptor(t *testing.T) {
 
 func TestBootEmulatorDynamicPacingSamplesClockPerBatch(t *testing.T) {
 	// RTL8367 starts at 62.5 MHz (RegDW8051Rdy = 0x0041 -> 15_625_000 cycles/s).
-	// After 50_000 steps we change RegDW8051Rdy (0x1336) to 0x0061 (200 MHz -> 50_000_000 cycles/s),
+	// After 50_000 steps we change RegDW8051Rdy (0x1336) to 0x0001 (200 MHz -> 50_000_000 cycles/s),
 	// which must shrink the paced simulated sleep duration per 25_000-cycle chunk from 1.6 ms to 500 us.
 	raw := bytes.Repeat([]byte{0x00}, 0x80000) // NOP loop: 1 cycle per instruction
 	raw[0], raw[1] = 0x00, 0x40
@@ -318,7 +318,7 @@ func TestBootEmulatorDynamicPacingSamplesClockPerBatch(t *testing.T) {
 					slowSleeps.Add(d.Nanoseconds())
 					if slowSleeps.Load() >= int64(3*time.Millisecond) {
 						m.InspectFabric(func(f fabric.Fabric) {
-							f.(*rtl8367.Fabric).ASIC.WriteReg16(rtl8367.RegDW8051Rdy, 0x0061)
+							f.(*rtl8367.Fabric).ASIC.WriteReg16(rtl8367.RegDW8051Rdy, 0x0001)
 						})
 						switched.Store(true)
 					}
