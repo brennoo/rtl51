@@ -24,29 +24,6 @@ type Entry struct {
 	CIRequired bool
 }
 
-var pinnedLocalFixtures = []Entry{
-	{
-		Name:   "TL-SG108E_V5_Flash.bin",
-		SHA256: "51cf01622104768faad5925cca5ffca48ec51669e5f667756ea614870ef03443",
-	},
-	{
-		Name:   "SG108PE(UN) 5.0_1.0.1 Build 20260929 Rel.57069_up.bin",
-		SHA256: "484f9bdcc159c61f594be7d01a25164e516200b14b2414e7da32f434ca9102e2",
-	},
-	{
-		Name:   "TL-SG108Ev4.0_en_1.0.0_[20211021-rel.58928]_up.bin",
-		SHA256: "98994cca956273d1243e7bbc07b5d04274b3338f1f1f28d351352ad95956ed55",
-	},
-	{
-		Name:   "TL-SG105E(UN) 5.0_1.0.0 Build 20250710 Rel.71066_up.bin",
-		SHA256: "89526227218c5556add3a053e53f2d61237dab883e3df9b58fdb270099391e8b",
-	},
-	{
-		Name:   "TL-SG105Ev4_en_1.0.0_[20181120-rel40476]_up.bin",
-		SHA256: "abdb582bab431c7497dc801d13799e9801ac0344bdf639968ba19f73c1a9ee03",
-	},
-}
-
 func repoRoot() (string, error) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -108,15 +85,6 @@ var loadManifest = sync.OnceValues(func() (map[string]Entry, error) {
 		}
 	}
 
-	for _, e := range pinnedLocalFixtures {
-		if e.Name == "" || !isLowerHex64(e.SHA256) {
-			return nil, fmt.Errorf("invalid local fixture entry (name=%q sha=%q)", e.Name, e.SHA256)
-		}
-		if _, dup := out[e.Name]; dup {
-			return nil, fmt.Errorf("local fixture %q duplicates an entry in %s", e.Name, manifestPath)
-		}
-		out[e.Name] = e
-	}
 	return out, nil
 })
 
@@ -183,7 +151,7 @@ func requireWithEnv(t testing.TB, path string, ci bool) {
 	base := filepath.Base(path)
 	entry, ok := manifest[base]
 	if !ok {
-		t.Fatalf("firmware image %s (%q) has no pinned SHA-256 in firmwares/firmwares.txt or internal/testfw", path, base)
+		t.Fatalf("firmware image %s (%q) has no pinned SHA-256 in firmwares/firmwares.txt", path, base)
 	}
 
 	fi, err := os.Stat(path)
