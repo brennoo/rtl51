@@ -240,9 +240,9 @@ func runUCSimCase(t *testing.T, bin string, rom *[65536]byte, initSP, initA, ini
 	for range steps {
 		script.WriteString("step\n")
 	}
-	fmt.Fprintf(&script, "dump > %s sfr 0x80 0xff\n", sfrPath)
-	fmt.Fprintf(&script, "dump > %s iram 0x00 0xff\n", iramPath)
-	fmt.Fprintf(&script, "dump > %s xram 0x0000 0x00ff\n", xramPath)
+	fmt.Fprintf(&script, "dump sfr 0x80 0xff > %s\n", sfrPath)
+	fmt.Fprintf(&script, "dump iram 0x00 0xff > %s\n", iramPath)
+	fmt.Fprintf(&script, "dump xram 0x0000 0x00ff > %s\n", xramPath)
 	script.WriteString("pc\n")
 	script.WriteString("quit\n")
 
@@ -254,21 +254,26 @@ func runUCSimCase(t *testing.T, bin string, rom *[65536]byte, initSP, initA, ini
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return ucsimSnapshot{}, fmt.Errorf("ucsim failed: %w\nstderr: %s", err, stderr.String())
+		return ucsimSnapshot{}, fmt.Errorf("ucsim failed: %w\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
 	}
 	sfrBytes, err := os.ReadFile(sfrPath)
 	if err != nil {
-		return ucsimSnapshot{}, fmt.Errorf("read sfr dump: %w", err)
+		return ucsimSnapshot{}, fmt.Errorf("read sfr dump: %w\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
 	}
 	iramBytes, err := os.ReadFile(iramPath)
 	if err != nil {
-		return ucsimSnapshot{}, fmt.Errorf("read iram dump: %w", err)
+		return ucsimSnapshot{}, fmt.Errorf("read iram dump: %w\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
 	}
 	xramBytes, err := os.ReadFile(xramPath)
 	if err != nil {
-		return ucsimSnapshot{}, fmt.Errorf("read xram dump: %w", err)
+		return ucsimSnapshot{}, fmt.Errorf("read xram dump: %w\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
 	}
-	return parseUCSimSnapshot(stdout.String(), string(sfrBytes), string(iramBytes), string(xramBytes))
+	snap, err := parseUCSimSnapshot(stdout.String(), string(sfrBytes), string(iramBytes), string(xramBytes))
+	if err != nil {
+		return ucsimSnapshot{}, fmt.Errorf("%w\nstdout: %s\nstderr: %s\nsfr: %s\niram: %s\nxram: %s",
+			err, stdout.String(), stderr.String(), sfrBytes, iramBytes, xramBytes)
+	}
+	return snap, nil
 }
 
 func TestDifferentialAgainstUCSim(t *testing.T) {
