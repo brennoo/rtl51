@@ -225,7 +225,10 @@ const (
 	RTL8367RLDPEnableBit     uint16 = 1 << 0
 	RTL8367RLDPTxMaskDefault uint16 = 0x07FF
 
-	RTL8367MIBCtrl0GlobalResetBit uint16 = 1 << 1
+	RTL8367MIBCtrl0BusyBit        uint16 = 1 << 0  // RO busy status
+	RTL8367MIBCtrl0ResetFlagBit   uint16 = 1 << 1  // RO reset-in-progress / read-error flag
+	RTL8367MIBCtrl0QMResetBit     uint16 = 1 << 10 // self-clearing QM global counter reset
+	RTL8367MIBCtrl0GlobalResetBit uint16 = 1 << 11 // self-clearing all-port MIB reset
 	RTL8367IntrLinkChangeBit      uint16 = 1 << 0
 
 	RTL8367ChipResetBit   uint16 = 1 << 0
@@ -241,10 +244,11 @@ const (
 	RTL8367PortStatusSpeed100M  uint16 = 1
 	RTL8367PortStatusSpeed1000M uint16 = 2
 	RTL8367PortStatusDuplexBit  uint16 = 1 << 2
-	RTL8367PortStatusNWayBit    uint16 = 1 << 3
+	// Bit 3 is reserved.
 	RTL8367PortStatusLinkBit    uint16 = 1 << 4
-	RTL8367PortStatusTXPauseBit uint16 = 1 << 5
-	RTL8367PortStatusRXPauseBit uint16 = 1 << 6
+	RTL8367PortStatusRXPauseBit uint16 = 1 << 5
+	RTL8367PortStatusTXPauseBit uint16 = 1 << 6
+	RTL8367PortStatusNWayBit    uint16 = 1 << 7
 
 	RTL8367GPHYOCPMSB0Mask       uint16 = 0x0FC0
 	RTL8367GPHYOCPMSB0DirectMask uint16 = 0x003F

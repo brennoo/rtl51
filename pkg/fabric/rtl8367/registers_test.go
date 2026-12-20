@@ -148,13 +148,13 @@ func TestDW8051ClockStrapCyclesPerSecond(t *testing.T) {
 		strap uint16
 		want  uint64
 	}{
-		{0x0041, 62_500_000 / 4},
+		{0x0001, 200_000_000 / 4},
 		{0x0011, 125_000_000 / 4},
 		{0x0021, 100_000_000 / 4},
-		{0x0061, 200_000_000 / 4},
-		{0x0001, 20_800_000 / 4},
 		{0x0031, 20_800_000 / 4},
+		{0x0041, 62_500_000 / 4},
 		{0x0051, 20_800_000 / 4},
+		{0x0061, 20_800_000 / 4},
 		{0x0071, 20_800_000 / 4},
 	}
 
@@ -420,10 +420,30 @@ func TestMIBCountersReadAndReset(t *testing.T) {
 		t.Fatalf("port 9 ifInBroadcastPkts after port 9 reset = %d, want 0", got)
 	}
 
-	// Global reset (0x0002) clears every port.
+	// RO status bits (BUSY=0x0001, RESET_FLAG=0x0002) and unmodeled QM reset (0x0400) must not clear counters.
 	a.CountRX(2, ucast)
 	a.CountRX(10, bcast)
+	for _, ctrl := range []uint16{MIBCtrl0ResetFlagBit, MIBCtrl0BusyBit | MIBCtrl0ResetFlagBit | MIBCtrl0QMResetBit} {
+		a.WriteReg16(RegMIBCtrl0, ctrl)
+		if got := a.ReadReg16(RegMIBCtrl0); got != 0 {
+			t.Fatalf("RegMIBCtrl0 after write 0x%04X = 0x%04X, want 0", ctrl, got)
+		}
+		if got := a.ReadMIB32(2, MIBOffIfInUcastPkts); got != 1 {
+			t.Fatalf("port 2 cleared by non-global write 0x%04X: got %d, want 1", ctrl, got)
+		}
+		if got := a.ReadMIB32(10, MIBOffIfInBroadcastPkts); got != 1 {
+			t.Fatalf("port 10 cleared by non-global write 0x%04X: got %d, want 1", ctrl, got)
+		}
+	}
+
+	// Global reset (bit 11 = 0x0800) clears every port.
+	if MIBCtrl0GlobalResetBit != 0x0800 {
+		t.Fatalf("MIBCtrl0GlobalResetBit = 0x%04X, want 0x0800", MIBCtrl0GlobalResetBit)
+	}
 	a.WriteReg16(RegMIBCtrl0, MIBCtrl0GlobalResetBit)
+	if got := a.ReadReg16(RegMIBCtrl0); got != 0 {
+		t.Fatalf("RegMIBCtrl0 after global reset = 0x%04X, want 0", got)
+	}
 	if got := a.ReadMIB32(2, MIBOffIfInUcastPkts); got != 0 {
 		t.Fatalf("port 2 after global reset = %d, want 0", got)
 	}

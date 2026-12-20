@@ -112,10 +112,15 @@ func TestPortSpeedDuplexPauseAndBMSR(t *testing.T) {
 	_, anarReg := directPHYReg(p, OCPMIIANAR)
 	_, gbcrReg := directPHYReg(p, OCPMIIGBCR)
 
+	if PortStatusRXPauseBit != 0x0020 || PortStatusTXPauseBit != 0x0040 || PortStatusNWayBit != 0x0080 {
+		t.Fatalf("PortStatus bits = (RXPause=0x%04X TXPause=0x%04X NWay=0x%04X), want (0x0020, 0x0040, 0x0080)",
+			PortStatusRXPauseBit, PortStatusTXPauseBit, PortStatusNWayBit)
+	}
+
 	f.SetPortAttached(p, true)
 	want1G := PortStatusSpeed1000M | PortStatusDuplexBit | PortStatusNWayBit | PortStatusLinkBit
-	if got := a.ReadReg16(RegPort0Status + uint16(p)); got != want1G {
-		t.Fatalf("initial attached status = 0x%04X, want 0x%04X", got, want1G)
+	if got := a.ReadReg16(RegPort0Status + uint16(p)); got != want1G || got != 0x0096 {
+		t.Fatalf("initial attached status = 0x%04X, want 0x%04X (0x0096, reserved bit 3 clear)", got, want1G)
 	}
 	// IEEE 802.3 BMSR.2 is latch-low: first read after coming up reports LinkStatus=0 and clears
 	// the latch, second and subsequent reads report LinkStatus=1.
@@ -142,15 +147,15 @@ func TestPortSpeedDuplexPauseAndBMSR(t *testing.T) {
 	// Symmetric pause (ANARPause 0x0400) -> both TXPause and RXPause set.
 	a.WriteReg16(anarReg, fabric.ANARSpeedMask|fabric.ANARPause|fabric.ANARSelector)
 	wantSym := want1G | PortStatusTXPauseBit | PortStatusRXPauseBit
-	if got := a.ReadReg16(RegPort0Status + uint16(p)); got != wantSym {
-		t.Fatalf("symmetric pause status = 0x%04X, want 0x%04X", got, wantSym)
+	if got := a.ReadReg16(RegPort0Status + uint16(p)); got != wantSym || got != 0x00F6 {
+		t.Fatalf("symmetric pause status = 0x%04X, want 0x%04X (0x00F6)", got, wantSym)
 	}
 
-	// Asymmetric pause only (0x0800) -> TXPause set, RXPause clear.
+	// Asymmetric pause only (0x0800) -> TXPause set (bit 6), RXPause clear (bit 5), reserved bit 3 clear.
 	a.WriteReg16(anarReg, fabric.ANARSpeedMask|fabric.ANARAsymPause|fabric.ANARSelector)
 	wantAsym := want1G | PortStatusTXPauseBit
-	if got := a.ReadReg16(RegPort0Status + uint16(p)); got != wantAsym {
-		t.Fatalf("asymmetric pause status = 0x%04X, want 0x%04X", got, wantAsym)
+	if got := a.ReadReg16(RegPort0Status + uint16(p)); got != wantAsym || got != 0x00D6 {
+		t.Fatalf("asymmetric pause status = 0x%04X, want 0x%04X (0x00D6)", got, wantAsym)
 	}
 
 	// Restrict to 100M Half with pause bits set -> half duplex never negotiates pause.
@@ -177,8 +182,8 @@ func TestPortSpeedDuplexPauseAndBMSR(t *testing.T) {
 	a.WriteReg16(anarReg, fabric.ANARSpeedMask|fabric.ANARPause|fabric.ANARSelector)
 	a.WriteReg16(bmcrReg, fabric.BMCRSpeedLSB|fabric.BMCRFullDuplex)
 	wantForced := PortStatusSpeed100M | PortStatusDuplexBit | PortStatusLinkBit
-	if got := a.ReadReg16(RegPort0Status + uint16(p)); got != wantForced {
-		t.Fatalf("forced 100M Full status = 0x%04X, want 0x%04X", got, wantForced)
+	if got := a.ReadReg16(RegPort0Status + uint16(p)); got != wantForced || got != 0x0015 {
+		t.Fatalf("forced 100M Full status = 0x%04X, want 0x%04X (0x0015)", got, wantForced)
 	}
 	// Prior AN mismatch dropped link, so first read sees latch-low 0 and second sees LinkStatus=1.
 	if got := a.ReadReg16(bmsrReg); got != fabric.BMSRCapabilityMask {

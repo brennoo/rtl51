@@ -231,6 +231,9 @@ const (
 
 // RegMIBCtrl0 (0x1005) control/status bits and per-port MIB SRAM word offsets (stride 0x7C).
 const (
+	MIBCtrl0BusyBit        = regmap.RTL8367MIBCtrl0BusyBit
+	MIBCtrl0ResetFlagBit   = regmap.RTL8367MIBCtrl0ResetFlagBit
+	MIBCtrl0QMResetBit     = regmap.RTL8367MIBCtrl0QMResetBit
 	MIBCtrl0GlobalResetBit = regmap.RTL8367MIBCtrl0GlobalResetBit
 	IntrLinkChangeBit      = regmap.RTL8367IntrLinkChangeBit
 
@@ -278,15 +281,15 @@ const (
 
 // RegPort0Status (0x1352 + port) link status fields.
 const (
-	PortStatusSpeedMask  = regmap.RTL8367PortStatusSpeedMask // 0=10M, 1=100M, 2=1G
+	PortStatusSpeedMask  = regmap.RTL8367PortStatusSpeedMask // bits [1:0]: 0=10M, 1=100M, 2=1G
 	PortStatusSpeed10M   = regmap.RTL8367PortStatusSpeed10M
 	PortStatusSpeed100M  = regmap.RTL8367PortStatusSpeed100M
 	PortStatusSpeed1000M = regmap.RTL8367PortStatusSpeed1000M
-	PortStatusDuplexBit  = regmap.RTL8367PortStatusDuplexBit
-	PortStatusNWayBit    = regmap.RTL8367PortStatusNWayBit
-	PortStatusLinkBit    = regmap.RTL8367PortStatusLinkBit
-	PortStatusTXPauseBit = regmap.RTL8367PortStatusTXPauseBit
-	PortStatusRXPauseBit = regmap.RTL8367PortStatusRXPauseBit
+	PortStatusDuplexBit  = regmap.RTL8367PortStatusDuplexBit  // bit 2
+	PortStatusLinkBit    = regmap.RTL8367PortStatusLinkBit    // bit 4 (bit 3 reserved)
+	PortStatusRXPauseBit = regmap.RTL8367PortStatusRXPauseBit // bit 5
+	PortStatusTXPauseBit = regmap.RTL8367PortStatusTXPauseBit // bit 6
+	PortStatusNWayBit    = regmap.RTL8367PortStatusNWayBit    // bit 7
 )
 
 // GPHY OCP direct window (0x2000..0x2FFF), indirect bridge (0x1D15, 0x1F00..0x1F04), and OCP addresses.
@@ -324,15 +327,16 @@ const (
 // SystemClockHzFromStrap decodes the DW8051 clock frequency in Hz from RegDW8051Rdy (0x1336).
 func SystemClockHzFromStrap(reg1336 uint16) uint64 {
 	switch (reg1336 >> 4) & 0x7 {
+	case 0:
+		return 200_000_000
 	case 1:
 		return 125_000_000
 	case 2:
 		return 100_000_000
 	case 4:
 		return 62_500_000
-	case 6:
-		return 200_000_000
 	default:
+		// Strap 5 and reserved encodings (3, 6, 7) select 20.8 MHz.
 		return 20_800_000
 	}
 }
