@@ -47,76 +47,92 @@ type ucsimSnapshot struct {
 }
 
 var (
-	reUCSimDump  = regexp.MustCompile(`(?m)^0x([0-9a-fA-F]{4})\s+((?:[0-9a-fA-F]{2}(?:[ \t]+|$)){1,16})`)
-	reUCSimRegA  = regexp.MustCompile(`(?m)\bACC=\s*0x([0-9a-fA-F]+)|\bA\s*=\s*0x([0-9a-fA-F]+)`)
-	reUCSimRegB  = regexp.MustCompile(`(?m)\bB\s*=\s*0x([0-9a-fA-F]+)`)
-	reUCSimRegSP = regexp.MustCompile(`(?m)\bSP\s*=\s*0x([0-9a-fA-F]+)`)
-	reUCSimPSW   = regexp.MustCompile(`(?m)\bPSW\s*=\s*0x([0-9a-fA-F]+)`)
-	reUCSimDPTR  = regexp.MustCompile(`(?m)\bDPTR\s*=\s*0x([0-9a-fA-F]+)`)
-	reUCSimPC    = regexp.MustCompile(`(?m)\bPC\s*=\s*0x([0-9a-fA-F]+)`)
+	reUCSimDump = regexp.MustCompile(`(?m)^0x([0-9a-fA-F]{2,4})\s+((?:[0-9a-fA-F]{2}(?:[ \t]+|$)){1,16})`)
+	reUCSimPC   = regexp.MustCompile(`(?m)^(?:\d+>\s*)?(?:PC\s*=\s*)?0x([0-9a-fA-F]{1,4})\b`)
 )
 
-func parseFirstHex(re *regexp.Regexp, s string) (uint64, bool) {
-	m := re.FindStringSubmatch(s)
-	if m == nil {
-		return 0, false
+func parseUCSimPC(raw string) (uint16, error) {
+	matches := reUCSimPC.FindAllStringSubmatch(raw, -1)
+	if len(matches) == 0 {
+		return 0, fmt.Errorf("missing PC in ucsim output: %q", raw)
 	}
-	for _, g := range m[1:] {
-		if g != "" {
-			v, err := strconv.ParseUint(g, 16, 64)
-			return v, err == nil
-		}
+	m := matches[len(matches)-1]
+	v, err := strconv.ParseUint(m[1], 16, 16)
+	if err != nil {
+		return 0, fmt.Errorf("invalid PC %q in ucsim output: %w", m[1], err)
 	}
-	return 0, false
+	return uint16(v), nil
 }
 
-func parseUCSimDumpSection(section string, out []byte) {
+func parseUCSimDumpSection(name, section string, baseAddr uint16, out []byte) error {
+	seen := make([]bool, len(out))
 	for _, m := range reUCSimDump.FindAllStringSubmatch(section, -1) {
-		addr, err := strconv.ParseUint(m[1], 16, 16)
+		addr64, err := strconv.ParseUint(m[1], 16, 16)
 		if err != nil {
 			continue
 		}
+		addr := uint16(addr64)
 		fields := strings.Fields(m[2])
 		for i, f := range fields {
-			if int(addr)+i >= len(out) {
-				break
+			cur := int(addr) + i
+			if cur < int(baseAddr) || cur >= int(baseAddr)+len(out) {
+				continue
 			}
 			v, err := strconv.ParseUint(f, 16, 8)
-			if err == nil {
-				out[int(addr)+i] = byte(v)
+			if err != nil {
+				return fmt.Errorf("%s dump invalid byte %q at 0x%04x: %w", name, f, cur, err)
 			}
+			idx := cur - int(baseAddr)
+			out[idx] = byte(v)
+			seen[idx] = true
 		}
 	}
+	for i, ok := range seen {
+		if !ok {
+			return fmt.Errorf("%s dump missing byte at 0x%04x", name, int(baseAddr)+i)
+		}
+	}
+	return nil
 }
 
-func parseUCSimOutput(raw string) (ucsimSnapshot, error) {
+func parseUCSimSnapshot(pcOut, sfrDump, iramDump, xramDump string) (ucsimSnapshot, error) {
 	var snap ucsimSnapshot
-	v, ok := parseFirstHex(reUCSimPC, raw)
-	if !ok {
-		return snap, fmt.Errorf("missing PC in ucsim output")
+	pc, err := parseUCSimPC(pcOut)
+	if err != nil {
+		return snap, err
 	}
-	snap.pc = uint16(v)
-	if v, ok := parseFirstHex(reUCSimRegA, raw); ok {
-		snap.a = byte(v)
+	snap.pc = pc
+
+	var sfr [128]byte
+	if err := parseUCSimDumpSection("sfr", sfrDump, 0x80, sfr[:]); err != nil {
+		return snap, err
 	}
-	if v, ok := parseFirstHex(reUCSimRegB, raw); ok {
-		snap.b = byte(v)
+	snap.sp = sfr[SFR_SP-0x80]
+	snap.dptr = uint16(sfr[SFR_DPL-0x80]) | (uint16(sfr[SFR_DPH-0x80]) << 8)
+	snap.psw = sfr[SFR_PSW-0x80]
+	snap.a = sfr[SFR_ACC-0x80]
+	snap.b = sfr[SFR_B-0x80]
+
+	if err := parseUCSimDumpSection("iram", iramDump, 0x00, snap.iram[:]); err != nil {
+		return snap, err
 	}
-	if v, ok := parseFirstHex(reUCSimRegSP, raw); ok {
-		snap.sp = byte(v)
-	}
-	if v, ok := parseFirstHex(reUCSimPSW, raw); ok {
-		snap.psw = byte(v)
-	}
-	if v, ok := parseFirstHex(reUCSimDPTR, raw); ok {
-		snap.dptr = uint16(v)
-	}
-	if _, after, found := strings.Cut(raw, "===IRAM==="); found {
-		iramPart, xramPart, _ := strings.Cut(after, "===XRAM===")
-		parseUCSimDumpSection(iramPart, snap.iram[:])
-		parseUCSimDumpSection(xramPart, snap.xdata[:])
+	if err := parseUCSimDumpSection("xram", xramDump, 0x0000, snap.xdata[:]); err != nil {
+		return snap, err
 	}
 	return snap, nil
+}
+
+func formatSyntheticDump(baseAddr uint16, addrWidth int, data []byte) string {
+	var b strings.Builder
+	for off := 0; off < len(data); off += 16 {
+		chunk := data[off:min(off+16, len(data))]
+		fmt.Fprintf(&b, "0x%0*x", addrWidth, baseAddr+uint16(off))
+		for _, v := range chunk {
+			fmt.Fprintf(&b, " %02x", v)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func TestUCSimIntelHexAndParser(t *testing.T) {
@@ -127,29 +143,54 @@ func TestUCSimIntelHexAndParser(t *testing.T) {
 		t.Fatalf("encodeIntelHEX mismatch:\ngot:  %q\nwant: %q", ihx, want)
 	}
 
-	sample := strings.Join([]string{
-		"PC=0x0015",
-		"ACC= 0x65 101 e  B= 0x02   2 .  DPTR= 0x1234",
-		"SP= 0x80 128 .  PSW= 0x41",
-		"===IRAM===",
-		"0x0000 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10",
-		"0x0080 aa bb cc dd ee ff 00 11 22 33 44 55 66 77 88 99",
-		"===XRAM===",
-		"0x0000 de ad be ef",
-	}, "\n")
-	snap, err := parseUCSimOutput(sample)
+	var wantSFR [128]byte
+	wantSFR[SFR_SP-0x80] = 0x80
+	wantSFR[SFR_DPL-0x80] = 0x34
+	wantSFR[SFR_DPH-0x80] = 0x12
+	wantSFR[SFR_PSW-0x80] = 0x41
+	wantSFR[SFR_ACC-0x80] = 0x65
+	wantSFR[SFR_B-0x80] = 0x02
+
+	var wantIRAM [256]byte
+	var wantXRAM [256]byte
+	for i := range 256 {
+		wantIRAM[i] = byte(i ^ 0xA5)
+		wantXRAM[i] = byte(i + 0x11)
+	}
+
+	sfrDump := formatSyntheticDump(0x80, 2, wantSFR[:])
+	iramDump := formatSyntheticDump(0x00, 2, wantIRAM[:])
+	xramDump := formatSyntheticDump(0x0000, 4, wantXRAM[:])
+
+	snap, err := parseUCSimSnapshot("0x0015", sfrDump, iramDump, xramDump)
 	if err != nil {
-		t.Fatalf("parseUCSimOutput: %v", err)
+		t.Fatalf("parseUCSimSnapshot valid input: %v", err)
 	}
 	if snap.pc != 0x0015 || snap.a != 0x65 || snap.b != 0x02 || snap.sp != 0x80 || snap.psw != 0x41 || snap.dptr != 0x1234 {
 		t.Fatalf("unexpected registers: %+v", snap)
 	}
-	if snap.iram[0x00] != 0x01 || snap.iram[0x0F] != 0x10 || snap.iram[0x80] != 0xAA || snap.iram[0x8F] != 0x99 {
-		t.Fatalf("unexpected IRAM parse: [00]=0x%02X [0F]=0x%02X [80]=0x%02X [8F]=0x%02X",
-			snap.iram[0x00], snap.iram[0x0F], snap.iram[0x80], snap.iram[0x8F])
+	if snap.iram != wantIRAM {
+		t.Fatal("parsed IRAM mismatch")
 	}
-	if snap.xdata[0] != 0xDE || snap.xdata[3] != 0xEF {
-		t.Fatalf("unexpected XRAM parse: % X", snap.xdata[:4])
+	if snap.xdata != wantXRAM {
+		t.Fatal("parsed XRAM mismatch")
+	}
+
+	// Negative cases: missing PC or truncated dumps must fail strictly.
+	for _, tc := range []struct {
+		name                string
+		pc, sfr, iram, xram string
+	}{
+		{"missing_pc", "no hex here", sfrDump, iramDump, xramDump},
+		{"truncated_sfr", "0x0015", formatSyntheticDump(0x80, 2, wantSFR[:112]), iramDump, xramDump},
+		{"truncated_iram", "0x0015", sfrDump, formatSyntheticDump(0x00, 2, wantIRAM[:240]), xramDump},
+		{"truncated_xram", "0x0015", sfrDump, iramDump, formatSyntheticDump(0x0000, 4, wantXRAM[:16])},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseUCSimSnapshot(tc.pc, tc.sfr, tc.iram, tc.xram); err == nil {
+				t.Fatalf("%s: expected error on incomplete ucsim output, got nil", tc.name)
+			}
+		})
 	}
 }
 
@@ -169,6 +210,9 @@ func runUCSimCase(t *testing.T, bin string, rom *[65536]byte, initSP, initA, ini
 	t.Helper()
 	dir := t.TempDir()
 	ihxPath := filepath.Join(dir, "prog.ihx")
+	sfrPath := filepath.Join(dir, "sfr.dump")
+	iramPath := filepath.Join(dir, "iram.dump")
+	xramPath := filepath.Join(dir, "xram.dump")
 	if err := os.WriteFile(ihxPath, []byte(encodeIntelHEX(0, rom[:0x1000])), 0o600); err != nil {
 		return ucsimSnapshot{}, err
 	}
@@ -196,11 +240,10 @@ func runUCSimCase(t *testing.T, bin string, rom *[65536]byte, initSP, initA, ini
 	for range steps {
 		script.WriteString("step\n")
 	}
-	script.WriteString("info reg\n")
-	script.WriteString("expr \"===IRAM===\"\n")
-	script.WriteString("dump iram 0x00 0xff\n")
-	script.WriteString("expr \"===XRAM===\"\n")
-	script.WriteString("dump xram 0x0000 0x00ff\n")
+	fmt.Fprintf(&script, "dump > %s sfr 0x80 0xff\n", sfrPath)
+	fmt.Fprintf(&script, "dump > %s iram 0x00 0xff\n", iramPath)
+	fmt.Fprintf(&script, "dump > %s xram 0x0000 0x00ff\n", xramPath)
+	script.WriteString("pc\n")
 	script.WriteString("quit\n")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -213,13 +256,29 @@ func runUCSimCase(t *testing.T, bin string, rom *[65536]byte, initSP, initA, ini
 	if err := cmd.Run(); err != nil {
 		return ucsimSnapshot{}, fmt.Errorf("ucsim failed: %w\nstderr: %s", err, stderr.String())
 	}
-	return parseUCSimOutput(stdout.String())
+	sfrBytes, err := os.ReadFile(sfrPath)
+	if err != nil {
+		return ucsimSnapshot{}, fmt.Errorf("read sfr dump: %w", err)
+	}
+	iramBytes, err := os.ReadFile(iramPath)
+	if err != nil {
+		return ucsimSnapshot{}, fmt.Errorf("read iram dump: %w", err)
+	}
+	xramBytes, err := os.ReadFile(xramPath)
+	if err != nil {
+		return ucsimSnapshot{}, fmt.Errorf("read xram dump: %w", err)
+	}
+	return parseUCSimSnapshot(stdout.String(), string(sfrBytes), string(iramBytes), string(xramBytes))
 }
 
 func TestDifferentialAgainstUCSim(t *testing.T) {
 	bin := findUCSimBinary()
 	if bin == "" {
-		t.Skip("ucsim_51 / s51 not found in PATH; install SDCC (`brew install sdcc`) or set RTL51_UCSIM_BIN to run external differential tests")
+		const msg = "ucsim_51 / s51 not found in PATH; install SDCC (`brew install sdcc` or `apt install sdcc-ucsim`) or set RTL51_UCSIM_BIN to run external differential tests"
+		if os.Getenv("CI") != "" || os.Getenv("RTL51_REQUIRE_UCSIM") != "" {
+			t.Fatal(msg)
+		}
+		t.Skip(msg)
 	}
 
 	type ucCase struct {

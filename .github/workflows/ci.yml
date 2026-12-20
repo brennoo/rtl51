@@ -59,6 +59,9 @@ jobs:
             printf '%s  firmwares/%s\n' "$sha" "$name" | sha256sum -c - || { rm -f "firmwares/$name"; exit 1; }
           done < firmwares/firmwares.txt
 
+      - name: Install uCsim (8051 differential test reference)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends sdcc-ucsim
+
       - name: Check formatting
         run: |
           unformatted=$(gofmt -l .)
@@ -72,10 +75,14 @@ jobs:
         run: go vet ./...
 
       - name: Test
+        env:
+          RTL51_REQUIRE_UCSIM: "1"
         run: go test -count=1 -timeout 10m ./...
 
       - name: Test (race, short)
         # Also runs all Fuzz* seed corpora (none gate on testing.Short()).
+        env:
+          RTL51_REQUIRE_UCSIM: "1"
         run: go test -race -short -count=1 ./...
 
   build:

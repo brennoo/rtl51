@@ -1015,13 +1015,11 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 				assertRefEqual(t, "prog", cpu, ref, true)
 				break
 			}
-			// If a misaligned jump executed an instruction writing PCON/IE/EICON/TCON/T2CON/SCON/CKCON,
-			// re-sync those non-ALU SFRs on the next step unless they are in diffWatchedSFRs (CKCON checked only if not written).
+			// Stop the sequence early if a misaligned jump executes an instruction that writes
+			// unmodeled control SFRs (PCON/IE/EICON). CKCON and all other watched SFRs are
+			// strictly verified by assertRefEqual below.
 			if cpu.SFR[SFR_PCON-0x80] != pconReset || cpu.SFR[SFR_IE-0x80] != 0 || cpu.SFR[SFR_EICON-0x80] != eiconReset {
 				break
-			}
-			if cpu.SFR[SFR_CKCON-0x80] != ref.sfr[SFR_CKCON-0x80] {
-				ref.sfr[SFR_CKCON-0x80] = cpu.SFR[SFR_CKCON-0x80]
 			}
 			assertRefEqual(t, "prog="+itoa(prog)+" step="+itoa(step)+" pc="+byteHex(byte(prevPC>>8))+byteHex(byte(prevPC))+" op="+byteHex(op)+" "+byteHex(op1)+" "+byteHex(op2), cpu, ref, false)
 		}
