@@ -512,6 +512,36 @@ func (c *CPU) WriteBit(bitAddr byte, set bool) {
 	c.WriteDirect(sfrAddr, val)
 }
 
+func (c *CPU) cplBit(bitAddr byte) {
+	mask := byte(1 << (bitAddr & 7))
+	if bitAddr < 0x80 {
+		c.IRAM[0x20+(bitAddr>>3)] ^= mask
+		return
+	}
+	sfrAddr := bitAddr & 0xF8
+	val := c.ReadDirect(sfrAddr)
+	c.WriteDirect(sfrAddr, val^mask)
+}
+
+func (c *CPU) jbcBit(bitAddr byte) bool {
+	mask := byte(1 << (bitAddr & 7))
+	if bitAddr < 0x80 {
+		byteAddr := 0x20 + (bitAddr >> 3)
+		if (c.IRAM[byteAddr] & mask) == 0 {
+			return false
+		}
+		c.IRAM[byteAddr] &^= mask
+		return true
+	}
+	sfrAddr := bitAddr & 0xF8
+	val := c.ReadDirect(sfrAddr)
+	if (val & mask) == 0 {
+		return false
+	}
+	c.WriteDirect(sfrAddr, val&^mask)
+	return true
+}
+
 // Convenience register accessors.
 func (c *CPU) A() byte     { return c.SFR[SFR_ACC-0x80] }
 func (c *CPU) SetA(v byte) { c.SFR[SFR_ACC-0x80] = v }

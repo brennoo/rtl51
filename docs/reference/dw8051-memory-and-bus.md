@@ -118,6 +118,8 @@ On RTL837x, `AttachRegBus32` dispatches 32-bit switchcore registers (`0xA4..0xA7
 
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestBitOperationsAndSFRHook`, `TestOpcodeTable` (`JB_taken`, `JNB_taken`, `JBC_clears_bit` on `IRAM` bit `0x00`), `TestJBCAndCPLBitWithSFRHooks` (verifies `JBC` `0x10` and `CPL bit` `0xB2` on SFRs with both read and write hooks attached).
+  - [`pkg/mcs51/accuracy_test.go`](../../pkg/mcs51/accuracy_test.go) — `TestSFRReadModifyWriteSemantics` (verifies single `ReadDirect` + `WriteDirect` RMW cycle for `JBC` `0x10` and `CPL bit` `0xB2`, with no write on not-taken `JBC`, and exact hook counts across all byte/bit RMW instructions).
+  - [`pkg/mcs51/diff_ref_test.go`](../../pkg/mcs51/diff_ref_test.go) & [`pkg/mcs51/diff_ucsim_test.go`](../../pkg/mcs51/diff_ucsim_test.go) — differential instruction tests against clean-room Go 8051/DW8051 reference and opt-in `ucsim_51`/`s51`.
   - [`pkg/soc/regbus_test.go`](../../pkg/soc/regbus_test.go) — `TestAttachRegBus32` and `TestAttachSplitRegBus16` (32-bit R/W, SDS/SMI staging preservation, and split 16-bit read/write isolation including `SETB 0xA0`).
   - [`pkg/soc/flash_test.go`](../../pkg/soc/flash_test.go) — `TestFlashJEDECIDDefaultAndCustom`, `TestFlashReadSFDP`, `TestFlashSecurityRegistersAddressingAndWrap`, `TestFlashStatusRegistersAndLockBits`, `TestFlashWriteDisableAndBusyWindow`, `TestFlashUnknownReadCmdDoesNotReadData` (W25Q16JV `0x1000`/`0x2000`/`0x3000` security registers + `SecRegZeroAlias`, `0x44` addressed erase, 256B `0x48`/`0x42` wrap, `SR1`/`SR2`/`SR3` + `0x50` + OTP `LB1`–`LB3`, `WRDI`, scaled `BUSY`, and unknown `cmdR` rejection).
 - Needed: None.
@@ -133,7 +135,8 @@ On RTL837x, `AttachRegBus32` dispatches 32-bit switchcore registers (`0xA4..0xA7
 
 ### Caveats
 
-- **Read hooks fire during read-modify-write operations:** In `pkg/mcs51`, byte read-modify-write instructions (`INC direct`, `DEC direct`, `ANL`/`ORL`/`XRL direct`, `DJNZ direct`) and `WriteBit` on an SFR (`SETB`, `CLR`, `CPL`, `JBC`, `MOV bit, C`) call `ReadDirect()` before `WriteDirect()`, which invokes any attached `SFRReadHook` (for example, an RMW instruction targeting `SFR_BANK_RET` `0xBB` would pop `CodeBanker.bankStack` on the read phase before pushing on the write phase).
+- **Read hooks fire during read-modify-write operations:** In `pkg/mcs51`, byte read-modify-write instructions (`INC direct`, `DEC direct`, `ANL`/`ORL`/`XRL direct`, `DJNZ direct`) and bit read-modify-write instructions (`SETB`, `CLR`, `CPL`, `JBC`, `MOV bit, C`) on an SFR call `ReadDirect()` once before `WriteDirect()`, which invokes any attached `SFRReadHook` (for example, an RMW instruction targeting `SFR_BANK_RET` `0xBB` would pop `CodeBanker.bankStack` on the read phase before pushing on the write phase). `JBC` (`0x10`) and `CPL bit` (`0xB2`) use single-read helpers (`jbcBit`, `cplBit`) so they do not invoke `SFRReadHook` twice; a not-taken `JBC` calls `ReadDirect()` once and does not call `WriteDirect()`.
+- **Uncertain (not-taken `JBC` SFR write-back on silicon):** Whether a not-taken `JBC` (`0x10`) still performs a write-back cycle to the SFR on physical DW8051 / RTL837x silicon is **Uncertain**. Firmware only uses `JBC` on interrupt-control bits as `JBC EA` in the Keil C51 EA-guarded pointer-store routine (`SWTG118AS-v2.0.bin@0x002866: 10 af 06 85 82 31 f5 30 22 85 82 31 f5 30 d2 af 22`, `PC = 0x2864`; same routine in `TL-SG105E_EU_5.46_flash.bin@0x000a22: 10 af 06 85 82 19 f5 18 22 85 82 19 f5 18 d2 af 22`). There, a not-taken `JBC` implies `EA = 0`, so any write-back would have no visible effect. `pkg/mcs51` omits `WriteDirect()` when the tested bit is clear.
 
 ---
 

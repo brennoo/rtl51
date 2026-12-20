@@ -102,8 +102,7 @@ func (c *CPU) Step() uint32 {
 	case 0x10: // JBC bit, rel
 		bit := c.fetch8()
 		rel := int8(c.fetch8())
-		if c.ReadBit(bit) {
-			c.WriteBit(bit, false)
+		if c.jbcBit(bit) {
 			c.jumpRel(rel)
 		}
 	case 0x11, 0x31, 0x51, 0x71, 0x91, 0xB1, 0xD1, 0xF1: // ACALL addr11
@@ -358,8 +357,7 @@ func (c *CPU) Step() uint32 {
 			c.SetCY(false)
 		}
 	case 0xB2: // CPL bit
-		bit := c.fetch8()
-		c.WriteBit(bit, !c.ReadBit(bit))
+		c.cplBit(c.fetch8())
 	case 0xB3: // CPL C
 		c.SetCY(!c.CY())
 	case 0xB4: // CJNE A, #imm, rel

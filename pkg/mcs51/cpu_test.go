@@ -1331,22 +1331,22 @@ func TestJBCAndCPLBitWithSFRHooks(t *testing.T) {
 	// Initial value of SFR 0x80 is 0
 	cpu.SetRawSFR(0x80, 0x00)
 
-	// Step CPL 0x82 (ReadBit reads direct, then WriteBit reads direct and writes direct: 2 reads, 1 write)
+	// Step CPL 0x82 (single-read RMW via cplBit: 1 read, 1 write)
 	cpu.Step()
 	if got := cpu.RawSFR(0x80); got != 0x04 {
 		t.Fatalf("SFR[0x80] after CPL = 0x%02X, want 0x04", got)
 	}
-	if readCount != 2 || writeCount != 1 {
-		t.Fatalf("after CPL: readCount=%d writeCount=%d, want 2, 1", readCount, writeCount)
+	if readCount != 1 || writeCount != 1 {
+		t.Fatalf("after CPL: readCount=%d writeCount=%d, want 1, 1", readCount, writeCount)
 	}
 
-	// Step JBC 0x82, +2 (ReadBit reads direct, then WriteBit reads direct and writes direct: +2 reads, +1 write)
+	// Step JBC 0x82, +2 (single-read RMW via jbcBit: +1 read, +1 write)
 	cpu.Step()
 	if got := cpu.RawSFR(0x80); got != 0x00 {
 		t.Fatalf("SFR[0x80] after JBC = 0x%02X, want 0x00", got)
 	}
-	if readCount != 4 || writeCount != 2 {
-		t.Fatalf("after JBC: readCount=%d writeCount=%d, want 4, 2", readCount, writeCount)
+	if readCount != 2 || writeCount != 2 {
+		t.Fatalf("after JBC: readCount=%d writeCount=%d, want 2, 2", readCount, writeCount)
 	}
 	if cpu.PC != 0x07 {
 		t.Fatalf("PC after JBC taken = 0x%04X, want 0x0007", cpu.PC)

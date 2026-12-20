@@ -221,3 +221,125 @@ func TestCodeBankerDirectWindowsMatchReadCode(t *testing.T) {
 		t.Fatalf("CommonCode after Reset MOV A = 0x%02X, want 0x77", cpu.A())
 	}
 }
+
+func TestCodeBankerMOVCWrapAndWindowsParity(t *testing.T) {
+	// 192 KB flash (enclosing 256 KB mask 0x3FFFF) exercises common<->bank boundary,
+	// truncated bank tail, wraparound bank, PSBANK=0x00, 0x01, 0x2B (maps to 0x3C000,
+	// past the end of the 192 KB data, exercising out-of-range fallback), 0x55, 0x56, and 0xFF.
+	raw := make([]byte, 0x30000)
+	for i := range raw {
+		raw[i] = byte((i*37 + (i>>8)*13 + (i>>16)*7) & 0xFF)
+	}
+	raw[0], raw[1] = 0x00, 0x40
+
+	fc := NewFlashController(FlashMedia{Data: raw})
+	banker := NewCodeBanker(fc)
+	cpuWin := mcs51.NewCPU(banker.ReadCode)
+	banker.AttachCPU(cpuWin)
+
+	// Give cpuSlow its own CodeBanker with direct code windows cleared so it always uses ReadCode.
+	bankerSlow := NewCodeBanker(fc)
+	cpuSlow := mcs51.NewCPU(bankerSlow.ReadCode)
+	bankerSlow.AttachCPU(cpuSlow)
+	cpuSlow.SetCodeWindows(nil, nil)
+
+	// 1. Assert byte-for-byte parity across all 256 PSBANK values and boundary PCs.
+	boundaryPCs := []uint16{0x0000, 0x0001, 0x3FFE, 0x3FFF, 0x4000, 0x4001, 0x7FFF, 0xBFFF, 0xC000, 0xFFFE, 0xFFFF}
+	for psbank := range 256 {
+		cpuWin.SetRawSFR(mcs51.SFR_PSBANK, byte(psbank))
+		cpuSlow.SetRawSFR(mcs51.SFR_PSBANK, byte(psbank))
+		for _, pc := range boundaryPCs {
+			// Execute MOVC A, @A+DPTR at PC=0x0000 (common code) pointing at target pc.
+			banker.CommonCode[0] = 0xE4 // CLR A
+			banker.CommonCode[1] = 0x93 // MOVC A, @A+DPTR
+			bankerSlow.CommonCode[0] = 0xE4
+			bankerSlow.CommonCode[1] = 0x93
+			cpuWin.PC, cpuSlow.PC = 0, 0
+			cpuWin.SetDPTR(pc)
+			cpuSlow.SetDPTR(pc)
+			cpuWin.Step()
+			cpuWin.Step()
+			cpuSlow.Step()
+			cpuSlow.Step()
+			if cpuWin.A() != cpuSlow.A() {
+				t.Fatalf("PSBANK=0x%02X pc=0x%04X: window MOVC=0x%02X, ReadCode MOVC=0x%02X",
+					psbank, pc, cpuWin.A(), cpuSlow.A())
+			}
+		}
+	}
+
+	// 2. Execute MOVC A, @A+PC and PC wrap across 0x3FFF->0x4000 and 0xFFFF->0x0000 on both CPUs.
+	for _, psbank := range []byte{0x00, 0x01, 0x2B, 0x55, 0x56, 0xFF} {
+		// 0x3FFF -> 0x4000 (common code tail executes MOVC A, @A+PC with A=0 -> reads 0x4000)
+		banker.CommonCode[0x3FFF] = 0x83
+		bankerSlow.CommonCode[0x3FFF] = 0x83
+		cpuWin.SetRawSFR(mcs51.SFR_PSBANK, psbank)
+		cpuSlow.SetRawSFR(mcs51.SFR_PSBANK, psbank)
+		cpuWin.PC, cpuSlow.PC = 0x3FFF, 0x3FFF
+		cpuWin.SetA(0)
+		cpuSlow.SetA(0)
+		cpuWin.Step()
+		cpuSlow.Step()
+		if cpuWin.PC != 0x4000 || cpuSlow.PC != 0x4000 || cpuWin.A() != cpuSlow.A() {
+			t.Fatalf("PSBANK=0x%02X 0x3FFF->0x4000: win=(PC=0x%04X A=0x%02X) slow=(PC=0x%04X A=0x%02X)",
+				psbank, cpuWin.PC, cpuWin.A(), cpuSlow.PC, cpuSlow.A())
+		}
+	}
+	// 0xFFFF -> 0x0000 (bank 1 tail executes MOVC A, @A+PC with A=2 -> reads CommonCode[2])
+	raw[0x00FFFF] = 0x83 // bank 1 offset for PC=0xFFFF
+	banker.CommonCode[2] = 0xAB
+	bankerSlow.CommonCode[2] = 0xAB
+	cpuWin.SetRawSFR(mcs51.SFR_PSBANK, 0x01)
+	cpuSlow.SetRawSFR(mcs51.SFR_PSBANK, 0x01)
+	cpuWin.PC, cpuSlow.PC = 0xFFFF, 0xFFFF
+	cpuWin.SetA(2)
+	cpuSlow.SetA(2)
+	cpuWin.Step()
+	cpuSlow.Step()
+	if cpuWin.PC != 0x0000 || cpuSlow.PC != 0x0000 || cpuWin.A() != 0xAB || cpuSlow.A() != 0xAB {
+		t.Fatalf("0xFFFF->0x0000 MOVC @A+PC: win=(PC=0x%04X A=0x%02X) slow=(PC=0x%04X A=0x%02X)",
+			cpuWin.PC, cpuWin.A(), cpuSlow.PC, cpuSlow.A())
+	}
+
+	// 3. 2 MB flash wrap-boundary check for PSBANK=0x2B (base 0x1FC000, straddling the 2 MB end; both CPUs fall back to ReadCode).
+	raw2M := make([]byte, 0x200000)
+	raw2M[0], raw2M[1] = 0x00, 0x40
+	raw2M[0x1FC000] = 0x7A // PC=0x4000 (start of bank 0x2B)
+	raw2M[0x1FFFFF] = 0x7B // PC=0x7FFF (last byte of 2 MB)
+	raw2M[0x000000] = 0x7C // PC=0x8000 (wrapped to 0x000000)
+	raw2M[0x003FFF] = 0x7D // PC=0xBFFF
+	fc2M := NewFlashController(FlashMedia{Data: raw2M})
+	b2MWin := NewCodeBanker(fc2M)
+	c2MWin := mcs51.NewCPU(b2MWin.ReadCode)
+	b2MWin.AttachCPU(c2MWin)
+	b2MSlow := NewCodeBanker(fc2M)
+	c2MSlow := mcs51.NewCPU(b2MSlow.ReadCode)
+	b2MSlow.AttachCPU(c2MSlow)
+	c2MSlow.SetCodeWindows(nil, nil)
+
+	b2MWin.CommonCode[0], b2MWin.CommonCode[1] = 0xE4, 0x93
+	b2MSlow.CommonCode[0], b2MSlow.CommonCode[1] = 0xE4, 0x93
+	c2MWin.SetRawSFR(mcs51.SFR_PSBANK, 0x2B)
+	c2MSlow.SetRawSFR(mcs51.SFR_PSBANK, 0x2B)
+	for _, tc := range []struct {
+		pc   uint16
+		want byte
+	}{
+		{0x4000, 0x7A},
+		{0x7FFF, 0x7B},
+		{0x8000, 0x7C},
+		{0xBFFF, 0x7D},
+	} {
+		c2MWin.PC, c2MSlow.PC = 0, 0
+		c2MWin.SetDPTR(tc.pc)
+		c2MSlow.SetDPTR(tc.pc)
+		c2MWin.Step()
+		c2MWin.Step()
+		c2MSlow.Step()
+		c2MSlow.Step()
+		if c2MWin.A() != tc.want || c2MSlow.A() != tc.want {
+			t.Fatalf("2M PSBANK=0x2B pc=0x%04X: win=0x%02X slow=0x%02X want=0x%02X",
+				tc.pc, c2MWin.A(), c2MSlow.A(), tc.want)
+		}
+	}
+}
