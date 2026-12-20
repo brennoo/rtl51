@@ -144,7 +144,7 @@ var profileSpecs = []ProfileSpec{
 		ChipFamily: chip.FamilyRTL8367,
 		Containers: "0x0040 full dump + 0x123410xx/0x332255FF or 0x504510xx/0x332256FF",
 		Security:   "RSA-1024 SignCheck (PUBLICKEYBLOB + sig @ 0x1FC026..0x1FC0A5)",
-		NVRAM:      "MAC @ 0x1FC000, factory strings @ 0x1FD000, 0x23892389 IP @ 0x1FF000",
+		NVRAM:      "MAC @ 0x1FC000, factory strings @ 0x1FD000, 0x23892389/0x23532353 IP @ 0x1FF000",
 	},
 }
 

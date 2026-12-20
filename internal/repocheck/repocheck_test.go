@@ -448,6 +448,7 @@ func TestInterfaceMethodBudgets(t *testing.T) {
 var forbiddenVendorInts = map[uint64]bool{
 	0x23792379: true,
 	0x23892389: true,
+	0x23532353: true,
 	0x1FC000:   true,
 	0x1FC026:   true,
 	0x1FC028:   true,

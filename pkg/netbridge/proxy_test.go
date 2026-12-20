@@ -422,12 +422,13 @@ func TestProxyRejectsOversizeRequestsWith413(t *testing.T) {
 // fakeSwitchHTTP attaches a gVisor TCP server on port 80 to a synthetic SoC port,
 // recording each raw HTTP request forwarded by Bridge.StartTCPProxy.
 type fakeSwitchHTTP struct {
-	stack  *stack.Stack
-	chanEP *channel.Endpoint
-	attach *soc.Attachment
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	reqs   chan string
+	stack        *stack.Stack
+	chanEP       *channel.Endpoint
+	attach       *soc.Attachment
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	reqs         chan string
+	extraRespHdr string
 }
 
 func startFakeSwitchHTTP(t *testing.T, soc *machine.Machine, chipPort uint8, initialIP [4]byte) *fakeSwitchHTTP {
@@ -508,7 +509,7 @@ func startFakeSwitchHTTP(t *testing.T, soc *machine.Machine, chipPort uint8, ini
 					}
 				}
 				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok")
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\n"+f.extraRespHdr+"Connection: close\r\n\r\nok")
 			})
 		}
 	})
@@ -654,6 +655,142 @@ func TestNormalizeHTTPHeadersPreservesSessionCookie(t *testing.T) {
 	}
 	if !bytes.Contains(got, []byte("Cookie: session=0123456789abcdef\r\n")) {
 		t.Fatalf("RTLPlayground session cookie was not preserved:\n%s", got)
+	}
+}
+
+func TestNormalizeHTTPHeadersCookieIsolation(t *testing.T) {
+	swIP := netip.MustParseAddr("192.168.0.1")
+	cases := []struct {
+		name      string
+		allowed   []string
+		cookieHdr string
+		want      string // empty means Cookie header must be omitted
+	}{
+		{
+			name:      "preferred_H_P_SSID_amid_stale_admin_and_other",
+			allowed:   []string{"H_P_SSID"},
+			cookieHdr: "admin=deadbeef; H_P_SSID=tplink_abc; foo=bar",
+			want:      "Cookie: H_P_SSID=tplink_abc\r\n",
+		},
+		{
+			name:      "preferred_H_P_SSID_reversed_order",
+			allowed:   []string{"H_P_SSID"},
+			cookieHdr: "H_P_SSID=tplink_abc; admin=deadbeef",
+			want:      "Cookie: H_P_SSID=tplink_abc\r\n",
+		},
+		{
+			name:      "preferred_multiple_switch_cookies_without_clobbering",
+			allowed:   []string{"H_P_SSID", "uiLang"},
+			cookieHdr: "admin=deadbeef; H_P_SSID=tplink_abc; foo=bar; uiLang=en",
+			want:      "Cookie: H_P_SSID=tplink_abc; uiLang=en\r\n",
+		},
+		{
+			name:      "preferred_session_amid_stale_admin",
+			allowed:   []string{"session"},
+			cookieHdr: "admin=deadbeef; session=0123456789abcdef",
+			want:      "Cookie: session=0123456789abcdef\r\n",
+		},
+		{
+			name:      "preferred_H_P_SSID_drops_only_stale_admin",
+			allowed:   []string{"H_P_SSID"},
+			cookieHdr: "admin=deadbeef",
+			want:      "",
+		},
+		{
+			name:      "fallback_extracts_exact_admin_over_H_P_SSID",
+			allowed:   nil,
+			cookieHdr: "H_P_SSID=tplink_abc; admin=f6fdffe48c908deb0f4c3bd36c032e72; other=1",
+			want:      "Cookie: admin=f6fdffe48c908deb0f4c3bd36c032e72\r\n",
+		},
+		{
+			name:      "fallback_exact_name_no_substring_match",
+			allowed:   nil,
+			cookieHdr: "my_admin=bad; H_P_SSID=tplink_abc",
+			want:      "Cookie: H_P_SSID=tplink_abc\r\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nCookie: " + tc.cookieHdr + "\r\n\r\n"
+			got := string(normalizeHTTPHeadersForCookie([]byte(raw), nil, swIP, tc.allowed))
+			if tc.want == "" {
+				if strings.Contains(got, "Cookie:") {
+					t.Fatalf("expected Cookie header to be omitted, got:\n%s", got)
+				}
+				return
+			}
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("expected %q, got:\n%s", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestProxyLearnsSetCookieAndIsolatesSessionCookie(t *testing.T) {
+	soc := newSyntheticSoC(t)
+	soc.Info.IP = net.IPv4(192, 168, 0, 1)
+	fakeSw := startFakeSwitchHTTP(t, soc, 0, [4]byte{192, 168, 0, 1})
+	fakeSw.extraRespHdr = "Set-Cookie: H_P_SSID=tplink_999;Max-Age=600\r\nSet-Cookie: uiLang=en\r\n"
+	b, err := NewBridge(soc, 1)
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	t.Cleanup(b.Close)
+	runCPUs(t, soc)
+
+	ln, err := b.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
+	if err != nil {
+		t.Fatalf("StartTCPProxy: %v", err)
+	}
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	baseURL := "http://" + ln.Addr().String()
+
+	doReq := func(method, path, cookie string) string {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), method, baseURL+path, nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		if cookie != "" {
+			req.Header.Set("Cookie", cookie)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		select {
+		case got := <-fakeSw.reqs:
+			return got
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for fakeSwitchHTTP request for %s %s", method, path)
+			return ""
+		}
+	}
+
+	// 1. Login response sets both H_P_SSID and uiLang; neither should clobber the other.
+	doReq(http.MethodPost, "/logon.cgi", "admin=deadbeef")
+	wantNames := []string{"H_P_SSID", "uiLang"}
+	if got := b.sessionCookieNames(); !slices.Equal(got, wantNames) {
+		t.Fatalf("learned sessionCookieNames = %v, want %v", got, wantNames)
+	}
+
+	// 2. Next request carries stale admin= and unrelated cookies alongside H_P_SSID and uiLang;
+	// only switch-issued cookies must be forwarded.
+	req2 := doReq(http.MethodGet, "/", "admin=deadbeef; H_P_SSID=tplink_999; other=1; uiLang=en")
+	if !strings.Contains(req2, "Cookie: H_P_SSID=tplink_999; uiLang=en\r\n") || strings.Contains(req2, "admin=") || strings.Contains(req2, "other=") {
+		t.Fatalf("expected isolated switch cookies, got:\n%s", req2)
+	}
+
+	// 3. Request carrying only stale admin= must omit Cookie completely.
+	req3 := doReq(http.MethodGet, "/", "admin=deadbeef")
+	if strings.Contains(req3, "Cookie:") {
+		t.Fatalf("expected stale admin= cookie to be omitted, got:\n%s", req3)
 	}
 }
 
