@@ -936,6 +936,129 @@ func byteHex(b byte) string {
 	return string([]byte{digits[b>>4], digits[b&0x0F]})
 }
 
+type randomProgConfig struct {
+	region      int
+	safeSFRs    []byte
+	safeBitSFRs []byte
+	forbidPSW0  bool // skip bit 0xD0 (PSW.0) for uCsim, where direct PSW writes don't recompute parity
+	forbidA5    bool // skip undefined opcode 0xA5 for uCsim version independence
+}
+
+// generateAlignedRandomProgram lays out aligned instructions across all opcodes in [0, cfg.region),
+// terminates the stream with an LJMP sentinel back to the first instruction, and patches all
+// LJMP/LCALL, AJMP/ACALL, and relative branch targets onto valid instruction boundaries.
+func generateAlignedRandomProgram(rng *rand.Rand, rom *[65536]byte, cfg randomProgConfig) []uint16 {
+	pickDirect := func() byte {
+		if rng.IntN(3) == 0 {
+			return cfg.safeSFRs[rng.IntN(len(cfg.safeSFRs))]
+		}
+		return byte(rng.IntN(0x80))
+	}
+	pickBit := func() byte {
+		if rng.IntN(3) == 0 {
+			sfr := cfg.safeBitSFRs[rng.IntN(len(cfg.safeBitSFRs))]
+			bit := byte(rng.IntN(8))
+			if cfg.forbidPSW0 && sfr == SFR_PSW && bit == 0 {
+				bit = byte(1 + rng.IntN(7))
+			}
+			return sfr | bit
+		}
+		return byte(rng.IntN(0x80))
+	}
+
+	var instPCs []uint16
+	var blockPCs [8][]uint16
+
+	// Pass 1: lay out aligned instructions in [0, cfg.region).
+	pc := 0
+	for pc <= cfg.region-6 {
+		op := byte(rng.IntN(256))
+		if cfg.forbidA5 && op == 0xA5 {
+			for op == 0xA5 {
+				op = byte(rng.IntN(256))
+			}
+		}
+		instPCs = append(instPCs, uint16(pc))
+		blockPCs[pc>>8] = append(blockPCs[pc>>8], uint16(pc))
+		rom[pc] = op
+		switch op {
+		case 0x02, 0x12: // LJMP, LCALL (target patched in pass 2)
+			pc += 3
+		case 0x90: // MOV DPTR, #imm16
+			var target uint16
+			if rng.IntN(2) == 0 {
+				target = uint16(rng.IntN(cfg.region))
+			} else {
+				target = uint16(rng.IntN(65536))
+			}
+			rom[pc+1] = byte(target >> 8)
+			rom[pc+2] = byte(target)
+			pc += 3
+		case 0x10, 0x20, 0x30: // JBC, JB, JNB (rel patched in pass 2)
+			rom[pc+1] = pickBit()
+			pc += 3
+		case 0x72, 0x82, 0x92, 0xA0, 0xA2, 0xB0, 0xB2, 0xC2, 0xD2: // bit ops
+			rom[pc+1] = pickBit()
+			pc += 2
+		case 0x05, 0x15, 0x25, 0x35, 0x42, 0x45, 0x52, 0x55, 0x62, 0x65, 0x86, 0x87,
+			0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x95, 0xA6, 0xA7,
+			0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xC0, 0xC5, 0xD0, 0xE5, 0xF5:
+			rom[pc+1] = pickDirect()
+			pc += 2
+		case 0x43, 0x53, 0x63, 0x75: // op direct, #imm
+			rom[pc+1] = pickDirect()
+			rom[pc+2] = byte(rng.IntN(256))
+			pc += 3
+		case 0x85: // MOV dst, src (src first, dst second)
+			rom[pc+1] = pickDirect()
+			rom[pc+2] = pickDirect()
+			pc += 3
+		case 0xB5, 0xD5: // CJNE A, direct, rel / DJNZ direct, rel (rel patched in pass 2)
+			rom[pc+1] = pickDirect()
+			pc += 3
+		default:
+			l := InstructionLen(op)
+			for i := 1; i < l; i++ {
+				rom[pc+i] = byte(rng.IntN(256))
+			}
+			pc += l
+		}
+	}
+	codeEnd := pc
+	rom[codeEnd] = 0x02
+	rom[codeEnd+1] = byte(instPCs[0] >> 8)
+	rom[codeEnd+2] = byte(instPCs[0])
+	instPCs = append(instPCs, uint16(codeEnd))
+	blockPCs[codeEnd>>8] = append(blockPCs[codeEnd>>8], uint16(codeEnd))
+	for i := codeEnd + 3; i < cfg.region; i++ {
+		rom[i] = 0
+	}
+
+	// Pass 2: patch control-flow targets to valid aligned instruction boundaries.
+	for _, ipc := range instPCs[:len(instPCs)-1] {
+		op := rom[ipc]
+		switch {
+		case op == 0x02 || op == 0x12: // LJMP, LCALL
+			target := instPCs[rng.IntN(len(instPCs))]
+			rom[ipc+1] = byte(target >> 8)
+			rom[ipc+2] = byte(target)
+		case op&0x1F == 0x01 || op&0x1F == 0x11: // AJMP, ACALL
+			cands := blockPCs[op>>5]
+			target := cands[rng.IntN(len(cands))]
+			rom[ipc+1] = byte(target)
+		default:
+			if relIdx := relBranchOffsetIdx(op); relIdx > 0 {
+				base := int(ipc) + relIdx + 1
+				lo := sort.Search(len(instPCs), func(i int) bool { return int(instPCs[i]) >= base-128 })
+				hi := sort.Search(len(instPCs), func(i int) bool { return int(instPCs[i]) > base+127 })
+				target := instPCs[lo+rng.IntN(hi-lo)]
+				rom[ipc+uint16(relIdx)] = byte(int8(int(target) - base))
+			}
+		}
+	}
+	return instPCs
+}
+
 func TestDifferentialRandomPrograms(t *testing.T) {
 	numPrograms := 3000
 	if testing.Short() {
@@ -944,122 +1067,24 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 	const stepsPerProgram = 64
 	const progRegion = 2048 // 0x0000..0x07FF covers all eight 256-byte AJMP/ACALL blocks
 
-	safeSFRs := []byte{
-		SFR_ACC, SFR_B, SFR_PSW, SFR_SP,
-		SFR_DPL, SFR_DPH, SFR_DPL1, SFR_DPH1, SFR_DPS,
-		SFR_MPAGE, SFR_P0, SFR_P1, SFR_P2, SFR_P3,
-		SFR_CKCON, SFR_PSBANK,
+	cfg := randomProgConfig{
+		region: progRegion,
+		safeSFRs: []byte{
+			SFR_ACC, SFR_B, SFR_PSW, SFR_SP,
+			SFR_DPL, SFR_DPH, SFR_DPL1, SFR_DPH1, SFR_DPS,
+			SFR_MPAGE, SFR_P0, SFR_P1, SFR_P2, SFR_P3,
+			SFR_CKCON, SFR_PSBANK,
+		},
+		safeBitSFRs: []byte{SFR_P0, SFR_P1, SFR_P2, SFR_P3, SFR_PSW, SFR_ACC, SFR_B},
 	}
-	safeBitSFRs := []byte{SFR_P0, SFR_P1, SFR_P2, SFR_P3, SFR_PSW, SFR_ACC, SFR_B}
 
 	rng := rand.New(rand.NewPCG(0x8051_2026, 0xD8051_0001))
 	rom := new([65536]byte)
 	cpu := NewCPU(func(pc uint16) byte { return rom[pc] })
-
-	pickDirect := func() byte {
-		if rng.IntN(3) == 0 {
-			return safeSFRs[rng.IntN(len(safeSFRs))]
-		}
-		return byte(rng.IntN(0x80))
-	}
-	pickBit := func() byte {
-		if rng.IntN(3) == 0 {
-			return safeBitSFRs[rng.IntN(len(safeBitSFRs))] | byte(rng.IntN(8))
-		}
-		return byte(rng.IntN(0x80))
-	}
-
-	var instPCs []uint16
-	var blockPCs [8][]uint16
 	totalSteps := 0
 
 	for prog := range numPrograms {
-		// Pass 1: lay out aligned instructions across all 256 opcodes in [0, progRegion).
-		instPCs = instPCs[:0]
-		for i := range blockPCs {
-			blockPCs[i] = blockPCs[i][:0]
-		}
-		pc := 0
-		for pc <= progRegion-6 {
-			op := byte(rng.IntN(256))
-			instPCs = append(instPCs, uint16(pc))
-			blockPCs[pc>>8] = append(blockPCs[pc>>8], uint16(pc))
-			rom[pc] = op
-			switch op {
-			case 0x02, 0x12: // LJMP, LCALL (target patched in pass 2)
-				pc += 3
-			case 0x90: // MOV DPTR, #imm16
-				var target uint16
-				if rng.IntN(2) == 0 {
-					target = uint16(rng.IntN(progRegion))
-				} else {
-					target = uint16(rng.IntN(65536))
-				}
-				rom[pc+1] = byte(target >> 8)
-				rom[pc+2] = byte(target)
-				pc += 3
-			case 0x10, 0x20, 0x30: // JBC, JB, JNB (rel patched in pass 2)
-				rom[pc+1] = pickBit()
-				pc += 3
-			case 0x72, 0x82, 0x92, 0xA0, 0xA2, 0xB0, 0xB2, 0xC2, 0xD2: // bit ops
-				rom[pc+1] = pickBit()
-				pc += 2
-			case 0x05, 0x15, 0x25, 0x35, 0x42, 0x45, 0x52, 0x55, 0x62, 0x65, 0x86, 0x87,
-				0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x95, 0xA6, 0xA7,
-				0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xC0, 0xC5, 0xD0, 0xE5, 0xF5:
-				rom[pc+1] = pickDirect()
-				pc += 2
-			case 0x43, 0x53, 0x63, 0x75: // op direct, #imm
-				rom[pc+1] = pickDirect()
-				rom[pc+2] = byte(rng.IntN(256))
-				pc += 3
-			case 0x85: // MOV dst, src (src first, dst second)
-				rom[pc+1] = pickDirect()
-				rom[pc+2] = pickDirect()
-				pc += 3
-			case 0xB5, 0xD5: // CJNE A, direct, rel / DJNZ direct, rel (rel patched in pass 2)
-				rom[pc+1] = pickDirect()
-				pc += 3
-			default:
-				l := InstructionLen(op)
-				for i := 1; i < l; i++ {
-					rom[pc+i] = byte(rng.IntN(256))
-				}
-				pc += l
-			}
-		}
-		codeEnd := pc
-		rom[codeEnd] = 0x02
-		rom[codeEnd+1] = byte(instPCs[0] >> 8)
-		rom[codeEnd+2] = byte(instPCs[0])
-		instPCs = append(instPCs, uint16(codeEnd))
-		blockPCs[codeEnd>>8] = append(blockPCs[codeEnd>>8], uint16(codeEnd))
-		for i := codeEnd + 3; i < progRegion; i++ {
-			rom[i] = 0
-		}
-
-		// Pass 2: patch control-flow targets to valid aligned instruction boundaries.
-		for _, ipc := range instPCs[:len(instPCs)-1] {
-			op := rom[ipc]
-			switch {
-			case op == 0x02 || op == 0x12: // LJMP, LCALL
-				target := instPCs[rng.IntN(len(instPCs))]
-				rom[ipc+1] = byte(target >> 8)
-				rom[ipc+2] = byte(target)
-			case op&0x1F == 0x01 || op&0x1F == 0x11: // AJMP, ACALL
-				cands := blockPCs[op>>5]
-				target := cands[rng.IntN(len(cands))]
-				rom[ipc+1] = byte(target)
-			default:
-				if relIdx := relBranchOffsetIdx(op); relIdx > 0 {
-					base := int(ipc) + relIdx + 1
-					lo := sort.Search(len(instPCs), func(i int) bool { return int(instPCs[i]) >= base-128 })
-					hi := sort.Search(len(instPCs), func(i int) bool { return int(instPCs[i]) > base+127 })
-					target := instPCs[lo+rng.IntN(hi-lo)]
-					rom[ipc+uint16(relIdx)] = byte(int8(int(target) - base))
-				}
-			}
-		}
+		instPCs := generateAlignedRandomProgram(rng, rom, cfg)
 
 		ref := newRef8051(rom)
 		ref.pc = instPCs[rng.IntN(len(instPCs)-1)]
