@@ -212,4 +212,33 @@ func TestFlashControllerEmitsTraceFlash(t *testing.T) {
 	if addrVal, hasAddr := eraseEv["addr"].(float64); eraseEv["op"] != "erase-secreg" || !hasAddr || addrVal != 0x1000 {
 		t.Fatalf("unexpected erase-secreg trace: %+v (raw=%s)", eraseEv, buf.String())
 	}
+
+	// Verify chip-erase (tconf=0x08) omits addr, page-program includes addr, and read-data while BUSY keeps op/addr.
+	for _, tc := range []struct {
+		name     string
+		run      func()
+		wantOp   string
+		wantAddr bool
+	}{
+		{"chip_erase_no_addr", func() { execFlashCmd(cpu, 0x08, SPICmdChipErase, 0x123456, 0) }, "chip-erase", false},
+		{"page_program_has_addr", func() {
+			execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+			execFlashCmd(cpu, 0x09, SPICmdPageProgram, 0x001234, 0xAA)
+		}, "page-program", true},
+		{"read_data_while_busy", func() { _ = execFlashRead(cpu, 0x04, SPICmdReadData, 0x00, 0x001234) }, "read-data", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf.Reset()
+			tc.run()
+			lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+			var ev map[string]any
+			if err := json.Unmarshal([]byte(lines[len(lines)-1]), &ev); err != nil {
+				t.Fatalf("json.Unmarshal: %v (raw=%q)", err, buf.String())
+			}
+			_, hasAddr := ev["addr"]
+			if ev["op"] != tc.wantOp || hasAddr != tc.wantAddr {
+				t.Fatalf("got op=%v hasAddr=%v, want op=%q hasAddr=%v (record=%s)", ev["op"], hasAddr, tc.wantOp, tc.wantAddr, lines[len(lines)-1])
+			}
+		})
+	}
 }

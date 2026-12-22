@@ -3,13 +3,13 @@ package netbridge
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
-	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -676,7 +676,7 @@ func (b *Bridge) handleProxyConn(ctx context.Context, clientConn net.Conn, switc
 		}
 		_ = clientConn.SetReadDeadline(time.Now().Add(idleTimeout))
 		hbr.beginHeader(maxHTTPHeaderBytes - br.Buffered())
-		rawHdr, rawBody, hasHeaders, err := readHTTPRequestFromBuf(br, clientConn, proxyBodyReadTimeout, hbr.endHeader)
+		req, err := readHTTPRequestFromBuf(br, clientConn, proxyBodyReadTimeout, hbr.endHeader)
 		if err != nil {
 			if errors.Is(err, errRequestTooLarge) {
 				writeHTTP413AndDrain(clientConn)
@@ -689,20 +689,18 @@ func (b *Bridge) handleProxyConn(ctx context.Context, clientConn net.Conn, switc
 			}
 			return
 		}
-		if len(rawHdr) == 0 {
+		if len(req.raw) == 0 {
 			return
 		}
 
-		keepAlive := hasHeaders && requestWantsKeepAlive(rawHdr)
-		clientIsHTTP11 := hasHeaders && requestIsHTTP11(rawHdr)
-		canReuse := b.forwardProxyRequest(ctx, clientConn, switchPort, rawHdr, rawBody, hasHeaders, keepAlive, clientIsHTTP11)
-		if !canReuse || !keepAlive || ctx.Err() != nil {
+		canReuse := b.forwardProxyRequest(ctx, clientConn, switchPort, req)
+		if !canReuse || !req.keepAlive || ctx.Err() != nil {
 			return
 		}
 	}
 }
 
-func (b *Bridge) forwardProxyRequest(ctx context.Context, clientConn net.Conn, switchPort uint16, rawHdr, rawBody []byte, hasHeaders, keepAlive, clientIsHTTP11 bool) bool {
+func (b *Bridge) forwardProxyRequest(ctx context.Context, clientConn net.Conn, switchPort uint16, req parsedHTTPRequest) bool {
 	// Serialize TCP connections to the single-threaded 8051 uIP httpd so concurrent <frameset>
 	// requests (hidden.cgi, menu.cgi, top.cgi, info.cgi) never collide in the NIC RX ring.
 	b.proxyMu.Lock()
@@ -735,10 +733,7 @@ func (b *Bridge) forwardProxyRequest(ctx context.Context, clientConn net.Conn, s
 
 	// Normalize headers after dialing so the synthesized default Referer reuses the exact
 	// switch IP resolved by dialSwitchTCP (no redundant SwitchIP lookup or stale IP race).
-	reqBytes := rawHdr
-	if hasHeaders {
-		reqBytes = normalizeHTTPHeadersForCookie(rawHdr, rawBody, swIP, b.sessionCookieNames())
-	}
+	reqBytes := req.format(swIP, b.sessionCookieNames())
 
 	// Enforce a single bounded absolute deadline across both legs while holding proxyMu so a stalled
 	// or trickling client/switch connection cannot block subsequent HTTP requests indefinitely.
@@ -751,9 +746,7 @@ func (b *Bridge) forwardProxyRequest(ctx context.Context, clientConn net.Conn, s
 	isIPPost := bytes.HasPrefix(reqBytes, []byte("POST /ip.cgi"))
 	isFwUpgrade := bytes.HasPrefix(reqBytes, []byte("POST /httpupg.cgi"))
 	isHEAD := bytes.HasPrefix(reqBytes, []byte("HEAD "))
-	if isFwUpgrade {
-		keepAlive = false
-	}
+	keepAlive := req.keepAlive && !isFwUpgrade
 
 	transferTimeout := proxyTransferTimeout(reqBytes)
 	transferDeadline := time.Now().Add(transferTimeout)
@@ -775,7 +768,7 @@ func (b *Bridge) forwardProxyRequest(ctx context.Context, clientConn net.Conn, s
 		}
 	}
 
-	return streamSwitchResponseWithCookie(swConn, clientConn, isIPPost, isHEAD, keepAlive, clientIsHTTP11, onHeadersWritten, b.learnSessionCookie)
+	return streamSwitchResponseWithCookie(swConn, clientConn, isIPPost, isHEAD, keepAlive, req.isHTTP11, onHeadersWritten, b.learnSessionCookie)
 }
 
 func proxyTransferTimeout(reqBytes []byte) time.Duration {
@@ -880,33 +873,56 @@ func streamChunkedBody(swBR *bufio.Reader, dst io.Writer, writeFraming bool) boo
 	}
 }
 
-func readResponseHeaders(swBR *bufio.Reader) (hdr []byte, hasHeaders bool, err error) {
-	var raw []byte
+func readHeaderBlock(br *bufio.Reader, limit int) (raw []byte, hasHeaders bool, err error) {
 	for {
-		if len(raw) >= maxHTTPHeaderBytes {
-			return raw, false, nil
+		if len(raw) >= limit {
+			return raw, false, errRequestTooLarge
 		}
-		b, readErr := swBR.ReadByte()
+		b, readErr := br.ReadByte()
 		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				return raw, false, nil
-			}
 			return raw, false, readErr
 		}
 		raw = append(raw, b)
-		if len(raw) >= 4 &&
-			raw[len(raw)-4] == '\r' &&
-			raw[len(raw)-3] == '\n' &&
-			raw[len(raw)-2] == '\r' &&
-			raw[len(raw)-1] == '\n' {
-			return raw[:len(raw)-4], true, nil
+		if bytes.HasSuffix(raw, []byte("\r\n\r\n")) {
+			return raw, true, nil
 		}
 	}
 }
 
+type contentLengthState struct {
+	has      bool
+	value    int
+	overflow bool
+	invalid  bool
+}
+
+func (c *contentLengthState) add(rawVal string) {
+	v, err := strconv.Atoi(strings.TrimSpace(rawVal))
+	if errors.Is(err, strconv.ErrRange) && v > 0 {
+		c.overflow = true
+		return
+	}
+	if err != nil || v < 0 {
+		c.invalid = true
+		return
+	}
+	if c.has && v != c.value {
+		c.invalid = true
+		return
+	}
+	c.has = true
+	c.value = v
+}
+
 func streamSwitchResponseWithCookie(swConn io.Reader, clientConn io.Writer, isIPPost, isHEAD, keepAlive, clientIsHTTP11 bool, onHeadersWritten func(), onSetCookie func(string)) bool {
 	swBR := bufio.NewReaderSize(swConn, 4096)
-	rawHdr, hasHeaders, readErr := readResponseHeaders(swBR)
+	rawHdr, hasHeaders, readErr := readHeaderBlock(swBR, maxHTTPHeaderBytes)
+	if errors.Is(readErr, io.EOF) || errors.Is(readErr, errRequestTooLarge) {
+		readErr = nil
+	}
+	if hasHeaders {
+		rawHdr = rawHdr[:len(rawHdr)-4]
+	}
 	if len(rawHdr) == 0 && !hasHeaders {
 		if isIPPost {
 			synth := []byte("<html><head><title>IP Address Setting</title></head><body></body></html>")
@@ -946,8 +962,8 @@ func streamSwitchResponseWithCookie(swConn io.Reader, clientConn io.Writer, isIP
 	noBody := isHEAD || (code >= 100 && code < 200) || code == 204 || code == 304
 
 	var kept [][]byte
-	var hasCL, badCL, isChunked bool
-	var clVal int
+	var cl contentLengthState
+	var isChunked bool
 
 	for line := range bytes.SplitSeq(hdrLines, []byte("\r\n")) {
 		if len(line) == 0 {
@@ -963,15 +979,7 @@ func streamSwitchResponseWithCookie(swConn io.Reader, clientConn io.Writer, isIP
 			continue
 		}
 		if strings.EqualFold(trimmedName, "content-length") {
-			v, perr := strconv.Atoi(strings.TrimSpace(val))
-			if perr != nil || v < 0 {
-				badCL = true
-			} else if !hasCL {
-				hasCL = true
-				clVal = v
-			} else if v != clVal {
-				badCL = true
-			}
+			cl.add(val)
 			continue
 		}
 		if strings.EqualFold(trimmedName, "transfer-encoding") {
@@ -992,6 +1000,10 @@ func streamSwitchResponseWithCookie(swConn io.Reader, clientConn io.Writer, isIP
 		}
 		kept = append(kept, line)
 	}
+
+	hasCL := cl.has
+	clVal := cl.value
+	badCL := cl.invalid || cl.overflow
 
 	writeHeaders := func(outStatus []byte, extra ...string) error {
 		var hdrBuf bytes.Buffer
@@ -1132,151 +1144,143 @@ func (h *headerBoundReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func readHTTPRequestFromBuf(br *bufio.Reader, conn net.Conn, bodyReadTimeout time.Duration, onHeadersDone func()) (hdr, body []byte, hasHeaders bool, err error) {
-	var raw []byte
-	headerEnd := -1
+type httpHeader struct {
+	name string
+	val  string
+}
 
-	for headerEnd < 0 {
-		if len(raw) >= maxHTTPHeaderBytes {
-			return nil, nil, false, errRequestTooLarge
+type parsedHTTPRequest struct {
+	raw           []byte
+	body          []byte
+	requestLine   []byte
+	headers       []httpHeader
+	contentLength int
+	hasHeaders    bool
+	hasReferer    bool
+	expect100     bool
+	isHTTP11      bool
+	keepAlive     bool
+}
+
+func parseHTTPRequestHeaders(raw []byte) (parsedHTTPRequest, error) {
+	hdrBlock, _ := bytes.CutSuffix(raw, []byte("\r\n\r\n"))
+	firstLine, rest, _ := bytes.Cut(hdrBlock, []byte("\r\n"))
+	isHTTP11 := bytes.HasSuffix(firstLine, []byte("HTTP/1.1"))
+	isHTTP10 := bytes.HasSuffix(firstLine, []byte("HTTP/1.0"))
+
+	req := parsedHTTPRequest{
+		raw:         raw,
+		requestLine: firstLine,
+		hasHeaders:  true,
+		isHTTP11:    isHTTP11,
+	}
+
+	var hasTE, hasClose, hasKeepAlive, seenCL bool
+	var cl contentLengthState
+
+	for line := range bytes.SplitSeq(rest, []byte("\r\n")) {
+		if len(line) == 0 {
+			continue
 		}
-		b, readErr := br.ReadByte()
-		if readErr != nil {
-			if errors.Is(readErr, errRequestTooLarge) {
-				return nil, nil, false, errRequestTooLarge
+		name, val, ok := strings.Cut(string(line), ":")
+		if !ok {
+			continue
+		}
+		trimmedName := strings.TrimSpace(name)
+		trimmedVal := strings.TrimSpace(val)
+		lowerName := strings.ToLower(trimmedName)
+		switch lowerName {
+		case "transfer-encoding":
+			hasTE = true
+		case "content-length":
+			cl.add(trimmedVal)
+		case "expect":
+			if strings.Contains(strings.ToLower(trimmedVal), "100-continue") {
+				req.expect100 = true
 			}
-			if len(raw) == 0 {
-				return nil, nil, false, readErr
+		case "connection":
+			for tok := range strings.SplitSeq(trimmedVal, ",") {
+				t := strings.TrimSpace(tok)
+				if strings.EqualFold(t, "close") {
+					hasClose = true
+				} else if strings.EqualFold(t, "keep-alive") {
+					hasKeepAlive = true
+				}
 			}
-			return raw, nil, false, nil
 		}
-		raw = append(raw, b)
-		if len(raw) >= 4 &&
-			raw[len(raw)-4] == '\r' &&
-			raw[len(raw)-3] == '\n' &&
-			raw[len(raw)-2] == '\r' &&
-			raw[len(raw)-1] == '\n' {
-			headerEnd = len(raw)
+		canon, keep := keptHeaders[lowerName]
+		if !keep {
+			continue
 		}
+		switch canon {
+		case "Referer":
+			req.hasReferer = true
+		case "Content-Length":
+			if seenCL {
+				continue
+			}
+			seenCL = true
+		}
+		req.headers = append(req.headers, httpHeader{name: canon, val: trimmedVal})
+	}
+
+	if hasTE {
+		return parsedHTTPRequest{}, errUnsupportedTransferEncoding
+	}
+	if cl.invalid {
+		return parsedHTTPRequest{}, errInvalidRequest
+	}
+	if cl.overflow || cl.value > maxHTTPRequestBytes-len(raw) {
+		return parsedHTTPRequest{}, errRequestTooLarge
+	}
+
+	req.contentLength = cl.value
+	if isHTTP11 {
+		req.keepAlive = !hasClose
+	} else if isHTTP10 {
+		req.keepAlive = hasKeepAlive && !hasClose
+	}
+	return req, nil
+}
+
+func readHTTPRequestFromBuf(br *bufio.Reader, conn net.Conn, bodyReadTimeout time.Duration, onHeadersDone func()) (parsedHTTPRequest, error) {
+	raw, hasHeaders, readErr := readHeaderBlock(br, maxHTTPHeaderBytes)
+	if !hasHeaders {
+		if errors.Is(readErr, errRequestTooLarge) || len(raw) == 0 {
+			return parsedHTTPRequest{}, readErr
+		}
+		return parsedHTTPRequest{raw: raw}, nil
 	}
 	if onHeadersDone != nil {
 		onHeadersDone()
 	}
 
-	if headerHasTransferEncoding(raw) {
-		return nil, nil, false, errUnsupportedTransferEncoding
+	req, err := parseHTTPRequestHeaders(raw)
+	if err != nil {
+		return parsedHTTPRequest{}, err
 	}
 
-	contentLen, clErr := parseContentLength(raw)
-	if clErr != nil {
-		return nil, nil, false, clErr
-	}
-	if contentLen > maxHTTPRequestBytes-headerEnd {
-		return nil, nil, false, errRequestTooLarge
-	}
-
-	if contentLen > 0 {
-		if conn != nil && headerHasExpectContinue(raw) {
+	if req.contentLength > 0 {
+		if conn != nil && req.expect100 {
 			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, werr := io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\n"); werr != nil {
-				return nil, nil, false, werr
+				return parsedHTTPRequest{}, werr
 			}
 		}
-		body = make([]byte, contentLen)
+		req.body = make([]byte, req.contentLength)
 		if conn != nil {
 			readTimeout := bodyReadTimeout
 			if bytes.HasPrefix(raw, []byte("POST /httpupg.cgi")) {
-				readTimeout = max(bodyReadTimeout, scaledTransferTimeout(headerEnd+contentLen))
+				readTimeout = max(bodyReadTimeout, scaledTransferTimeout(len(raw)+req.contentLength))
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 		}
-		if _, rerr := io.ReadFull(br, body); rerr != nil {
-			return nil, nil, false, rerr
+		if _, rerr := io.ReadFull(br, req.body); rerr != nil {
+			return parsedHTTPRequest{}, rerr
 		}
 	}
 
-	return raw, body, true, nil
-}
-
-func headerHasTransferEncoding(hdr []byte) bool {
-	_, rest, _ := bytes.Cut(hdr, []byte("\r\n"))
-	for line := range bytes.SplitSeq(rest, []byte("\r\n")) {
-		name, _, ok := strings.Cut(string(line), ":")
-		if ok && strings.EqualFold(strings.TrimSpace(name), "transfer-encoding") {
-			return true
-		}
-	}
-	return false
-}
-
-func headerHasExpectContinue(hdr []byte) bool {
-	_, rest, _ := bytes.Cut(hdr, []byte("\r\n"))
-	for line := range bytes.SplitSeq(rest, []byte("\r\n")) {
-		name, val, ok := strings.Cut(string(line), ":")
-		if ok && strings.EqualFold(strings.TrimSpace(name), "expect") && strings.Contains(strings.ToLower(val), "100-continue") {
-			return true
-		}
-	}
-	return false
-}
-
-func requestIsHTTP11(hdr []byte) bool {
-	firstLine, _, _ := bytes.Cut(hdr, []byte("\r\n"))
-	return bytes.HasSuffix(firstLine, []byte("HTTP/1.1"))
-}
-
-func requestWantsKeepAlive(hdr []byte) bool {
-	firstLine, rest, _ := bytes.Cut(hdr, []byte("\r\n"))
-	isHTTP11 := bytes.HasSuffix(firstLine, []byte("HTTP/1.1"))
-	isHTTP10 := bytes.HasSuffix(firstLine, []byte("HTTP/1.0"))
-
-	var hasClose, hasKeepAlive bool
-	for line := range bytes.SplitSeq(rest, []byte("\r\n")) {
-		name, val, ok := strings.Cut(string(line), ":")
-		if !ok || !strings.EqualFold(strings.TrimSpace(name), "connection") {
-			continue
-		}
-		for tok := range strings.SplitSeq(val, ",") {
-			t := strings.TrimSpace(tok)
-			if strings.EqualFold(t, "close") {
-				hasClose = true
-			} else if strings.EqualFold(t, "keep-alive") {
-				hasKeepAlive = true
-			}
-		}
-	}
-	if isHTTP11 {
-		return !hasClose
-	}
-	if isHTTP10 {
-		return hasKeepAlive && !hasClose
-	}
-	return false
-}
-
-func parseContentLength(hdr []byte) (int, error) {
-	_, rest, _ := bytes.Cut(hdr, []byte("\r\n"))
-	var hasCL bool
-	var clVal int
-	for line := range bytes.SplitSeq(rest, []byte("\r\n")) {
-		name, val, ok := strings.Cut(string(line), ":")
-		if !ok || !strings.EqualFold(strings.TrimSpace(name), "content-length") {
-			continue
-		}
-		v, err := strconv.Atoi(strings.TrimSpace(val))
-		if errors.Is(err, strconv.ErrRange) && v > 0 {
-			return math.MaxInt, nil
-		}
-		if err != nil || v < 0 {
-			return 0, errInvalidRequest
-		}
-		if hasCL && v != clVal {
-			return 0, errInvalidRequest
-		}
-		hasCL = true
-		clVal = v
-	}
-	return clVal, nil
+	return req, nil
 }
 
 // keptHeaders maps lower-cased request header names forwarded to the 8051 httpd to their canonical form.
@@ -1298,20 +1302,7 @@ func parseSetCookieName(val string) string {
 	return strings.TrimSpace(name)
 }
 
-func extractCookie(headerVal, name string) (string, bool) {
-	if name == "" {
-		return "", false
-	}
-	for part := range strings.SplitSeq(headerVal, ";") {
-		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if ok && strings.TrimSpace(k) == name {
-			return name + "=" + strings.TrimSpace(v), true
-		}
-	}
-	return "", false
-}
-
-func filterCookies(headerVal string, allowed []string) string {
+func filterCookies(headerVal string, firstOnly bool, allowed ...string) string {
 	var kept []string
 	for part := range strings.SplitSeq(headerVal, ";") {
 		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
@@ -1319,78 +1310,56 @@ func filterCookies(headerVal string, allowed []string) string {
 			continue
 		}
 		k = strings.TrimSpace(k)
-		if slices.Contains(allowed, k) {
-			kept = append(kept, k+"="+strings.TrimSpace(v))
+		if !slices.Contains(allowed, k) {
+			continue
 		}
+		pair := k + "=" + strings.TrimSpace(v)
+		if firstOnly {
+			return pair
+		}
+		kept = append(kept, pair)
 	}
 	return strings.Join(kept, "; ")
 }
 
 func normalizeCookieHeader(val string, allowedCookies []string) string {
 	if len(allowedCookies) > 0 {
-		return filterCookies(val, allowedCookies)
+		return filterCookies(val, false, allowedCookies...)
 	}
-	if c, ok := extractCookie(val, "admin"); ok {
-		return c
-	}
-	if c, ok := extractCookie(val, "H_P_SSID"); ok {
-		return c
-	}
-	return val
+	return cmp.Or(
+		filterCookies(val, true, "admin"),
+		filterCookies(val, true, "H_P_SSID"),
+		val,
+	)
 }
 
-// normalizeHTTPHeadersForCookie ensures that:
+// format ensures that:
 //  1. Unrelated localhost cookies are stripped so exact-match 8051 httpd parsers see only cookies issued by this switch
 //     (preferring cookie names learned from Set-Cookie such as H_P_SSID or session, and otherwise falling back to
 //     exact-name extraction of admin= or H_P_SSID= for JS-set cookies).
 //  2. Non-essential browser headers (Sec-Fetch-*, Sec-Ch-Ua*, User-Agent, Accept-*) are trimmed so the entire
 //     HTTP request fits inside a single 8051 uIP packet buffer.
-func normalizeHTTPHeadersForCookie(hdr, body []byte, switchIP netip.Addr, allowedCookies []string) []byte {
+func (req parsedHTTPRequest) format(switchIP netip.Addr, allowedCookies []string) []byte {
+	if !req.hasHeaders {
+		return req.raw
+	}
 	var out bytes.Buffer
-	first := true
-	hasReferer := false
-	seenCL := false
-	for line := range bytes.SplitSeq(hdr, []byte("\r\n")) {
-		if len(line) == 0 {
-			first = false
-			continue
-		}
-		if first {
-			first = false
-			out.Write(line)
-			out.WriteString("\r\n")
-			continue
-		}
-		name, val, ok := strings.Cut(string(line), ":")
-		if !ok {
-			continue
-		}
-		name = strings.TrimSpace(name)
-		val = strings.TrimSpace(val)
-		canon, keep := keptHeaders[strings.ToLower(name)]
-		if !keep {
-			continue
-		}
-		switch canon {
-		case "Referer":
-			hasReferer = true
-		case "Content-Length":
-			if seenCL {
-				continue
-			}
-			seenCL = true
-		case "Cookie":
+	out.Write(req.requestLine)
+	out.WriteString("\r\n")
+	for _, h := range req.headers {
+		val := h.val
+		if h.name == "Cookie" {
 			val = normalizeCookieHeader(val, allowedCookies)
 			if val == "" {
 				continue
 			}
 		}
-		out.WriteString(canon + ": " + val + "\r\n")
+		out.WriteString(h.name + ": " + val + "\r\n")
 	}
 	// v2.0.1 firmware rejects GET requests (except "/" and "/login.cgi") with HTTP 404 unless
 	// a "Referer: " header is present (setting *(req + 0xC8) = 1). Inject a default Referer when
 	// absent so direct browser address-bar navigation (e.g. /menu_ft.cgi) and API clients work.
-	if !hasReferer {
+	if !req.hasReferer {
 		refHost := "192.168.2.1"
 		if ip := switchIP.Unmap(); ip.Is4() && !ip.IsUnspecified() {
 			refHost = ip.String()
@@ -1398,7 +1367,7 @@ func normalizeHTTPHeadersForCookie(hdr, body []byte, switchIP netip.Addr, allowe
 		out.WriteString("Referer: http://" + refHost + "/\r\n")
 	}
 	out.WriteString("\r\n")
-	out.Write(body)
+	out.Write(req.body)
 	return out.Bytes()
 }
 

@@ -127,16 +127,27 @@ func ParseEthernet(raw []byte) (etype, tci uint16, tagged bool, body []byte, ok 
 	return binary.BigEndian.Uint16(body), tci, tagged, body, true
 }
 
+func ipv4Header(l3 []byte) (ihl int, ok bool) {
+	if len(l3) < 20 {
+		return 0, false
+	}
+	ihl = int(l3[0]&0x0F) * 4
+	if (l3[0]>>4) != 4 || ihl < 20 || len(l3) < ihl {
+		return 0, false
+	}
+	return ihl, true
+}
+
 // ComputeIPv4Checksum recomputes only the IPv4 header checksum on eth in place,
 // supporting both untagged and single 802.1Q VLAN-tagged frames.
 func ComputeIPv4Checksum(eth []byte) {
 	etherType, _, _, body, ok := ParseEthernet(eth)
-	if !ok || etherType != 0x0800 || len(body) < 2+20 { // IPv4 header needs 2-byte EtherType + 20-byte IP header
+	if !ok || etherType != 0x0800 {
 		return
 	}
 	ip := body[2:]
-	ihl := int(ip[0]&0x0F) * 4
-	if (ip[0]>>4) != 4 || ihl < 20 || len(ip) < ihl {
+	ihl, ok := ipv4Header(ip)
+	if !ok {
 		return
 	}
 	ip[10] = 0
@@ -153,12 +164,9 @@ func ComputeL4Checksum(eth []byte) {
 	}
 	switch etherType {
 	case 0x0800:
-		if len(body) < 2+20 {
-			return
-		}
 		ip := body[2:]
-		ihl := int(ip[0]&0x0F) * 4
-		if (ip[0]>>4) != 4 || ihl < 20 || len(ip) < ihl {
+		ihl, ok := ipv4Header(ip)
+		if !ok {
 			return
 		}
 		if (binary.BigEndian.Uint16(ip[6:8]) & 0x3FFF) != 0 {
@@ -273,12 +281,8 @@ func ClassifyRXFrame(eth []byte, hasCPUTag, oversize bool) (flags1, flags2 byte,
 		l34fmt = RXDescL34ARP
 	case 0x0800:
 		l34fmt = RXDescL34IPv4
-		if len(l3) < 20 {
-			l3Err = true
-			break
-		}
-		ihl := int(l3[0]&0x0F) * 4
-		if (l3[0]>>4) != 4 || ihl < 20 || len(l3) < ihl {
+		ihl, ok := ipv4Header(l3)
+		if !ok {
 			l3Err = true
 			break
 		}
