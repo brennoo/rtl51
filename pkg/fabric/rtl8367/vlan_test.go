@@ -104,10 +104,7 @@ func TestVLANForwardingFilteringAndEgressModes(t *testing.T) {
 	macC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0C}
 	swMAC := [6]byte{0x02, 0x50, 0x45, 0x10, 0x85, 0x01}
 
-	f, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B), SwitchMAC: swMAC}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	f := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B), SwitchMAC: swMAC}, fabric.Callbacks{})
 	a := f.ASIC
 	for p := range uint8(5) {
 		f.SetPortAttached(p, true)
@@ -179,7 +176,7 @@ func TestVLANForwardingFilteringAndEgressModes(t *testing.T) {
 
 	// 5. Egress tag modes on port 2 (KeepFormat, Priority, RealKeepFormat, back to Original).
 	// Untagged frame arrives on port 1 (PVID 100): KeepFormat keeps it untagged on port 2 despite untag=0.
-	a.WriteReg16(RegPort0MiscCfg+(2<<5), uint16(EgressTagKeepFormat)<<PortMiscCfgEgressModeShift)
+	a.WriteReg16(RegPort0MiscCfg+(2<<5), uint16(fabric.EgressTagKeepFormat)<<PortMiscCfgEgressModeShift)
 	out = f.Ingress(1, makeEthFrame(macA, macC, 0x0800))
 	if len(out) != 1 || out[0].Port != 0 { // Known unicast goes to port 0; use unknown macB to hit port 2 flood
 		t.Fatalf("expected forward to port 0, got %+v", out)
@@ -190,13 +187,13 @@ func TestVLANForwardingFilteringAndEgressModes(t *testing.T) {
 		t.Fatalf("KeepFormat should keep untagged frame untagged on port 2: %+v", out)
 	}
 	// Priority mode emits VID 0 tag while preserving PCP=4.
-	a.WriteReg16(RegPort0MiscCfg+(2<<5), uint16(EgressTagPriority)<<PortMiscCfgEgressModeShift)
+	a.WriteReg16(RegPort0MiscCfg+(2<<5), uint16(fabric.EgressTagPriority)<<PortMiscCfgEgressModeShift)
 	out = f.Ingress(0, makeTaggedEthFrame(macB, macA, 0x8064, 0x0800))
 	if len(out) != 2 || binary.BigEndian.Uint16(out[1].Frame[14:16]) != 0x8000 {
 		t.Fatalf("Priority mode TCI = 0x%04X, want 0x8000", binary.BigEndian.Uint16(out[1].Frame[14:16]))
 	}
 	// RealKeepFormat emits original ingress bytes verbatim (including VID 0 priority tag if incoming had it).
-	a.WriteReg16(RegPort0MiscCfg+(2<<5), uint16(EgressTagRealKeepFormat)<<PortMiscCfgEgressModeShift)
+	a.WriteReg16(RegPort0MiscCfg+(2<<5), uint16(fabric.EgressTagRealKeepFormat)<<PortMiscCfgEgressModeShift)
 	prioIn := makeTaggedEthFrame(macB, macA, 0xA000, 0x0800)
 	out = f.Ingress(0, prioIn)
 	if len(out) != 2 || binary.BigEndian.Uint16(out[1].Frame[14:16]) != 0xA000 {
@@ -235,10 +232,7 @@ func TestPortIsolationAndReset(t *testing.T) {
 	swMAC := [6]byte{0x02, 0x50, 0x45, 0x10, 0x85, 0x01}
 	bcastMAC := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 
-	f, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B), SwitchMAC: swMAC}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	f := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B), SwitchMAC: swMAC}, fabric.Callbacks{})
 	a := f.ASIC
 	for p := range uint8(3) {
 		f.SetPortAttached(p, true)

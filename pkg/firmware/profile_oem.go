@@ -2,7 +2,6 @@ package firmware
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"net"
 	"slices"
@@ -11,6 +10,8 @@ import (
 	"github.com/brennoo/rtl51/pkg/chip"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
+
+var oemConfigMagic = [4]byte{0x23, 0x79, 0x23, 0x79}
 
 type oemProfile struct{}
 
@@ -46,11 +47,7 @@ func (oemProfile) PopulateInfo(data []byte, info *ImageInfo) {
 	} else {
 		info.Kind = ImageKindFullManaged
 	}
-	otpAlgo, err := detectOTPAlgo(data, info.Container, info.Header)
-	if err != nil {
-		info.Warnings = append(info.Warnings, fmt.Sprintf("OTP algorithm detection skipped: %v", err))
-	}
-	info.OTPAlgo = otpAlgo
+	populateOTP(data, info)
 	info.ExpectedChipID = detectRTL837xChipID(data)
 	info.SerialBaud = 57600
 	info.SerialPassword = detectSerialPassword(data)
@@ -60,15 +57,8 @@ func (oemProfile) PopulateInfo(data []byte, info *ImageInfo) {
 		info.MACOffset = ConfigMACOffset
 		info.MAC = bytes.Clone(data[ConfigMACOffset : ConfigMACOffset+6])
 		info.WebDumbMode = new([2]byte{data[ConfigWebDumbOffset], data[ConfigWebDumbOffset+1]})
-		if len(data) >= ConfigUserIPOffset+4 &&
-			binary.BigEndian.Uint32(data[ConfigUserOffset:ConfigUserOffset+4]) == ConfigMagic &&
-			data[ConfigUserIPOffset] != 0x00 && data[ConfigUserIPOffset] != 0xFF {
-			info.IP = net.IPv4(
-				data[ConfigUserIPOffset],
-				data[ConfigUserIPOffset+1],
-				data[ConfigUserIPOffset+2],
-				data[ConfigUserIPOffset+3],
-			)
+		if ip, _, ok := readFlashConfigIP(oemConfigMagic, data, ConfigUserOffset, false, false); ok {
+			info.IP = net.IPv4(ip[0], ip[1], ip[2], ip[3])
 		}
 	}
 }
@@ -109,7 +99,7 @@ func (oemProfile) ResolveBoard(info ImageInfo) (board.Profile, bool) {
 }
 
 func (oemProfile) ReadLiveIP(xdata, flash []byte) (ip [4]byte, dhcpPending, ok bool) {
-	return scanLiveIP([4]byte{0x23, 0x79, 0x23, 0x79}, false, xdata, flash, ConfigUserOffset)
+	return scanLiveIP(oemConfigMagic, false, xdata, flash, ConfigUserOffset)
 }
 
 var (

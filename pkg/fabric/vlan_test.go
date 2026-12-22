@@ -119,4 +119,53 @@ func TestFrameParseClassifyAndEncode(t *testing.T) {
 			t.Fatal("out-of-range AcceptFrameType did not default to AcceptAll")
 		}
 	})
+
+	t.Run("EncodeEgress", func(t *testing.T) {
+		rawTagged := make([]byte, 64)
+		copy(rawTagged[0:6], dst[:])
+		copy(rawTagged[6:12], src[:])
+		binary.BigEndian.PutUint16(rawTagged[12:14], 0x8100)
+		binary.BigEndian.PutUint16(rawTagged[14:16], 0x400A)
+		binary.BigEndian.PutUint16(rawTagged[16:18], 0x0800)
+		tf, ok := ParseFrame(rawTagged)
+		if !ok {
+			t.Fatal("ParseFrame(rawTagged) failed")
+		}
+
+		// Original respects untag flag.
+		if got := tf.EncodeEgress(EgressTagOriginal, 20, false, false); binary.BigEndian.Uint16(got[12:14]) != 0x8100 || binary.BigEndian.Uint16(got[14:16]) != 0x4014 {
+			t.Fatalf("EgressTagOriginal tagged: hdr=%x", got[:18])
+		}
+		if got := tf.EncodeEgress(EgressTagOriginal, 20, true, false); binary.BigEndian.Uint16(got[12:14]) != 0x0800 {
+			t.Fatalf("EgressTagOriginal untag: hdr=%x", got[:16])
+		}
+		// KeepFormat preserves tag presence with classified VID.
+		if got := tf.EncodeEgress(EgressTagKeepFormat, 20, true, false); binary.BigEndian.Uint16(got[12:14]) != 0x8100 || binary.BigEndian.Uint16(got[14:16]) != 0x4014 {
+			t.Fatalf("EgressTagKeepFormat tagged: hdr=%x", got[:18])
+		}
+		// Priority emits VID 0 preserving PCP/DEI.
+		if got := tf.EncodeEgress(EgressTagPriority, 20, true, false); binary.BigEndian.Uint16(got[12:14]) != 0x8100 || binary.BigEndian.Uint16(got[14:16]) != 0x4000 {
+			t.Fatalf("EgressTagPriority: hdr=%x", got[:18])
+		}
+		// RealKeepFormat and keep=true clone raw frame unmodified.
+		if got := tf.EncodeEgress(EgressTagRealKeepFormat, 20, true, false); !bytes.Equal(got, rawTagged) {
+			t.Fatalf("EgressTagRealKeepFormat did not clone raw frame")
+		}
+		if got := tf.EncodeEgress(EgressTagOriginal, 20, true, true); !bytes.Equal(got, rawTagged) {
+			t.Fatalf("keep=true did not clone raw frame")
+		}
+
+		// Untagged frame with KeepFormat stays untagged.
+		rawUntagged := make([]byte, 20)
+		copy(rawUntagged[0:6], dst[:])
+		copy(rawUntagged[6:12], src[:])
+		binary.BigEndian.PutUint16(rawUntagged[12:14], 0x0800)
+		uf, ok := ParseFrame(rawUntagged)
+		if !ok {
+			t.Fatal("ParseFrame(rawUntagged) failed")
+		}
+		if got := uf.EncodeEgress(EgressTagKeepFormat, 20, false, false); len(got) != 60 || binary.BigEndian.Uint16(got[12:14]) != 0x0800 {
+			t.Fatalf("EgressTagKeepFormat untagged: len=%d hdr=%x", len(got), got[:16])
+		}
+	})
 }

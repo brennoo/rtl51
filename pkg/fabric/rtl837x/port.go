@@ -6,20 +6,6 @@ import (
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
-// PortSpeed is a simulated link partner speed for an attached front port.
-// Zero (SpeedAuto) advertises full multi-rate capability up to the port's native maximum.
-type PortSpeed = soc.PortSpeed
-
-const (
-	SpeedAuto  = soc.SpeedAuto
-	Speed10M   = soc.Speed10M
-	Speed100M  = soc.Speed100M
-	Speed1000M = soc.Speed1000M
-	Speed2500M = soc.Speed2500M
-	Speed5G    = soc.Speed5G
-	Speed10G   = soc.Speed10G
-)
-
 // RTL8372/RTL8373 RegLinks / RegLinks89 4-bit speed nibbles [PROBE].
 const (
 	linkSpeed10M   uint32 = 0x0
@@ -94,19 +80,19 @@ const (
 	physrSpeedHShift        = 9
 )
 
-func linkSpeedForPeer(s PortSpeed) uint32 {
+func linkSpeedForPeer(s soc.PortSpeed) uint32 {
 	switch s {
-	case Speed10M:
+	case soc.Speed10M:
 		return linkSpeed10M
-	case Speed100M:
+	case soc.Speed100M:
 		return linkSpeed100M
-	case Speed1000M:
+	case soc.Speed1000M:
 		return linkSpeed1000M
-	case Speed2500M:
+	case soc.Speed2500M:
 		return linkSpeed2500M
-	case Speed5G:
+	case soc.Speed5G:
 		return linkSpeed5G
-	case Speed10G:
+	case soc.Speed10G:
 		return linkSpeed10G
 	default:
 		return linkSpeed2500M
@@ -278,7 +264,7 @@ func (a *ASIC) SetPortAttached(port uint8, attached bool) {
 
 // SetPortPeerSpeed configures the simulated link partner speed for front chip port p and
 // refreshes its link status registers.
-func (a *ASIC) SetPortPeerSpeed(port uint8, speed PortSpeed) {
+func (a *ASIC) SetPortPeerSpeed(port uint8, speed soc.PortSpeed) {
 	if !isFrontPort(port) {
 		return
 	}
@@ -420,8 +406,8 @@ func (a *ASIC) resolveSDSConfig(port uint8, sdsID uint32) (adminEnabled, linkOK 
 		speed = linkSpeed100M
 		flowCtrl = a.SDSRegs[(sdsID<<16)|(0x02<<8)|0x04]&0x0C00 != 0
 	case sdsModeSGMII:
-		if peer != SpeedAuto {
-			speed = linkSpeedForPeer(min(peer, Speed1000M))
+		if peer != soc.SpeedAuto {
+			speed = linkSpeedForPeer(min(peer, soc.Speed1000M))
 		} else {
 			speed = linkSpeed1000M
 		}
@@ -437,26 +423,26 @@ func (a *ASIC) resolveSDSConfig(port uint8, sdsID uint32) (adminEnabled, linkOK 
 		flowCtrl = a.SDSRegs[(sdsID<<16)|(0x02<<8)|0x04]&0x0180 != 0
 	case sdsModeUSXGMII:
 		if submode == sdsSubModeQXGMII {
-			if peer != SpeedAuto {
-				speed = linkSpeedForPeer(min(peer, Speed2500M))
+			if peer != soc.SpeedAuto {
+				speed = linkSpeedForPeer(min(peer, soc.Speed2500M))
 			} else {
 				speed = linkSpeed2500M
 			}
-		} else if peer != SpeedAuto {
+		} else if peer != soc.SpeedAuto {
 			speed = linkSpeedForPeer(peer)
 		} else {
 			speed = linkSpeed10G
 		}
 		flowCtrl = a.SDSRegs[(sdsID<<16)|(0x1F<<8)|0x0B]&0x000C != 0
 	case sdsMode10GBaseR, 0:
-		if peer != SpeedAuto {
+		if peer != soc.SpeedAuto {
 			speed = linkSpeedForPeer(peer)
 		} else {
 			speed = linkSpeed10G
 		}
 		flowCtrl = a.SDSRegs[(sdsID<<16)|(0x1F<<8)|0x0B]&0x000C != 0
 	default:
-		if peer != SpeedAuto {
+		if peer != soc.SpeedAuto {
 			speed = linkSpeedForPeer(peer)
 		} else {
 			speed = linkSpeed10G
@@ -480,9 +466,9 @@ func (a *ASIC) resolveCopperConfig(port uint8) fabric.LinkResult {
 		sdsPowerDown = sdsForcedPowerDown(a.SDSRegs[(sdsID<<16)|(sdsPowerCtrlPage<<8)|sdsPowerCtrlReg])
 	}
 
-	maxSpeed := Speed2500M
+	maxSpeed := soc.Speed2500M
 	if a.isRTL8372Port3(port) && !a.hasExtRTL8221B(port) {
-		maxSpeed = Speed10G
+		maxSpeed = soc.Speed10G
 	}
 	return fabric.ResolveCopperLink(fabric.CopperConfig{
 		PowerDown:        (phycr|bmcr|pma)&fabric.BMCRPowerDown != 0 || sdsPowerDown,
@@ -493,7 +479,7 @@ func (a *ASIC) resolveCopperConfig(port uint8) fabric.LinkResult {
 		GBCR:             gbcr,
 		MGAdv:            mgAdv,
 		MaxSpeed:         maxSpeed,
-		DefaultSpeed:     Speed2500M,
+		DefaultSpeed:     soc.Speed2500M,
 		PeerSpeed:        a.portPeerSpeed[port],
 	})
 }

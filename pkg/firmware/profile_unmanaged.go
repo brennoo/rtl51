@@ -1,10 +1,6 @@
 package firmware
 
-import (
-	"fmt"
-
-	"github.com/brennoo/rtl51/pkg/chip"
-)
+import "github.com/brennoo/rtl51/pkg/chip"
 
 type unmanagedProfile struct{}
 
@@ -27,11 +23,7 @@ func (unmanagedProfile) Match(data []byte, kind ContainerKind, hdr *RuntimeHeade
 func (unmanagedProfile) PopulateInfo(data []byte, info *ImageInfo) {
 	info.Kind = ImageKindFullUnmanaged
 	info.ChipFamily = chip.FamilyRTL837x
-	otpAlgo, err := detectOTPAlgo(data, info.Container, info.Header)
-	if err != nil {
-		info.Warnings = append(info.Warnings, fmt.Sprintf("OTP algorithm detection skipped: %v", err))
-	}
-	info.OTPAlgo = otpAlgo
+	populateOTP(data, info)
 	info.ExpectedChipID = detectRTL837xChipID(data)
 	info.SerialBaud = 9600
 	info.IP = detectRTL837xDefaultIP(data)

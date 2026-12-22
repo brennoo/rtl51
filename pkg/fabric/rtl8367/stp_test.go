@@ -3,7 +3,6 @@ package rtl8367
 import (
 	"testing"
 
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
@@ -74,7 +73,7 @@ func TestSTPStatesAndBPDUBypass(t *testing.T) {
 
 	// Disabled & Blocking drop traffic without learning, while trapping BPDUs and dropping LACP.
 	lacp := makeEthFrame([6]byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x02}, macB, 0x8809)
-	a.WriteReg16(RegRMACtrl00+0x02, uint16(fabric.RMATrap)<<regmap.RTL8367RMAOpShift)
+	a.WriteReg16(RegRMACtrl00+0x02, uint16(fabric.RMATrap)<<RMAOpShift)
 	for _, st := range []fabric.STPState{fabric.STPDisabled, fabric.STPBlocking} {
 		a.SetSTPState(1, st)
 		if out := sw.Ingress(1, makeEthFrame(bcastMAC, macB, 0x0806)); len(out) != 0 {
@@ -148,59 +147,59 @@ func TestRMAActionsAndLeakyKeepFlags(t *testing.T) {
 	lldp := makeEthFrame([6]byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x0E}, macA, 0x88CC)
 
 	// Trap (op=1 at bits [8:7]) sends only to CPU.
-	a.WriteReg16(RegRMACtrl00+0x02, uint16(fabric.RMATrap)<<regmap.RTL8367RMAOpShift)
+	a.WriteReg16(RegRMACtrl00+0x02, uint16(fabric.RMATrap)<<RMAOpShift)
 	if got := egressPortMask(sw.Ingress(0, lacp)); got != 1<<a.cpuPort {
 		t.Fatalf("LACP RMATrap egress = %#x, want CPU", got)
 	}
 
 	// Drop (op=2 at bits [8:7]) drops cleanly.
-	a.WriteReg16(RegRMACtrlCDP, uint16(fabric.RMADrop)<<regmap.RTL8367RMAOpShift)
+	a.WriteReg16(RegRMACtrlCDP, uint16(fabric.RMADrop)<<RMAOpShift)
 	if out := sw.Ingress(0, cdp); len(out) != 0 {
 		t.Fatalf("CDP RMADrop egress = %+v, want nil", out)
 	}
 
 	// Forward (op=0) floods front ports AND copies to CPU.
-	a.WriteReg16(RegRMACtrlCSSTP, uint16(fabric.RMAForward)<<regmap.RTL8367RMAOpShift)
+	a.WriteReg16(RegRMACtrlCSSTP, uint16(fabric.RMAForward)<<RMAOpShift)
 	if got := egressPortMask(sw.Ingress(0, csstp)); got != (1<<a.cpuPort)|(1<<1)|(1<<2) {
 		t.Fatalf("CSSTP RMAForward egress = %#x, want CPU+1+2", got)
 	}
 
 	// ForwardNoCPU (op=3) floods front ports WITHOUT CPU copy.
-	a.WriteReg16(RegRMACtrlCSSTP, uint16(fabric.RMAForwardNoCPU)<<regmap.RTL8367RMAOpShift)
+	a.WriteReg16(RegRMACtrlCSSTP, uint16(fabric.RMAForwardNoCPU)<<RMAOpShift)
 	if got := egressPortMask(sw.Ingress(0, csstp)); got != (1<<1)|(1<<2) {
 		t.Fatalf("CSSTP RMAForwardNoCPU egress = %#x, want 1+2 only", got)
 	}
 
 	// LLDP dedicated register vs 0x080E fallback toggled by RegRMALLDPEn bit 0.
-	a.WriteReg16(RegRMACtrl00+0x0E, uint16(fabric.RMADrop)<<regmap.RTL8367RMAOpShift)
-	a.WriteReg16(RegRMACtrlLLDP, uint16(fabric.RMATrap)<<regmap.RTL8367RMAOpShift)
+	a.WriteReg16(RegRMACtrl00+0x0E, uint16(fabric.RMADrop)<<RMAOpShift)
+	a.WriteReg16(RegRMACtrlLLDP, uint16(fabric.RMATrap)<<RMAOpShift)
 	if out := sw.Ingress(0, lldp); len(out) != 0 {
 		t.Fatalf("LLDP with LLDP_EN=0 should use 0x080E (drop), got %+v", out)
 	}
-	a.WriteReg16(RegRMALLDPEn, regmap.RTL8367RMALLDPEnBit)
+	a.WriteReg16(RegRMALLDPEn, RMALLDPEnBit)
 	if got := egressPortMask(sw.Ingress(0, lldp)); got != 1<<a.cpuPort {
 		t.Fatalf("LLDP with LLDP_EN=1 should use 0x0832 (trap), got %#x", got)
 	}
 
 	// portiso_leaky, vlan_leaky, and keep_format.
-	a.WriteReg16(RegVLANCtrl, regmap.RTL8367VLANCtrlEnableBit)
+	a.WriteReg16(RegVLANCtrl, VLANCtrlEnableBit)
 	a.WriteReg16(RegVLANIngress, 1<<0)
 	setCVLANViaRegBus(a, 1, (1<<0)|(1<<1), (1<<0)|(1<<1), 0, false) // port 2 not in VLAN 1; port 0..1 untag
 	a.WriteReg16(RegPortIsolationBase+0, (1<<0)|(1<<a.cpuPort))     // port 0 isolated from front ports
 
 	// Tagged RMA frame arriving on port 0: without leaky bits, isolation/VLAN restrict to CPU only.
 	taggedRMA := makeTaggedEthFrame([6]byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x03}, macA, 1, 0x8808)
-	a.WriteReg16(RegRMACtrl00+0x03, uint16(fabric.RMAForwardNoCPU)<<regmap.RTL8367RMAOpShift)
+	a.WriteReg16(RegRMACtrl00+0x03, uint16(fabric.RMAForwardNoCPU)<<RMAOpShift)
 	if out := sw.Ingress(0, taggedRMA); len(out) != 0 {
 		t.Fatalf("non-leaky RMAForwardNoCPU under isolation/VLAN should drop, got %+v", out)
 	}
 
 	// Enable portiso_leaky + vlan_leaky + keep_format: reaches ports 1+2 and preserves 802.1Q tag on untag port 1.
 	a.WriteReg16(RegRMACtrl00+0x03,
-		(uint16(fabric.RMAForwardNoCPU)<<regmap.RTL8367RMAOpShift)|
-			regmap.RTL8367RMAPortIsoLeakyBit|
-			regmap.RTL8367RMAVLANLeakyBit|
-			regmap.RTL8367RMAKeepFormatBit)
+		(uint16(fabric.RMAForwardNoCPU)<<RMAOpShift)|
+			RMAPortIsoLeakyBit|
+			RMAVLANLeakyBit|
+			RMAKeepFormatBit)
 	out := sw.Ingress(0, taggedRMA)
 	if got := egressPortMask(out); got != (1<<1)|(1<<2) {
 		t.Fatalf("leaky RMAForwardNoCPU egress = %#x, want 1+2", got)

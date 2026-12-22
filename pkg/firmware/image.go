@@ -147,7 +147,7 @@ func Inspect(data []byte, path string) (ImageInfo, error) {
 	}
 
 	prof.PopulateInfo(data, &info)
-	if info.Container == ContainerUpdate || info.Kind == ImageKindUpdate {
+	if info.Container == ContainerUpdate {
 		var updateErr error
 		if info.SignCheck != nil {
 			updateErr = info.SignCheck.updateLayoutErr
@@ -182,38 +182,36 @@ func isValidUnicastMAC(mac []byte) bool {
 
 // UpdateChecksum recalculates and updates the RuntimeHeader checksums on a cloned byte slice.
 // It never mutates the input slice in place.
-func UpdateChecksum(data []byte) ([]byte, RuntimeHeader, error) {
-	out := bytes.Clone(data)
-	info, err := Inspect(out, "")
+func sealRuntimeHeader(data []byte, container ContainerKind, hdr RuntimeHeader) (RuntimeHeader, [HeaderLength]byte, error) {
+	payloadSum, err := CalcPayloadSum(data, container, hdr.Length)
 	if err != nil {
-		return nil, RuntimeHeader{}, err
-	}
-	if info.Header == nil {
-		return nil, RuntimeHeader{}, errors.New("image does not contain a runtime header")
-	}
-	h, err := updateChecksumInPlace(out, info.Container, *info.Header)
-	if err != nil {
-		return nil, RuntimeHeader{}, err
-	}
-	return out, h, nil
-}
-
-func updateChecksumInPlace(out []byte, container ContainerKind, hdr RuntimeHeader) (RuntimeHeader, error) {
-	payloadSum, err := CalcPayloadSum(out, container, hdr.Length)
-	if err != nil {
-		return RuntimeHeader{}, err
+		return RuntimeHeader{}, [HeaderLength]byte{}, err
 	}
 	hdr.PayloadSum = payloadSum
 	hdr.HeaderSum = hdr.CalcHeaderSum()
-	enc := hdr.Encode()
+	return hdr, hdr.Encode(), nil
+}
 
+func UpdateChecksum(data []byte) ([]byte, RuntimeHeader, error) {
+	out := bytes.Clone(data)
+	container, hdr, err := resolveContainer(out)
+	if err != nil {
+		return nil, RuntimeHeader{}, err
+	}
+	if hdr == nil {
+		return nil, RuntimeHeader{}, errors.New("image does not contain a runtime header")
+	}
+	sealed, enc, err := sealRuntimeHeader(out, container, *hdr)
+	if err != nil {
+		return nil, RuntimeHeader{}, err
+	}
 	if container == ContainerUpdate {
 		copy(out[:HeaderLength], enc[:])
 		copy(out[UpdatePayloadBlock3Offset:UpdatePayloadBlock3Offset+HeaderLength], enc[:])
 	} else {
 		copy(out[FullPayloadBlock3Offset:FullPayloadBlock3Offset+HeaderLength], enc[:])
 	}
-	return hdr, nil
+	return out, sealed, nil
 }
 
 // ExpandUpdateToFull converts a standalone Runtime Update image into a bootable 2 MB Full Flash layout
@@ -261,7 +259,7 @@ func OverrideMAC(rawImage []byte, info ImageInfo, mac net.HardwareAddr) ([]byte,
 
 	var img []byte
 	var macOffset int
-	if info.Container == ContainerUpdate || info.Kind == ImageKindUpdate {
+	if info.Container == ContainerUpdate {
 		var expandedInfo ImageInfo
 		var err error
 		img, expandedInfo, err = ExpandUpdateToFull(rawImage)

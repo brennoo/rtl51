@@ -1,145 +1,179 @@
 package rtl837x
 
 import (
-	"bytes"
 	"fmt"
 	"sync/atomic"
 
 	"github.com/brennoo/rtl51/pkg/chip"
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
+	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
-// Switchcore / SDS / PHY SFR addresses (from rtl837x_sfr.h).
-const (
-	SFR_SDS_REG     = soc.SFR_SDS_REG
-	SFR_SDS_PAGE    = soc.SFR_SDS_PAGE
-	SFR_EXEC_GO     = soc.SFR_EXEC_GO
-	SFR_EXEC_STATUS = soc.SFR_EXEC_STATUS
-	SFR_REG_ADDRH   = soc.SFR_REG_ADDRH
-	SFR_REG_ADDRL   = soc.SFR_REG_ADDRL
-	SFR_DATA_24     = soc.SFR_DATA_24
-	SFR_DATA_16     = soc.SFR_DATA_16
-	SFR_DATA_8      = soc.SFR_DATA_8
-	SFR_DATA_0      = soc.SFR_DATA_0
-	SFR_SMI_REG_H   = soc.SFR_SMI_REG_H
-	SFR_SMI_REG_L   = soc.SFR_SMI_REG_L
-	SFR_SMI_DEV     = soc.SFR_SMI_DEV
-	SFR_SMI_PHYMASK = soc.SFR_SMI_PHYMASK
-)
-
-// SFR_EXEC_GO command values.
-const (
-	ExecReadReg  = soc.ExecReadReg
-	ExecWriteReg = soc.ExecWriteReg
-	ExecReadSDS  = soc.ExecReadSDS
-	ExecWriteSDS = soc.ExecWriteSDS
-	ExecReadSMI  = soc.ExecReadSMI
-	ExecWriteSMI = soc.ExecWriteSMI
-)
-
 // Key RTL8372/RTL8373 Switchcore register addresses (from rtl8373_reg_definition.h & rtl837x_regs.h).
 const (
-	RegModelNameInfo   = regmap.RTL837xModelNameInfo
-	RegChipInfo        = regmap.RTL837xChipInfo
-	RegChipUUID        = regmap.RTL837xChipUUID
-	RegChipLotNo       = regmap.RTL837xChipLotNo
-	RegReset           = regmap.RTL837xReset
-	RegGPIOIn0         = regmap.RTL837xGPIOIn0
-	RegGPIOIn1         = regmap.RTL837xGPIOIn1
-	RegTMResult        = regmap.RTL837xTMResult
-	RegSDSIndacsCmd    = regmap.RTL837xSDSIndacsCmd
-	RegSDSIndacsRD     = regmap.RTL837xSDSIndacsRD
-	RegSDSIndacsWD     = regmap.RTL837xSDSIndacsWD
-	RegI2CCtrl         = regmap.RTL837xI2CCtrl
-	RegI2CRegAddr      = regmap.RTL837xI2CRegAddr
-	RegI2CData         = regmap.RTL837xI2CData
-	RegSecCounter      = regmap.RTL837xSecCounter
-	RegStatReset       = regmap.RTL837xStatReset     // bit 0: RST_GLB_MIB [SDK]
-	RegStatPortReset   = regmap.RTL837xStatPortReset // bit 4: RST_PORT_FLAG, bits 3:0: port [SDK]
-	RegStatGet         = regmap.RTL837xStatGet       // bits 10:5: MIB_ID, bits 4:1: PORT_ID, bit 0: ACC_CMD [SDK]
-	RegStatVHigh       = regmap.RTL837xStatVHigh
-	RegStatVLow        = regmap.RTL837xStatVLow
-	RegRLDPTXPortMask  = regmap.RTL837xRLDPTXPortMask  // bits 9:0: RLDP_TX_PMSK
-	RegRandNum0        = regmap.RTL837xRandNum0        // hardware RNG output low word (triggered by RegRLDPCtrl bit 3) [RP]
-	RegRandNum1        = regmap.RTL837xRandNum1        // hardware RNG output high word [RP]
-	RegMACL2PortMaxLen = regmap.RTL837xMACL2PortMaxLen // + (port << 8), bits 13:0 FE / 27:14 Giga / bit 28 TAG_INC [SDK]
-	RegL2LearnCnt      = regmap.RTL837xL2LearnCnt
-	RegL2PortLearnCnt  = regmap.RTL837xL2PortLearnCnt // + 4*port
-	RegL2FlushCtrl     = regmap.RTL837xL2FlushCtrl
-	RegL2FlushMode     = regmap.RTL837xL2FlushMode
-	RegL2FlushXID      = regmap.RTL837xL2FlushXID
-	RegTblCtrl         = regmap.RTL837xTblCtrl
-	RegTblData0        = regmap.RTL837xTblData0
-	RegTblDataInA      = regmap.RTL837xTblDataInA
-	RegTblDataInB      = regmap.RTL837xTblDataInB
-	RegTblDataInC      = regmap.RTL837xTblDataInC
-	RegL2DataOutA      = regmap.RTL837xL2DataOutA
-	RegL2DataOutB      = regmap.RTL837xL2DataOutB
-	RegL2DataOutC      = regmap.RTL837xL2DataOutC
-	RegIntrLinkSts     = regmap.RTL837xIntrLinkSts     // bits 9:0: W1C per-port link-change pending status
-	RegIntrLinkMask    = regmap.RTL837xIntrLinkMask    // bits 9:0: per-port link-change interrupt enable mask
-	RegIntrGlbCtrl     = regmap.RTL837xIntrGlbCtrl     // bit 1 (0x02): global link-change EX0 enable
-	RegIntrMiscCtrl    = regmap.RTL837xIntrMiscCtrl    // misc switchcore interrupt control (init clears/sets bits 20:19)
-	RegClkCtrl         = regmap.RTL837xClkCtrl         // bits 5:4: DW8051 clock selector (0=125MHz, 1=62.5MHz, 2=31.25MHz, 3=20.8MHz)
-	RegSMIPortMask     = regmap.RTL837xSMIPortMask     // bitmask of copper PHY ports polled over SMI [PROBE]
-	RegIGMPTrapCtrl    = regmap.RTL837xIGMPTrapCtrl    // bits 17:16 CPU_PMSK, bits 2:0 PRI
-	RegCPUTagTPIDCtrl  = regmap.RTL837xCPUTagTPIDCtrl  // 0x8899 TPID
-	RegCPUTagAwareCtrl = regmap.RTL837xCPUTagAwareCtrl // bits 9:0 CPU tag-aware port mask
-	RegCPUTagCtrl      = regmap.RTL837xCPUTagCtrl      // bits 1:0 INT/EXT_CPUTAG_EN, bits 11:8 INSERTMOD
-	RegExtCPUCtrl      = regmap.RTL837xExtCPUCtrl      // bits 3:0 trap target port (0xF = drop)
-	RegVLANPortEgrTag  = regmap.RTL837xVLANPortEgrTag  // 2 bits/port egress tag mode [SDK]
-	RegLinksSts        = regmap.RTL837xLinksSts        // bits 9:0 LINK_STS, bits 25:16 MAC_LINK_STS [SDK]
-	RegLinks           = regmap.RTL837xLinks           // speed nibble per port (ports 0..7)
-	RegLinks89         = regmap.RTL837xLinks89         // speed nibble per port (ports 8..9)
-	RegLinksDuplex     = regmap.RTL837xLinksDuplex     // bit p: full duplex [assumed]; LACP only runs on set ports [PROBE]
-	RegLinksPause      = regmap.RTL837xLinksPause      // bits 9:0 TX pause status [SILICON]
-	RegLinksRXPause    = regmap.RTL837xLinksRXPause    // bits 9:0 RX pause status [SILICON]
-	RegNICBuffSizeCtrl = regmap.RTL837xNICBuffSizeCtrl // bits 10:0 TXSTOP_ADDR (inclusive last 8B TX slot)
-	RegNICRXBuffCtrl   = regmap.RTL837xNICRXBuffCtrl   // bits 10:0 RXSTOP_ADDR (inclusive last 8B RX slot)
-	RegNICRXCmd        = regmap.RTL837xNICRXCmd
-	RegNICTXCmd        = regmap.RTL837xNICTXCmd
-	RegNICIntSts       = regmap.RTL837xNICIntSts // bit 1: RXIS (write-1-to-clear) [RP]
-	RegNICIntMsk       = regmap.RTL837xNICIntMsk // bit 1: RXIE [RP]
-	RegNICRXCtrl       = regmap.RTL837xNICRXCtrl // NIC RX enable and packet filter controls
-	RegNICTXCtrl       = regmap.RTL837xNICTXCtrl // NIC TX enable and loopback controls
-	RegNICRXBuffData   = regmap.RTL837xNICRXBuffData
-	RegCPURXCurrPkt    = regmap.RTL837xCPURXCurrPkt
-	RegNICTXBuffAvail  = regmap.RTL837xNICTXBuffAvail
-	RegNICTXCurrPkt    = regmap.RTL837xNICTXCurrPkt
-	RegCPUTXCurrPkt    = regmap.RTL837xCPUTXCurrPkt
-	RegSDSModeSel      = regmap.RTL837xSDSModeSel // bits 4:0 SDS 0 mode, bits 9:5 SDS 1 mode [PROBE]
-	RegBondInfo        = regmap.RTL837xBondInfo
+	RegModelNameInfo   uint16 = 0x0004
+	RegChipInfo        uint16 = 0x000C
+	RegChipUUID        uint16 = 0x0010
+	RegChipLotNo       uint16 = 0x0014
+	RegReset           uint16 = 0x0024
+	RegGPIOIn0         uint16 = 0x0044
+	RegGPIOIn1         uint16 = 0x0048
+	RegTMResult        uint16 = 0x0340
+	RegSDSIndacsCmd    uint16 = 0x03F8
+	RegSDSIndacsRD     uint16 = 0x03FC
+	RegSDSIndacsWD     uint16 = 0x0400
+	RegI2CCtrl         uint16 = 0x0418
+	RegI2CRegAddr      uint16 = 0x0420
+	RegI2CData         uint16 = 0x0424
+	RegSecCounter      uint16 = 0x06F4
+	RegStatReset       uint16 = 0x0F48 // bit 0: RST_GLB_MIB [SDK]
+	RegStatPortReset   uint16 = 0x0F4C // bit 4: RST_PORT_FLAG, bits 3:0: port [SDK]
+	RegStatGet         uint16 = 0x0F60 // bits 10:5: MIB_ID, bits 4:1: PORT_ID, bit 0: ACC_CMD [SDK]
+	RegStatVHigh       uint16 = 0x0F64
+	RegStatVLow        uint16 = 0x0F68
+	RegRLDPTXPortMask  uint16 = 0x1078 // bits 9:0: RLDP_TX_PMSK
+	RegRandNum0        uint16 = 0x107C // hardware RNG output low word (triggered by RegRLDPCtrl bit 3) [RP]
+	RegRandNum1        uint16 = 0x1080 // hardware RNG output high word [RP]
+	RegMACL2PortMaxLen uint16 = 0x1250 // + (port << 8), bits 13:0 FE / 27:14 Giga / bit 28 TAG_INC [SDK]
+	RegL2LearnCnt      uint16 = 0x537C
+	RegL2PortLearnCnt  uint16 = 0x53AC // + 4*port
+	RegL2FlushCtrl     uint16 = 0x53D4
+	RegL2FlushMode     uint16 = 0x53DC
+	RegL2FlushXID      uint16 = 0x53E0
+	RegTblCtrl         uint16 = 0x5CAC
+	RegTblData0        uint16 = 0x5CB0
+	RegTblDataInA      uint16 = 0x5CB8
+	RegTblDataInB      uint16 = 0x5CBC
+	RegTblDataInC      uint16 = 0x5CC0
+	RegL2DataOutA      uint16 = 0x5CCC
+	RegL2DataOutB      uint16 = 0x5CD0
+	RegL2DataOutC      uint16 = 0x5CD4
+	RegIntrLinkSts     uint16 = 0x5F30 // bits 9:0: W1C per-port link-change pending status
+	RegIntrLinkMask    uint16 = 0x5F34 // bits 9:0: per-port link-change interrupt enable mask
+	RegIntrGlbCtrl     uint16 = 0x5F84 // bit 1 (0x02): global link-change EX0 enable
+	RegIntrMiscCtrl    uint16 = 0x5FD4 // misc switchcore interrupt control (init clears/sets bits 20:19)
+	RegClkCtrl         uint16 = 0x6040 // bits 5:4: DW8051 clock selector (0=125MHz, 1=62.5MHz, 2=31.25MHz, 3=20.8MHz)
+	RegSMIPortMask     uint16 = 0x6334 // bitmask of copper PHY ports polled over SMI [PROBE]
+	RegIGMPTrapCtrl    uint16 = 0x50BC // bits 17:16 CPU_PMSK, bits 2:0 PRI
+	RegCPUTagTPIDCtrl  uint16 = 0x6038 // 0x8899 TPID
+	RegCPUTagAwareCtrl uint16 = 0x603C // bits 9:0 CPU tag-aware port mask
+	RegCPUTagCtrl      uint16 = 0x6720 // bits 1:0 INT/EXT_CPUTAG_EN, bits 11:8 INSERTMOD
+	RegExtCPUCtrl      uint16 = 0x6724 // bits 3:0 trap target port (0xF = drop)
+	RegVLANPortEgrTag  uint16 = 0x6738 // 2 bits/port egress tag mode [SDK]
+	RegLinksSts        uint16 = 0x63E8 // bits 9:0 LINK_STS, bits 25:16 MAC_LINK_STS [SDK]
+	RegLinks           uint16 = 0x63F0 // speed nibble per port (ports 0..7)
+	RegLinks89         uint16 = 0x63F4 // speed nibble per port (ports 8..9)
+	RegLinksDuplex     uint16 = 0x63F8 // bit p: full duplex [assumed]; LACP only runs on set ports [PROBE]
+	RegLinksPause      uint16 = 0x63FC // bits 9:0 TX pause status [SILICON]
+	RegLinksRXPause    uint16 = 0x6400 // bits 9:0 RX pause status [SILICON]
+	RegNICBuffSizeCtrl uint16 = 0x7844 // bits 10:0 TXSTOP_ADDR (inclusive last 8B TX slot)
+	RegNICRXBuffCtrl   uint16 = 0x7848 // bits 10:0 RXSTOP_ADDR (inclusive last 8B RX slot)
+	RegNICRXCmd        uint16 = 0x784C
+	RegNICTXCmd        uint16 = 0x7850
+	RegNICIntSts       uint16 = 0x7854 // bit 1: RXIS (write-1-to-clear) [RP]
+	RegNICIntMsk       uint16 = 0x7858 // bit 1: RXIE [RP]
+	RegNICRXCtrl       uint16 = 0x785C // NIC RX enable and packet filter controls
+	RegNICTXCtrl       uint16 = 0x7860 // NIC TX enable and loopback controls
+	RegNICRXBuffData   uint16 = 0x7874
+	RegCPURXCurrPkt    uint16 = 0x787C
+	RegNICTXBuffAvail  uint16 = 0x7880
+	RegNICTXCurrPkt    uint16 = 0x7884
+	RegCPUTXCurrPkt    uint16 = 0x7890
+	RegSDSModeSel      uint16 = 0x7B20 // bits 4:0 SDS 0 mode, bits 9:5 SDS 1 mode [PROBE]
+	RegBondInfo        uint16 = 0x7F60
 )
 
-// RegNICIntSts / RegNICIntMsk interrupt bits [RP].
+// RTL837x NIC interrupt, software reset, chip info, clock control, CPU tag, VLAN, and L2 register bits.
 const (
-	NICIntRXIS = regmap.RTL837xNICIntRXIS
-	NICIntRXIE = regmap.RTL837xNICIntRXIE
-)
+	NICIntRXIS       uint32 = 1 << 1
+	NICIntRXIE       uint32 = 1 << 1
+	ResetChipBit     uint32 = 1 << 0 // bit 0: full chip / SoC soft reset (SW_CHIP_RST / RESET_SOC_BIT)
+	ResetNICBit      uint32 = 1 << 2 // bit 2: CPU NIC DMA ring reset (SW_NIC_RST / RESET_NIC_BIT)
+	Reset8051Bit     uint32 = 1 << 4 // bit 4: DW8051 halt until chip reset or power-cycle [SILICON]
+	ResetSwitchBit   uint32 = 1 << 5 // bit 5: full switchcore + DW8051 reboot through bootloader [SILICON]
+	ResetDefault     uint32 = 0x00000F80
+	ResetTriggerMask uint32 = ResetChipBit | ResetNICBit | Reset8051Bit | ResetSwitchBit
 
-// RegReset (0x0024) reset defaults and self-clearing software reset trigger bits [SDK/SILICON].
-const (
-	ResetDefault   = regmap.RTL837xResetDefault
-	ResetChipBit   = regmap.RTL837xResetChipBit   // bit 0: full chip / SoC soft reset (SW_CHIP_RST / RESET_SOC_BIT)
-	ResetNICBit    = regmap.RTL837xResetNICBit    // bit 2: CPU NIC DMA ring reset (SW_NIC_RST / RESET_NIC_BIT)
-	Reset8051Bit   = regmap.RTL837xReset8051Bit   // bit 4: DW8051 halt until chip reset or power-cycle [SILICON]
-	ResetSwitchBit = regmap.RTL837xResetSwitchBit // bit 5: full switchcore + DW8051 reboot through bootloader [SILICON]
-	ClkCtrlDefault = regmap.RTL837xClkCtrlDefault
-	IntrGlbLinkBit = regmap.RTL837xIntrGlbLinkBit
-)
+	// CHIP_INFO (0x000C) unlock constants [SILICON/SDK]
+	ChipInfoDefault     uint32 = 0x00200000
+	ChipInfoEnableShift        = 16
+	ChipInfoEnableMask  uint32 = 0x000F0000
+	ChipInfoUnlockKey   uint32 = 0x0A
+	ChipInfoUnlocked    uint32 = 0x202A6818
+	ClkCtrlDefault      uint32 = 0x00001101
+	ClkCtrlSelShift            = 4
+	ClkCtrlSelMask      uint32 = 0x3
+	IntrGlbLinkBit      uint32 = 1 << 1
+	IntrLinkPortMsk     uint32 = 0x03FF
 
-// RegVLANPortEgrTag (0x6738) 2-bit per-port CVLAN egress tag modes [SDK].
-const (
-	EgressTagKeepFormat     = regmap.RTL837xVLANPortEgrTagKeepFormat
-	EgressTagPriority       = regmap.RTL837xVLANPortEgrTagPriority
-	EgressTagRealKeepFormat = regmap.RTL837xVLANPortEgrTagRealKeep
+	// IGMP_TRAP_CTRL (0x50BC)
+	IGMPTrapIntCPUBit uint32 = 1 << 16
+	IGMPTrapExtCPUBit uint32 = 1 << 17
+	IGMPTrapDefault   uint32 = 0x00020007
+
+	// CPU tag registers (0x6038, 0x603C, 0x6720, 0x6724)
+	CPUTagTPIDDefault    uint32 = 0x00008899
+	CPUTagIntEnBit       uint32 = 1 << 0
+	CPUTagExtEnBit       uint32 = 1 << 1
+	CPUTagIntInsertShift        = 8
+	CPUTagExtInsertShift        = 10
+	CPUTagInsertMask     uint32 = 0x3
+	CPUTagInsertAll      uint32 = 0
+	CPUTagInsertTrap     uint32 = 1
+	CPUTagCtrlDefault    uint32 = 0x00000500
+	ExtCPUPortMask       uint32 = 0x0F
+	ExtCPUDefault        uint32 = 0x0000000F
+
+	// NIC ring bounds and control registers (0x7844, 0x7848, 0x785C, 0x7860)
+	NICRingStopMask    uint32 = 0x7FF
+	NICRXStopDefault   uint32 = 0x04FF
+	NICTXStopDefault   uint32 = 0x07FE
+	NICSoftResetTXSlot uint32 = 0x0400 // live Horaco SW_NIC_RST (0x0024=0x0F84) resets 0x7884/0x7890 to 0x0400 until a 0x7848 write re-latches rxStop+1
+	NICRXCtrlEnBit     uint32 = 1 << 0
+	// Bit 1 (RMCRC): strip FCS on RX; no-op on FCS-less emulated wire frames (kept for 0x0000201E reset fidelity).
+	// Bit 2 (CRCErr): accept bad-FCS frames; no-op on FCS-less emulated wire frames (kept for register fidelity).
+	NICRXCtrlL3ErrBit uint32 = 1 << 3
+	NICRXCtrlL4ErrBit uint32 = 1 << 4
+	NICRXCtrlPPSShift        = 8
+	NICRXCtrlPPSMask  uint32 = 0x3
+	NICRXCtrlMCBit    uint32 = 1 << 10
+	NICRXCtrlBCBit    uint32 = 1 << 11
+	NICRXCtrlARPBit   uint32 = 1 << 12
+	NICRXCtrlAllBit   uint32 = 1 << 13
+	NICRXCtrlMTUShift        = 16
+	NICRXCtrlMTUMask  uint32 = 0x3
+	// Bit 18 (Pad): 64B zero padding control; Horaco silicon runs RXPAD=0 (no-op vs standard 60/68B min frame length).
+	NICRXCtrlDefault     uint32 = 0x0000201E
+	NICTXCtrlEnBit       uint32 = 1 << 0
+	NICTXCtrlLoopbackBit uint32 = 1 << 1
+
+	// RLDP, max frame length, VLAN, MSTP, L2, and LUT table control bits
+	RLDPTXPortMaskDefault      uint32 = 0x03FF
+	MACL2PortMaxLenMask        uint32 = 0x3FFF
+	MACL2PortMaxLenGigaShift          = 14
+	MACL2PortMaxLenTagIncBit   uint32 = 1 << 28
+	MACL2PortMaxLenDefault     uint32 = 0x0FFFFFFF
+	VLANCtrlVID0TypeBit        uint32 = 1 << 0
+	VLANPortEgrTagModeMask     uint32 = 0x3
+	VLANPortEgrTagDefault      uint32 = 0x000FFFFF
+	MSTPInstanceCount                 = 16
+	L2CtrlLinkDownAgeoutDisBit uint32 = 1 << 4
+	L2LimitActMask             uint32 = 0x3
+	L2LimitActForward          uint32 = 0
+	L2LimitActDrop             uint32 = 1
+	L2LimitActTrap             uint32 = 2
+	L2LimitActDefault          uint32 = L2LimitActDrop
+	VLANTableIVLBit            uint32 = 1 << 25
+	L2Word1IVLBit              uint32 = 1 << 29
+	TblData0EntryClrBit        uint32 = 1 << 18
+	TblData0PortNumShift              = 19
+	TblData0PortNumMask        uint32 = 0x0F
 )
 
 // SystemClockHzFromClkCtrl decodes the DW8051 clock frequency in Hz from RegClkCtrl (0x6040[5:4]).
 func SystemClockHzFromClkCtrl(reg6040 uint32) uint64 {
-	switch (reg6040 >> regmap.RTL837xClkCtrlSelShift) & regmap.RTL837xClkCtrlSelMask {
+	switch (reg6040 >> ClkCtrlSelShift) & ClkCtrlSelMask {
 	case 0:
 		return 125_000_000
 	case 1:
@@ -210,7 +244,7 @@ type ASIC struct {
 	rngState     uint32 // deterministic xorshift32 backing RegRandNum0/1
 
 	portAttached      [numChipPorts]bool
-	portPeerSpeed     [numChipPorts]PortSpeed
+	portPeerSpeed     [numChipPorts]soc.PortSpeed
 	portAdminDisabled uint16 // bit p set when front chip port p is administratively disabled
 
 	cpu             *mcs51.CPU
@@ -305,7 +339,7 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegModelNameInfo] = a.chipID
 	a.Regs[RegClkCtrl] = ClkCtrlDefault
 	a.cyclesPerSecond.Store(CyclesPerSecondFromClkCtrl(ClkCtrlDefault))
-	a.Regs[RegChipInfo] = regmap.RTL837xChipInfoDefault
+	a.Regs[RegChipInfo] = ChipInfoDefault
 	a.Regs[RegReset] = ResetDefault
 	// Board-dependent / synthetic defaults (Horaco silicon: 0x0010=0x61B81615, 0x0014=0x53315054 "S1PT",
 	// 0x107C/0x1080 = live PRNG).
@@ -327,7 +361,7 @@ func (a *ASIC) initDefaults() {
 	// 0x5310..0x534C=0xFFFFF, 0x536C=0x3FF, 0x50C0..0x50E4=0x3FF/0x3F8, 0x1078=0x3FF, 0x6738=0xFFFFF pre-OEM):
 	// unprobed cold-reset flood masks 0x5360..0x5368/0x5370 default to chip ports (OEM clears CPU bit to 0x1F8).
 	ports := uint32(ChipPortMask(a.chipID))
-	a.Regs[RegL2PortLimitAct] = regmap.RTL837xL2LimitActDefault
+	a.Regs[RegL2PortLimitAct] = L2LimitActDefault
 	var mstpDefault uint32
 	for p := range uint16(CPUPort + 1) {
 		if ports>>p&1 == 0 {
@@ -335,19 +369,19 @@ func (a *ASIC) initDefaults() {
 		}
 		mstpDefault |= 3 << (2 * p)
 		a.Regs[RegL2PortLearnLimit+4*p] = 0x1040
-		a.Regs[RegMACL2PortMaxLen+(p<<8)] = regmap.RTL837xMACL2PortMaxLenDefault
+		a.Regs[RegMACL2PortMaxLen+(p<<8)] = MACL2PortMaxLenDefault
 		if p < CPUPort {
 			a.Regs[RegPortIsolation+4*p] = ports
 		}
 	}
-	for msti := range uint16(regmap.RTL837xMSTPInstanceCount) {
+	for msti := range uint16(MSTPInstanceCount) {
 		a.Regs[RegMSTPState+4*msti] = mstpDefault
 	}
 	for _, r := range []uint16{RegL2UnknUCFloodMsk, RegL2UnknMCFloodMsk, RegIPv4UnknMCFloodMsk, RegIPv6UnknMCFloodMsk, RegL2BCFloodMsk} {
 		a.Regs[r] = ports
 	}
-	a.Regs[RegRLDPTXPortMask] = regmap.RTL837xRLDPTXPortMaskDefault
-	a.Regs[RegVLANPortEgrTag] = regmap.RTL837xVLANPortEgrTagDefault
+	a.Regs[RegRLDPTXPortMask] = RLDPTXPortMaskDefault
+	a.Regs[RegVLANPortEgrTag] = VLANPortEgrTagDefault
 	// GPIO Inputs: all high (reset button not pressed, SFP MOD_DEF0 high; board-dependent on silicon).
 	a.Regs[RegGPIOIn0] = 0xFFFFFFFF
 	a.Regs[RegGPIOIn1] = 0xFFFFFFFF
@@ -364,11 +398,11 @@ func (a *ASIC) initDefaults() {
 	a.Regs[RegLinksRXPause] = cpuBit
 	// CPU tag & trap defaults: 0x6038=0x8899, 0x6724=0xF, 0x50BC=0x00020007 confirmed on Horaco silicon;
 	// 0x603C=0 and 0x6720=0x0500 bits [9:8] inferred cold-reset defaults before OEM init.
-	a.Regs[RegIGMPTrapCtrl] = regmap.RTL837xIGMPTrapDefault
-	a.Regs[RegCPUTagTPIDCtrl] = regmap.RTL837xCPUTagTPIDDefault
+	a.Regs[RegIGMPTrapCtrl] = IGMPTrapDefault
+	a.Regs[RegCPUTagTPIDCtrl] = CPUTagTPIDDefault
 	a.Regs[RegCPUTagAwareCtrl] = 0
-	a.Regs[RegCPUTagCtrl] = regmap.RTL837xCPUTagCtrlDefault
-	a.Regs[RegExtCPUCtrl] = regmap.RTL837xExtCPUDefault
+	a.Regs[RegCPUTagCtrl] = CPUTagCtrlDefault
+	a.Regs[RegExtCPUCtrl] = ExtCPUDefault
 	a.initNICDefaults()
 
 	// Pre-populate Clause 45 PHY registers for ports 0..9:
@@ -420,9 +454,9 @@ func (a *ASIC) initDefaults() {
 // post-loader Horaco silicon, explicitly written by stock bootloaders after SW_NIC_RST; `0x785C=0x0000201E`
 // and `0x7860=0` remain inferred pre-loader defaults vs post-loader `0x0400201B`/`0x1`).
 func (a *ASIC) initNICDefaults() {
-	a.Regs[RegNICBuffSizeCtrl] = regmap.RTL837xNICTXStopDefault
-	a.Regs[RegNICRXBuffCtrl] = regmap.RTL837xNICRXStopDefault
-	a.Regs[RegNICRXCtrl] = regmap.RTL837xNICRXCtrlDefault
+	a.Regs[RegNICBuffSizeCtrl] = NICTXStopDefault
+	a.Regs[RegNICRXBuffCtrl] = NICRXStopDefault
+	a.Regs[RegNICRXCtrl] = NICRXCtrlDefault
 	a.Regs[RegNICTXCtrl] = 0
 	a.Regs[RegNICIntSts] = 0
 	a.Regs[RegNICIntMsk] = 0
@@ -536,10 +570,11 @@ func (a *ASIC) writePHY(phyID, dev, reg uint32, val uint16) {
 
 // mibClass is the offset of a frame's counter within the unicast, multicast, broadcast triples.
 func mibClass(frame []byte) int {
+	da := [6]byte(frame[:6])
 	switch {
-	case frame[0]&1 == 0:
+	case !fabric.IsMulticastMAC(da):
 		return 0
-	case bytes.Equal(frame[:6], bcastDA):
+	case fabric.IsBroadcastMAC(da):
 		return 2
 	}
 	return 1
@@ -599,10 +634,10 @@ func (a *ASIC) ReadReg(reg uint16) uint32 {
 	if reg == RegChipInfo {
 		// Horaco RTL8372 silicon: 0x000C defaults to 0x00200000, echoes bits [19:16], and exposes
 		// RL_VID=2 (Rev C) + RL_ID=0x6818 (0x202A6818) only while bits [19:16] == 0xA.
-		if (a.Regs[RegChipInfo]&regmap.RTL837xChipInfoEnableMask)>>regmap.RTL837xChipInfoEnableShift == regmap.RTL837xChipInfoUnlockKey {
-			return regmap.RTL837xChipInfoUnlocked
+		if (a.Regs[RegChipInfo]&ChipInfoEnableMask)>>ChipInfoEnableShift == ChipInfoUnlockKey {
+			return ChipInfoUnlocked
 		}
-		return (a.Regs[RegChipInfo] & regmap.RTL837xChipInfoEnableMask) | regmap.RTL837xChipInfoDefault
+		return (a.Regs[RegChipInfo] & ChipInfoEnableMask) | ChipInfoDefault
 	}
 	return a.Regs[reg]
 }
@@ -627,7 +662,7 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 	switch reg {
 	case RegReset:
 		// Persist non-trigger bits (e.g. [11:7] = 0x0F80) and self-clear only software reset trigger bits.
-		a.Regs[RegReset] = val &^ regmap.RTL837xResetTriggerMask
+		a.Regs[RegReset] = val &^ ResetTriggerMask
 		if val&(ResetChipBit|ResetSwitchBit) != 0 {
 			if a.OnSoftReset != nil {
 				a.OnSoftReset()
@@ -839,7 +874,7 @@ func (a *ASIC) EX0Pending() bool {
 	if (a.Regs[RegIntrGlbCtrl] & IntrGlbLinkBit) == 0 {
 		return false
 	}
-	return (a.Regs[RegIntrLinkSts] & a.Regs[RegIntrLinkMask] & regmap.RTL837xIntrLinkPortMsk) != 0
+	return (a.Regs[RegIntrLinkSts] & a.Regs[RegIntrLinkMask] & IntrLinkPortMsk) != 0
 }
 
 // PumpEX0IRQ drives cpu's EX0 (TCON.1 / IE0) from EX0Pending and emits TraceIRQ events on transitions.

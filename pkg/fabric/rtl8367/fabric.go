@@ -17,7 +17,7 @@ type Fabric struct {
 }
 
 // New constructs an RTL8367 Fabric instance from cfg and cb.
-func New(cfg fabric.Config, cb fabric.Callbacks) (*Fabric, error) {
+func New(cfg fabric.Config, cb fabric.Callbacks) *Fabric {
 	asic := NewASIC(uint16(cfg.ChipID))
 	asic.SetTracer(cfg.Tracer)
 	asic.unsupported = cfg.Unsupported
@@ -42,12 +42,12 @@ func New(cfg fabric.Config, cb fabric.Callbacks) (*Fabric, error) {
 		ASIC:   asic,
 		NIC:    nic,
 		Switch: sw,
-	}, nil
+	}
 }
 
 // NewFabric is the fabric.Constructor entry point registered for chip.FamilyRTL8367.
 func NewFabric(cfg fabric.Config, cb fabric.Callbacks) (fabric.Fabric, error) {
-	return New(cfg, cb)
+	return New(cfg, cb), nil
 }
 
 // Topology returns the resolved RTL8367C / RTL8370B chip port geometry.

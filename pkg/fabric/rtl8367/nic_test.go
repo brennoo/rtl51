@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
@@ -60,8 +59,8 @@ func TestNIC16BitTXAndSlotAdvance(t *testing.T) {
 	eth2 := makeIPv4UDPFrame([6]byte{0x02, 0, 0, 0, 0, 1}, [6]byte{0x02, 0, 0, 0, 0, 2}, 24)
 	pkt2 := txPacket16(eth2, 0x00) // no offload, no CPU tag
 
-	const baseSlot = regmap.RTL8367NICRXStopDefault + 1 // cold-reset 0x0200
-	const baseOff = int(baseSlot) * 8                   // 0x1000
+	const baseSlot = NICRXStopDefault + 1 // cold-reset 0x0200
+	const baseOff = int(baseSlot) * 8     // 0x1000
 	pkt1Bytes := ((len(pkt1) + 7) / 8) * 8
 	pkt1Slots := pkt1Bytes / 8
 	pkt2RingOff := baseOff + pkt1Bytes
@@ -69,17 +68,17 @@ func TestNIC16BitTXAndSlotAdvance(t *testing.T) {
 	totalSlots := uint16((pkt1Bytes + pkt2Bytes) / 8)
 
 	var a asm8051
-	a.movDirectImm(SFR_NIC_DATA_H, 0x02)
-	a.movDirectImm(SFR_NIC_DATA_L, 0x00)
-	a.movDirectImm(SFR_NIC_RING_H, 0x80|byte(baseOff>>8))
-	a.movDirectImm(SFR_NIC_RING_L, byte(baseOff&0xFF))
-	a.movDirectImm(SFR_NIC_CTRL, byte(pkt1Bytes/8))
+	a.movDirectImm(soc.SFR_NIC_DATA_H, 0x02)
+	a.movDirectImm(soc.SFR_NIC_DATA_L, 0x00)
+	a.movDirectImm(soc.SFR_NIC_RING_H, 0x80|byte(baseOff>>8))
+	a.movDirectImm(soc.SFR_NIC_RING_L, byte(baseOff&0xFF))
+	a.movDirectImm(soc.SFR_NIC_CTRL, byte(pkt1Bytes/8))
 
-	a.movDirectImm(SFR_NIC_DATA_H, 0x03)
-	a.movDirectImm(SFR_NIC_DATA_L, 0x00)
-	a.movDirectImm(SFR_NIC_RING_H, 0x80|byte(pkt2RingOff>>8))
-	a.movDirectImm(SFR_NIC_RING_L, byte(pkt2RingOff))
-	a.movDirectImm(SFR_NIC_CTRL, byte(pkt2Bytes/8))
+	a.movDirectImm(soc.SFR_NIC_DATA_H, 0x03)
+	a.movDirectImm(soc.SFR_NIC_DATA_L, 0x00)
+	a.movDirectImm(soc.SFR_NIC_RING_H, 0x80|byte(pkt2RingOff>>8))
+	a.movDirectImm(soc.SFR_NIC_RING_L, byte(pkt2RingOff))
+	a.movDirectImm(soc.SFR_NIC_CTRL, byte(pkt2Bytes/8))
 
 	a.writeReg16(RegNICTXCMDR, 1)
 
@@ -189,11 +188,11 @@ func TestNIC16BitRXPaddingAndIRQ(t *testing.T) {
 	// Verify RX DMA via 8051 SFRs extracts the descriptor + tagged frame cleanly.
 	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
 	n.AttachSFRs(cpu)
-	cpu.SetRawSFR(SFR_NIC_DATA_H, 0x04)
-	cpu.SetRawSFR(SFR_NIC_DATA_L, 0x00)
-	cpu.SetRawSFR(SFR_NIC_RING_H, 0x00)
-	cpu.SetRawSFR(SFR_NIC_RING_L, 0x00)
-	cpu.WriteDirect(SFR_NIC_CTRL, 10) // 80 bytes
+	cpu.SetRawSFR(soc.SFR_NIC_DATA_H, 0x04)
+	cpu.SetRawSFR(soc.SFR_NIC_DATA_L, 0x00)
+	cpu.SetRawSFR(soc.SFR_NIC_RING_H, 0x00)
+	cpu.SetRawSFR(soc.SFR_NIC_RING_L, 0x00)
+	cpu.WriteDirect(soc.SFR_NIC_CTRL, 10) // 80 bytes
 	var rxSnap [80]byte
 	n.core.ReadRXDMA(0, rxSnap[:], 0, 80)
 	if !bytes.Equal(cpu.XDATA[0x0400:0x0400+80], rxSnap[:]) {

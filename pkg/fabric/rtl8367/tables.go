@@ -11,22 +11,15 @@ import (
 
 // Switch implements L2 MAC learning, aging, CPU trapping, and forwarding for RTL8367C / RTL8370B.
 type Switch struct {
-	asic      *ASIC
-	MAC       [6]byte
-	cpuPort   uint8
-	frontMask uint16
-	ageClock  fabric.AgeClock
-	rldp      fabric.RLDPState
+	asic     *ASIC
+	MAC      [6]byte
+	ageClock fabric.AgeClock
+	rldp     fabric.RLDPState
 }
 
 // NewSwitch constructs a forwarding engine matching asic's chip port topology.
 func NewSwitch(asic *ASIC) *Switch {
-	chipID := asic.ChipID()
-	return &Switch{
-		asic:      asic,
-		cpuPort:   CPUPortForChip(chipID),
-		frontMask: FrontPortMask(chipID),
-	}
+	return &Switch{asic: asic}
 }
 
 // Reset clears forwarding-engine aging state while preserving switch identity and port topology.
@@ -99,19 +92,10 @@ func (s *Switch) learn(srcPort uint8, sa [6]byte, vid uint16, fid uint8, ivl boo
 }
 
 func (s *Switch) emitPortFrame(f *fabric.Frame, vid, untag uint16, dstPort uint8, vlanEn, keep bool) []byte {
-	if !vlanEn || keep {
+	if !vlanEn {
 		return bytes.Clone(f.Raw)
 	}
-	switch s.asic.PortEgressTagMode(dstPort) {
-	case EgressTagRealKeepFormat:
-		return bytes.Clone(f.Raw)
-	case EgressTagKeepFormat:
-		return f.Encode(f.Tagged, vid)
-	case EgressTagPriority:
-		return f.Encode(true, 0)
-	default: // EgressTagOriginal
-		return f.Encode((untag>>dstPort)&1 == 0, vid)
-	}
+	return f.EncodeEgress(s.asic.PortEgressTagMode(dstPort), vid, (untag>>dstPort)&1 != 0, keep)
 }
 
 func (s *Switch) flood(srcPort uint8, mask uint16, f *fabric.Frame, vid, untag uint16, vlanEn, keep bool) []soc.Egress {
@@ -126,30 +110,7 @@ func (s *Switch) flood(srcPort uint8, mask uint16, f *fabric.Frame, vid, untag u
 }
 
 func (s *Switch) emitExplain(srcPort uint8, fromCPU bool, raw []byte, f *fabric.Frame, vid uint16, action fabric.Action, dropReason, trapReason string, memberMask uint16, out []soc.Egress) {
-	tr := s.asic.Tracer()
-	if !tr.Enabled(soc.TraceSwitch) {
-		return
-	}
-	exp := fabric.Explain{
-		Family:      "rtl8367",
-		SrcPort:     srcPort,
-		FromCPU:     fromCPU,
-		DA:          fabric.FormatMAC(raw),
-		SA:          "00:00:00:00:00:00",
-		Classified:  vid,
-		Action:      action,
-		DropReason:  dropReason,
-		TrapReason:  trapReason,
-		MemberMask:  memberMask,
-		EgressPorts: fabric.BuildEgressDecisions(out),
-	}
-	if len(raw) >= 12 {
-		exp.SA = fabric.FormatMAC(raw[6:12])
-	}
-	if f != nil && f.Tagged {
-		exp.OuterVID = f.TCI & 0x0FFF
-	}
-	exp.Emit(tr)
+	fabric.EmitExplain(s.asic.Tracer(), "rtl8367", srcPort, fromCPU, raw, f, vid, memberMask, action, dropReason, trapReason, out)
 }
 
 func (s *Switch) emitFloodExplain(srcPort uint8, fromCPU bool, f *fabric.Frame, vid uint16, trapReason string, mask uint16, out []soc.Egress) {
@@ -164,7 +125,7 @@ func (s *Switch) emitFloodExplain(srcPort uint8, fromCPU bool, f *fabric.Frame, 
 // and returns the resulting CPU/front-port egress actions.
 func (s *Switch) Ingress(srcPort uint8, raw []byte) []soc.Egress {
 	f, ok := fabric.ParseFrame(raw)
-	if !ok || srcPort >= 16 || (s.frontMask>>srcPort)&1 == 0 {
+	if !ok || srcPort >= 16 || (s.asic.frontPortMask>>srcPort)&1 == 0 {
 		s.emitExplain(srcPort, false, raw, nil, 0, fabric.ActionDrop, "invalid-port-or-runt", "", 0, nil)
 		return nil
 	}
@@ -196,7 +157,7 @@ func (s *Switch) appendMirror(srcPort uint8, raw []byte, out []soc.Egress) []soc
 		return out
 	}
 	// Physical RTL8367S silicon does not mirror frames trapped or destined solely to the CPU port.
-	if len(out) == 1 && out[0].Port == s.cpuPort {
+	if len(out) == 1 && out[0].Port == s.asic.cpuPort {
 		return out
 	}
 	matched := (rxMask>>srcPort)&1 != 0
@@ -227,8 +188,8 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 	st := s.asic.STPState(srcPort)
 	if st != fabric.STPForwarding {
 		if fabric.IsBPDU(f.Dst()) {
-			out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
-			s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionTrap, "", "stp-bpdu", uint16(1)<<s.cpuPort, out)
+			out := []soc.Egress{{Port: s.asic.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
+			s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionTrap, "", "stp-bpdu", uint16(1)<<s.asic.cpuPort, out)
 			return out
 		}
 		if st != fabric.STPLearning {
@@ -243,8 +204,8 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 		if rma.matched {
 			switch rma.action {
 			case fabric.RMATrap:
-				out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
-				s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionTrap, "", "rma", uint16(1)<<s.cpuPort, out)
+				out := []soc.Egress{{Port: s.asic.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
+				s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionTrap, "", "rma", uint16(1)<<s.asic.cpuPort, out)
 				return out
 			case fabric.RMADrop:
 				s.emitExplain(srcPort, false, raw, &f, 0, fabric.ActionDrop, "rma", "", 0, nil)
@@ -280,7 +241,7 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 
 	allow, trap, learnReason := s.learn(srcPort, sa, vid, fid, ivl)
 	if trap {
-		out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
+		out := []soc.Egress{{Port: s.asic.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
 		s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionTrap, "", learnReason, 0, out)
 		return out
 	}
@@ -297,8 +258,8 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 	if proto != fabric.IGMPProtoNone {
 		switch s.asic.IGMPAction(srcPort, proto) {
 		case fabric.IGMPActionTrap:
-			out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
-			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionTrap, "", "igmp", uint16(1)<<s.cpuPort, out)
+			out := []soc.Egress{{Port: s.asic.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
+			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionTrap, "", "igmp", uint16(1)<<s.asic.cpuPort, out)
 			return out
 		case fabric.IGMPActionDrop:
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "igmp", "", 0, nil)
@@ -310,7 +271,7 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 		}
 	}
 
-	cpuAllowed := (isoMask>>s.cpuPort)&1 != 0 && (!vlanEn || (members>>s.cpuPort)&1 != 0)
+	cpuAllowed := (isoMask>>s.asic.cpuPort)&1 != 0 && (!vlanEn || (members>>s.asic.cpuPort)&1 != 0)
 	if rma.matched && rma.action == fabric.RMAForwardNoCPU {
 		cpuAllowed = false
 	}
@@ -319,21 +280,21 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "filtered", "", 0, nil)
 			return nil
 		}
-		out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.cpuPort, vlanEn, false)}}
+		out := []soc.Egress{{Port: s.asic.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.asic.cpuPort, vlanEn, false)}}
 		s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionTrap, "", "switch-mac", 0, out)
 		return out
 	}
 
 	groups := s.asic.LAGGroups()
 	fwdMask := s.asic.ForwardingMask()
-	policyMask := s.frontMask & s.asic.AdminEnabledMask() & fwdMask & isoMask & members &^ (1 << srcPort)
+	policyMask := s.asic.frontPortMask & s.asic.AdminEnabledMask() & fwdMask & isoMask & members &^ (1 << srcPort)
 	floodBase := policyMask & s.asic.AttachedFrontMask()
 	keep := rma.matched && rma.keepFormat
 	if fabric.IsBroadcastMAC(da) {
 		bcFlood := s.applyLAGFlood(srcPort, &f, groups[:], floodBase&s.asic.FloodMask(da))
 		var out []soc.Egress
 		if cpuAllowed {
-			out = append(out, soc.Egress{Port: s.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.cpuPort, vlanEn, false)})
+			out = append(out, soc.Egress{Port: s.asic.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.asic.cpuPort, vlanEn, false)})
 		}
 		out = append(out, s.flood(srcPort, bcFlood, &f, vid, untag, vlanEn, false)...)
 		s.emitFloodExplain(srcPort, false, &f, vid, "broadcast-trap", bcFlood, out)
@@ -345,7 +306,7 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 			var out []soc.Egress
 			trapReason := ""
 			if rma.action == fabric.RMAForward && cpuAllowed {
-				out = append(out, soc.Egress{Port: s.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.cpuPort, vlanEn, keep)})
+				out = append(out, soc.Egress{Port: s.asic.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.asic.cpuPort, vlanEn, keep)})
 				trapReason = "rma"
 			}
 			out = append(out, s.flood(srcPort, floodMask, &f, vid, untag, vlanEn, keep)...)
@@ -354,8 +315,8 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 		}
 		if mbr, found := s.lookupMulticast(&f, da, vid, fid, ivl); found {
 			var out []soc.Egress
-			if cpuAllowed && (mbr>>s.cpuPort)&1 != 0 {
-				out = append(out, soc.Egress{Port: s.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.cpuPort, vlanEn, false)})
+			if cpuAllowed && (mbr>>s.asic.cpuPort)&1 != 0 {
+				out = append(out, soc.Egress{Port: s.asic.cpuPort, SrcPort: srcPort, Frame: s.emitPortFrame(&f, vid, untag, s.asic.cpuPort, vlanEn, false)})
 			}
 			mcFlood := s.applyLAGFlood(srcPort, &f, groups[:], floodBase&mbr)
 			out = append(out, s.flood(srcPort, mcFlood, &f, vid, untag, vlanEn, false)...)
@@ -371,8 +332,8 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionDrop, "unkn-mc-drop", "", 0, nil)
 			return nil
 		case UnknMCTrap:
-			out := []soc.Egress{{Port: s.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
-			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionTrap, "", "unkn-mc-trap", uint16(1)<<s.cpuPort, out)
+			out := []soc.Egress{{Port: s.asic.cpuPort, SrcPort: srcPort, Frame: bytes.Clone(f.Raw)}}
+			s.emitExplain(srcPort, false, raw, &f, vid, fabric.ActionTrap, "", "unkn-mc-trap", uint16(1)<<s.asic.cpuPort, out)
 			return out
 		default: // UnknMCFlood
 			umcFlood := s.applyLAGFlood(srcPort, &f, groups[:], floodBase&s.asic.FloodMask(da))
@@ -493,21 +454,21 @@ func (s *Switch) forwardOrFloodCPU(f *fabric.Frame, da [6]byte, vid uint16, fid 
 	if allowLookup && !fabric.IsMulticastMAC(da) {
 		if dstPort, blocked, found := s.lookupUnicast(da, vid, fid, ivl); found {
 			if blocked {
-				s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "da-block", "", 0, nil)
+				s.emitExplain(s.asic.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "da-block", "", 0, nil)
 				return nil
 			}
 			if dstTrunk := s.asic.TrunkOf(dstPort); dstTrunk != 0 {
-				if out, handled := s.forwardUnicastTrunk(s.cpuPort, true, f, vid, untag, vlanEn, keep, groups[:], dstPort, dstTrunk, policyAllowed, liveAllowed); handled {
+				if out, handled := s.forwardUnicastTrunk(s.asic.cpuPort, true, f, vid, untag, vlanEn, keep, groups[:], dstPort, dstTrunk, policyAllowed, liveAllowed); handled {
 					return out
 				}
 			} else {
 				if (s.asic.ForwardingMask()>>dstPort)&1 == 0 {
-					s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "dst-stp-blocked", "", 0, nil)
+					s.emitExplain(s.asic.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "dst-stp-blocked", "", 0, nil)
 					return nil
 				}
 				if (liveAllowed>>dstPort)&1 != 0 {
-					out := []soc.Egress{{Port: dstPort, SrcPort: s.cpuPort, Frame: s.emitPortFrame(f, vid, untag, dstPort, vlanEn, keep)}}
-					s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionForward, "", "", 1<<dstPort, out)
+					out := []soc.Egress{{Port: dstPort, SrcPort: s.asic.cpuPort, Frame: s.emitPortFrame(f, vid, untag, dstPort, vlanEn, keep)}}
+					s.emitExplain(s.asic.cpuPort, true, f.Raw, f, vid, fabric.ActionForward, "", "", 1<<dstPort, out)
 					return out
 				}
 			}
@@ -517,26 +478,26 @@ func (s *Switch) forwardOrFloodCPU(f *fabric.Frame, da [6]byte, vid uint16, fid 
 	if allowLookup {
 		if fabric.IsMulticastMAC(da) && !fabric.IsBroadcastMAC(da) {
 			if s.asic.evalRMA(f).matched {
-				floodMask = s.applyLAGFlood(s.cpuPort, f, groups[:], liveAllowed)
+				floodMask = s.applyLAGFlood(s.asic.cpuPort, f, groups[:], liveAllowed)
 			} else if mbr, found := s.lookupMulticast(f, da, vid, fid, ivl); found {
-				floodMask = s.applyLAGFlood(s.cpuPort, f, groups[:], liveAllowed&mbr)
+				floodMask = s.applyLAGFlood(s.asic.cpuPort, f, groups[:], liveAllowed&mbr)
 			} else {
-				switch s.asic.UnknownMCBehavior(s.cpuPort, da, f.Etype) {
+				switch s.asic.UnknownMCBehavior(s.asic.cpuPort, da, f.Etype) {
 				case UnknMCDrop, UnknMCDropExcludeRMA:
-					s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "unkn-mc-drop", "", 0, nil)
+					s.emitExplain(s.asic.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "unkn-mc-drop", "", 0, nil)
 					return nil
 				case UnknMCTrap:
-					s.emitExplain(s.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "unkn-mc-trap", "", 0, nil)
+					s.emitExplain(s.asic.cpuPort, true, f.Raw, f, vid, fabric.ActionDrop, "unkn-mc-trap", "", 0, nil)
 					return nil
 				}
-				floodMask = s.applyLAGFlood(s.cpuPort, f, groups[:], liveAllowed&s.asic.FloodMask(da))
+				floodMask = s.applyLAGFlood(s.asic.cpuPort, f, groups[:], liveAllowed&s.asic.FloodMask(da))
 			}
 		} else {
-			floodMask = s.applyLAGFlood(s.cpuPort, f, groups[:], liveAllowed&s.asic.FloodMask(da))
+			floodMask = s.applyLAGFlood(s.asic.cpuPort, f, groups[:], liveAllowed&s.asic.FloodMask(da))
 		}
 	}
-	out := s.flood(s.cpuPort, floodMask, f, vid, untag, vlanEn, keep)
-	s.emitFloodExplain(s.cpuPort, true, f, vid, "", floodMask, out)
+	out := s.flood(s.asic.cpuPort, floodMask, f, vid, untag, vlanEn, keep)
+	s.emitFloodExplain(s.asic.cpuPort, true, f, vid, "", floodMask, out)
 	return out
 }
 
@@ -544,32 +505,32 @@ func (s *Switch) forwardOrFloodCPU(f *fabric.Frame, da [6]byte, vid uint16, fid 
 func (s *Switch) CPUTX(raw []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 	f, ok := fabric.ParseFrame(raw)
 	if !ok {
-		s.emitExplain(s.cpuPort, true, raw, nil, 0, fabric.ActionDrop, "runt", "", 0, nil)
+		s.emitExplain(s.asic.cpuPort, true, raw, nil, 0, fabric.ActionDrop, "runt", "", 0, nil)
 		return nil
 	}
-	s.asic.CountRX(s.cpuPort, raw)
+	s.asic.CountRX(s.asic.cpuPort, raw)
 	out := s.cpuTXForward(raw, &f, tag, hasTag)
 	if len(out) == 0 {
-		s.asic.CountInDiscard(s.cpuPort)
+		s.asic.CountInDiscard(s.asic.cpuPort)
 		return nil
 	}
-	return s.appendMirror(s.cpuPort, raw, out)
+	return s.appendMirror(s.asic.cpuPort, raw, out)
 }
 
 func (s *Switch) cpuTXForward(raw []byte, f *fabric.Frame, tag soc.CPUTag, hasTag bool) []soc.Egress {
 	da := [6]byte(f.Dst())
-	adminFront := s.frontMask & s.asic.AdminEnabledMask()
+	adminFront := s.asic.frontPortMask & s.asic.AdminEnabledMask()
 	keep := hasTag && tag.Flags&soc.CPUTagKeep != 0
 
 	if s.asic.VLANEnabled() {
-		vid, taggedVID := f.ClassifyVID(s.asic.PortPVID(s.cpuPort))
+		vid, taggedVID := f.ClassifyVID(s.asic.PortPVID(s.asic.cpuPort))
 		members, untag, fid, ivl := s.asic.CVLANEntry(vid)
 
 		if hasTag && !tag.Allow {
 			return s.forwardOrFloodCPU(f, da, vid, fid, ivl, untag, true, keep, false, tag.PortMask&adminFront)
 		}
-		if !s.asic.PortAcceptFrameType(s.cpuPort).AcceptsFrame(taggedVID) {
-			s.emitExplain(s.cpuPort, true, raw, f, 0, fabric.ActionDrop, "vlan-aft", "", 0, nil)
+		if !s.asic.PortAcceptFrameType(s.asic.cpuPort).AcceptsFrame(taggedVID) {
+			s.emitExplain(s.asic.cpuPort, true, raw, f, 0, fabric.ActionDrop, "vlan-aft", "", 0, nil)
 			return nil
 		}
 		limit := adminFront & s.asic.ForwardingMask() & members

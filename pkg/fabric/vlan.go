@@ -1,9 +1,20 @@
 package fabric
 
 import (
+	"bytes"
 	"encoding/binary"
 
 	"github.com/brennoo/rtl51/pkg/soc"
+)
+
+// EgressTagMode configures per-port 802.1Q egress tagging mode (Realtek modes 0..3).
+type EgressTagMode uint8
+
+const (
+	EgressTagOriginal       EgressTagMode = 0
+	EgressTagKeepFormat     EgressTagMode = 1
+	EgressTagPriority       EgressTagMode = 2
+	EgressTagRealKeepFormat EgressTagMode = 3
 )
 
 // AcceptFrameType configures which ingress Ethernet frames a port accepts based on 802.1Q tag presence.
@@ -90,4 +101,20 @@ func (f *Frame) Encode(tagged bool, vid uint16) []byte {
 		out = append(out, make([]byte, 60-len(out))...)
 	}
 	return out
+}
+
+// EncodeEgress encodes f for egress on a port with mode, classified vid, and untag flag.
+// When keep is true, or mode is EgressTagRealKeepFormat, the raw ingress frame is cloned unmodified.
+func (f *Frame) EncodeEgress(mode EgressTagMode, vid uint16, untag, keep bool) []byte {
+	if keep || mode == EgressTagRealKeepFormat {
+		return bytes.Clone(f.Raw)
+	}
+	switch mode {
+	case EgressTagKeepFormat:
+		return f.Encode(f.Tagged, vid)
+	case EgressTagPriority:
+		return f.Encode(true, 0)
+	default: // EgressTagOriginal
+		return f.Encode(!untag, vid)
+	}
 }

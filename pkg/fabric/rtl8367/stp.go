@@ -1,9 +1,6 @@
 package rtl8367
 
-import (
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
-	"github.com/brennoo/rtl51/pkg/fabric"
-)
+import "github.com/brennoo/rtl51/pkg/fabric"
 
 // RMARegForIndex maps a 01:80:C2:00:00:xx tail byte (0x00..0x2F) to its RTL8367 RMA control register.
 // Indices outside the individually addressable protocols share group representative registers.
@@ -82,7 +79,7 @@ func (a *ASIC) evalRMA(f *fabric.Frame) rmaResult {
 	var reg uint16
 	switch kind {
 	case fabric.RMAReserved:
-		if f.Etype == 0x88CC && a.Regs[RegRMALLDPEn]&regmap.RTL8367RMALLDPEnBit != 0 {
+		if f.Etype == 0x88CC && a.Regs[RegRMALLDPEn]&RMALLDPEnBit != 0 {
 			reg = RegRMACtrlLLDP
 		} else {
 			r, ok := RMARegForIndex(idx)
@@ -101,9 +98,9 @@ func (a *ASIC) evalRMA(f *fabric.Frame) rmaResult {
 	val := a.Regs[reg]
 	return rmaResult{
 		matched:      true,
-		action:       fabric.RMAAction((val & regmap.RTL8367RMAOpMask) >> regmap.RTL8367RMAOpShift),
-		portIsoLeaky: val&regmap.RTL8367RMAPortIsoLeakyBit != 0,
-		vlanLeaky:    val&regmap.RTL8367RMAVLANLeakyBit != 0,
-		keepFormat:   val&regmap.RTL8367RMAKeepFormatBit != 0,
+		action:       fabric.RMAAction((val & RMAOpMask) >> RMAOpShift),
+		portIsoLeaky: val&RMAPortIsoLeakyBit != 0,
+		vlanLeaky:    val&RMAVLANLeakyBit != 0,
+		keepFormat:   val&RMAKeepFormatBit != 0,
 	}
 }

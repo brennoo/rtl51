@@ -10,7 +10,6 @@ import (
 
 	"github.com/brennoo/rtl51/pkg/board"
 	"github.com/brennoo/rtl51/pkg/chip"
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl8367"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
@@ -239,7 +238,7 @@ func TestCPURXOverflowCountsTXDropAcrossFamilies(t *testing.T) {
 			t.Fatalf("New: %v", err)
 		}
 		f := m.Fabric.(*rtl837x.Fabric)
-		f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
+		f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= rtl837x.NICRXCtrlEnBit
 		cpuPort := m.CPUPort()
 		limit := soc.MaxNICRXQueueDepth - soc.NICRXControlHeadroom
 		for range limit + 3 {
@@ -255,6 +254,7 @@ func TestCPURXOverflowCountsTXDropAcrossFamilies(t *testing.T) {
 
 	t.Run("rtl8367", func(t *testing.T) {
 		m, err := New(minimalLoopImage(), firmware.ImageInfo{
+			Profile:        firmware.ProfileTPLinkEasySmart,
 			Kind:           firmware.ImageKindFullManaged,
 			ChipFamily:     chip.FamilyRTL8367,
 			ExpectedChipID: uint32(chip.IDRTL8367C),
@@ -576,6 +576,7 @@ func TestRTL837xEX0LinkInterruptManagedVsUnmanaged(t *testing.T) {
 
 	t.Run("managed_clr_ex0_latches_status_without_vectoring", func(t *testing.T) {
 		m, err := New(buildImage(false), firmware.ImageInfo{
+			Profile:    firmware.ProfileRealtekOEM,
 			Kind:       firmware.ImageKindFullManaged,
 			ChipFamily: chip.FamilyRTL837x,
 		}, Options{})

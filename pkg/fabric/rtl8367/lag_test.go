@@ -5,7 +5,6 @@ import (
 	"math/bits"
 	"testing"
 
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
@@ -163,7 +162,7 @@ func TestStaticLAGAndLACP(t *testing.T) {
 	a.SetPortAttached(7, false)
 
 	// Uneven VLAN membership: port 2 excluded from VLAN 5 forces all flows to member 1.
-	a.WriteReg16(RegVLANCtrl, regmap.RTL8367VLANCtrlEnableBit)
+	a.WriteReg16(RegVLANCtrl, VLANCtrlEnableBit)
 	a.WriteReg16(RegVLANIngress, (1<<1)|(1<<2)|(1<<4))
 	setCVLANViaRegBus(a, 5, (1<<1)|(1<<4)|(1<<a.cpuPort), (1<<1)|(1<<4), 0, false)
 	for i := range uint8(16) {
@@ -176,7 +175,7 @@ func TestStaticLAGAndLACP(t *testing.T) {
 
 	// LACP PDU (01:80:C2:00:00:02, 0x8809): traps to CPU via 0x0802; ALLOW=0 bypasses LAG collapse.
 	lacp := makeEthFrame([6]byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x02}, macA, 0x8809)
-	a.WriteReg16(RegRMACtrl00+0x02, uint16(fabric.RMATrap)<<regmap.RTL8367RMAOpShift)
+	a.WriteReg16(RegRMACtrl00+0x02, uint16(fabric.RMATrap)<<RMAOpShift)
 	out = sw.Ingress(1, lacp)
 	if len(out) != 1 || out[0].Port != a.cpuPort || out[0].SrcPort != 1 {
 		t.Fatalf("LACP trap = %+v, want CPU from physical port 1", out)

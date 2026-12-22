@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/brennoo/rtl51/pkg/chip"
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
 	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/mcs51"
@@ -14,13 +13,13 @@ import (
 
 func assembleRegWrite32(reg uint16, val uint32) []byte {
 	return []byte{
-		0x75, rtl837x.SFR_REG_ADDRH, byte(reg >> 8),
-		0x75, rtl837x.SFR_REG_ADDRL, byte(reg),
-		0x75, rtl837x.SFR_DATA_24, byte(val >> 24),
-		0x75, rtl837x.SFR_DATA_16, byte(val >> 16),
-		0x75, rtl837x.SFR_DATA_8, byte(val >> 8),
-		0x75, rtl837x.SFR_DATA_0, byte(val),
-		0x75, rtl837x.SFR_EXEC_GO, rtl837x.ExecWriteReg,
+		0x75, soc.SFR_REG_ADDRH, byte(reg >> 8),
+		0x75, soc.SFR_REG_ADDRL, byte(reg),
+		0x75, soc.SFR_DATA_24, byte(val >> 24),
+		0x75, soc.SFR_DATA_16, byte(val >> 16),
+		0x75, soc.SFR_DATA_8, byte(val >> 8),
+		0x75, soc.SFR_DATA_0, byte(val),
+		0x75, soc.SFR_EXEC_GO, soc.ExecWriteReg,
 	}
 }
 
@@ -72,7 +71,7 @@ func TestNICResetBitResetsOnlyNIC(t *testing.T) {
 	bcast := bytes.Repeat([]byte{0xFF}, 60)
 	copy(bcast[6:12], []byte{0x02, 0, 0, 0, 0, 0x0A})
 	bcast[12], bcast[13] = 0x08, 0x06
-	f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
+	f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= rtl837x.NICRXCtrlEnBit
 	f.NIC.InjectRXFrameWithReason(bcast, 1, 0)
 
 	xdata := make([]byte, 0x10000)
@@ -99,15 +98,15 @@ func TestNICResetBitResetsOnlyNIC(t *testing.T) {
 	if v, _ := f.NIC.HandleASICRead(rtl837x.RegNICRXBuffData); v != 0 {
 		t.Fatalf("NIC RX buffer = %d after NIC reset, want 0", v)
 	}
-	if v, _ := f.NIC.HandleASICRead(rtl837x.RegNICTXCurrPkt); v != regmap.RTL837xNICSoftResetTXSlot {
-		t.Fatalf("RegNICTXCurrPkt = 0x%X after NIC reset, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
+	if v, _ := f.NIC.HandleASICRead(rtl837x.RegNICTXCurrPkt); v != rtl837x.NICSoftResetTXSlot {
+		t.Fatalf("RegNICTXCurrPkt = 0x%X after NIC reset, want 0x%X", v, rtl837x.NICSoftResetTXSlot)
 	}
-	if v, _ := f.NIC.HandleASICRead(rtl837x.RegCPUTXCurrPkt); v != regmap.RTL837xNICSoftResetTXSlot {
-		t.Fatalf("RegCPUTXCurrPkt = 0x%X after NIC reset, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
+	if v, _ := f.NIC.HandleASICRead(rtl837x.RegCPUTXCurrPkt); v != rtl837x.NICSoftResetTXSlot {
+		t.Fatalf("RegCPUTXCurrPkt = 0x%X after NIC reset, want 0x%X", v, rtl837x.NICSoftResetTXSlot)
 	}
-	f.ASIC.WriteReg(rtl837x.RegNICRXBuffCtrl, regmap.RTL837xNICRXStopDefault)
-	if v, _ := f.NIC.HandleASICRead(rtl837x.RegCPUTXCurrPkt); v != regmap.RTL837xNICRXStopDefault+1 {
-		t.Fatalf("RegCPUTXCurrPkt after 0x7848 write = 0x%X, want 0x%X", v, regmap.RTL837xNICRXStopDefault+1)
+	f.ASIC.WriteReg(rtl837x.RegNICRXBuffCtrl, rtl837x.NICRXStopDefault)
+	if v, _ := f.NIC.HandleASICRead(rtl837x.RegCPUTXCurrPkt); v != rtl837x.NICRXStopDefault+1 {
+		t.Fatalf("RegCPUTXCurrPkt after 0x7848 write = 0x%X, want 0x%X", v, rtl837x.NICRXStopDefault+1)
 	}
 	if f.NIC.Core().RXQueueLen() != 0 || f.NIC.Core().IntStatus() != 0 {
 		t.Fatal("NICCore queues/int status not cleared by NIC reset")
@@ -170,8 +169,8 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			bcast := bytes.Repeat([]byte{0xFF}, 60)
 			copy(bcast[6:12], []byte{0x02, 0, 0, 0, 0, 0x0A})
 			bcast[12], bcast[13] = 0x08, 0x06
-			f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
-			f.ASIC.Regs[rtl837x.RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
+			f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= rtl837x.NICRXCtrlEnBit
+			f.ASIC.Regs[rtl837x.RegNICTXCtrl] |= rtl837x.NICTXCtrlEnBit
 			f.NIC.InjectRXFrameWithReason(bcast, tc.port, 0)
 			xdata := make([]byte, 0x10000)
 			pkt := txPacket32(64, 0xCC)
@@ -255,8 +254,8 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			if v, _ := f.NIC.HandleASICRead(rtl837x.RegNICRXBuffData); v != 0 {
 				t.Fatalf("NIC RX buffer = %d, want 0", v)
 			}
-			if v, _ := f.NIC.HandleASICRead(rtl837x.RegCPUTXCurrPkt); v != regmap.RTL837xNICRXStopDefault+1 {
-				t.Fatalf("NIC TX slot = %d, want %d", v, regmap.RTL837xNICRXStopDefault+1)
+			if v, _ := f.NIC.HandleASICRead(rtl837x.RegCPUTXCurrPkt); v != rtl837x.NICRXStopDefault+1 {
+				t.Fatalf("NIC TX slot = %d, want %d", v, rtl837x.NICRXStopDefault+1)
 			}
 			if f.NIC.Core().RXQueueLen() != 0 {
 				t.Fatal("NIC rxQueue not cleared on chip reset")
@@ -362,7 +361,7 @@ func TestRegResetBit4HaltsCPUAndBit5Reboots(t *testing.T) {
 	f.ASIC.WriteReg(rtl837x.RegTblCtrl, (0x04<<8)|0x03)
 	f.ASIC.MIB[4][rtl837x.MIBRxGoodCnt] = 17
 	f.ASIC.Regs[rtl837x.RegSecCounter] = 33
-	f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
+	f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= rtl837x.NICRXCtrlEnBit
 	bcast := bytes.Repeat([]byte{0xFF}, 60)
 	copy(bcast[6:12], []byte{0x02, 0, 0, 0, 0, 0x0A})
 	bcast[12], bcast[13] = 0x08, 0x06
