@@ -242,16 +242,6 @@ func TestPackageImportDAG(t *testing.T) {
 		"internal/compatgen/cmd/compatgen": {
 			"internal/compatgen": true,
 		},
-		"internal/conformance/soc": {
-			"pkg/soc":       true,
-			"pkg/board":     true,
-			"pkg/netbridge": true,
-		},
-		"internal/conformance/fabric": {
-			"pkg/fabric": true,
-			"pkg/soc":    true,
-			"pkg/chip":   true,
-		},
 		"internal/testfw": {},
 		"cmd/rtl51": {
 			"pkg/chip":      true,

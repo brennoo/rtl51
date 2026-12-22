@@ -10,29 +10,11 @@ import (
 )
 
 func makeIGMPPacket(dst, src [6]byte, sip, dip [4]byte, igmpPayload []byte) []byte {
-	f := make([]byte, max(60, 14+20+len(igmpPayload)))
-	copy(f[0:6], dst[:])
-	copy(f[6:12], src[:])
-	binary.BigEndian.PutUint16(f[12:14], 0x0800)
-	f[14] = 0x45
-	binary.BigEndian.PutUint16(f[16:18], uint16(20+len(igmpPayload)))
-	f[23] = 2 // IGMP
-	copy(f[26:30], sip[:])
-	copy(f[30:34], dip[:])
-	copy(f[34:], igmpPayload)
-	return f
+	return makeIPv4Frame(dst, src, 2, sip, dip, igmpPayload, 60)
 }
 
 func makeUDPMCastPacket(dst, src [6]byte, sip, dip [4]byte) []byte {
-	f := make([]byte, 60)
-	copy(f[0:6], dst[:])
-	copy(f[6:12], src[:])
-	binary.BigEndian.PutUint16(f[12:14], 0x0800)
-	f[14] = 0x45
-	f[23] = 17
-	copy(f[26:30], sip[:])
-	copy(f[30:34], dip[:])
-	return f
+	return makeIPv4Frame(dst, src, 17, sip, dip, nil, 60)
 }
 
 func makeMLDReportPacket(dst, src [6]byte, hopByHop bool, icmpType byte) []byte {

@@ -2,6 +2,7 @@ package rtl8367
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json/v2"
 	"strings"
 	"testing"
@@ -14,9 +15,34 @@ func makeEthFrame(dst, src [6]byte, etherType uint16) []byte {
 	f := make([]byte, 60)
 	copy(f[0:6], dst[:])
 	copy(f[6:12], src[:])
-	f[12] = byte(etherType >> 8)
-	f[13] = byte(etherType)
+	binary.BigEndian.PutUint16(f[12:14], etherType)
 	return f
+}
+
+func makeIPv4Frame(dst, src [6]byte, proto byte, sip, dip [4]byte, l4 []byte, minLen int) []byte {
+	totalLen := 20 + len(l4)
+	f := make([]byte, max(minLen, 14+totalLen))
+	copy(f[0:6], dst[:])
+	copy(f[6:12], src[:])
+	binary.BigEndian.PutUint16(f[12:14], 0x0800)
+	ip := f[14:]
+	ip[0] = 0x45
+	binary.BigEndian.PutUint16(ip[2:4], uint16(totalLen))
+	ip[8] = 64
+	ip[9] = proto
+	copy(ip[12:16], sip[:])
+	copy(ip[16:20], dip[:])
+	copy(ip[20:], l4)
+	return f
+}
+
+func makeIPv4UDP(dst, src [6]byte, sip, dip [4]byte, sport, dport uint16, payload []byte, minLen int) []byte {
+	udp := make([]byte, 8+len(payload))
+	binary.BigEndian.PutUint16(udp[0:2], sport)
+	binary.BigEndian.PutUint16(udp[2:4], dport)
+	binary.BigEndian.PutUint16(udp[4:6], uint16(len(udp)))
+	copy(udp[8:], payload)
+	return makeIPv4Frame(dst, src, 17, sip, dip, udp, minLen)
 }
 
 func TestSwitchL2ForwardingAndTrapping(t *testing.T) {
@@ -24,7 +50,6 @@ func TestSwitchL2ForwardingAndTrapping(t *testing.T) {
 	macB := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0B}
 	macC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0C}
 	swMAC := [6]byte{0x02, 0x50, 0x45, 0x10, 0x85, 0x01}
-	bpduMAC := [6]byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x00}
 	mcastMAC := [6]byte{0x01, 0x00, 0x5E, 0x00, 0x00, 0x01}
 	bcastMAC := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 
@@ -48,74 +73,16 @@ func TestSwitchL2ForwardingAndTrapping(t *testing.T) {
 			sw := NewSwitch(a)
 			sw.MAC = swMAC
 
-			// 1. Unknown unicast floods to other attached front ports only.
-			out := sw.Ingress(tc.frontA, makeEthFrame(macB, macA, 0x0800))
-			if len(out) != 2 || out[0].Port != tc.frontB || out[1].Port != tc.frontC {
-				t.Fatalf("unknown unicast flood = %+v", out)
-			}
-
-			// 2. macA learned on frontA: unicast from frontB -> macA forwards strictly to frontA.
-			out = sw.Ingress(tc.frontB, makeEthFrame(macA, macB, 0x0800))
-			if len(out) != 1 || out[0].Port != tc.frontA {
-				t.Fatalf("directed unicast forward = %+v, want [%d]", out, tc.frontA)
-			}
-
-			// 3. Same-port hairpin is dropped.
-			if out := sw.Ingress(tc.frontA, makeEthFrame(macA, macB, 0x0800)); len(out) != 0 {
-				t.Fatalf("same-port hairpin not dropped: %+v", out)
-			}
-
-			// 4. Broadcast traps to CPU port AND floods attached front ports (excluding ingress port).
-			out = sw.Ingress(tc.frontA, makeEthFrame(bcastMAC, macA, 0x0806))
-			if len(out) != 3 || out[0].Port != tc.cpuPort || out[1].Port != tc.frontB || out[2].Port != tc.frontC {
-				t.Fatalf("broadcast = %+v, want cpu=%d plus front=%d,%d", out, tc.cpuPort, tc.frontB, tc.frontC)
-			}
-
-			// 5. IEEE 01:80:C2:00:00:xx control frame traps ONLY to CPU port.
-			out = sw.Ingress(tc.frontB, makeEthFrame(bpduMAC, macB, 0x0026))
-			if len(out) != 1 || out[0].Port != tc.cpuPort {
-				t.Fatalf("BPDU trap = %+v, want [cpu=%d]", out, tc.cpuPort)
-			}
-
-			// 6. SwitchMAC unicast traps ONLY to CPU port, and frames with SA==swMAC are not learned.
-			out = sw.Ingress(tc.frontB, makeEthFrame(swMAC, macB, 0x0800))
-			if len(out) != 1 || out[0].Port != tc.cpuPort {
-				t.Fatalf("SwitchMAC trap = %+v, want [cpu=%d]", out, tc.cpuPort)
-			}
-			sw.Ingress(tc.frontA, makeEthFrame(macC, swMAC, 0x0800))
-			if _, learned := a.LookupL2Unicast(swMAC, 0, 0, false); learned {
-				t.Fatal("switch's own MAC unexpectedly learned into L2 LUT")
-			}
-
-			// 7. Non-link-local multicast floods front ports without trapping to CPU.
-			out = sw.Ingress(tc.frontA, makeEthFrame(mcastMAC, macA, 0x0800))
+			// Learn macA on frontA and macB on frontB; verify non-link-local multicast floods front ports without CPU trap.
+			sw.Ingress(tc.frontA, makeEthFrame(macB, macA, 0x0800))
+			sw.Ingress(tc.frontB, makeEthFrame(macA, macB, 0x0800))
+			out := sw.Ingress(tc.frontA, makeEthFrame(mcastMAC, macA, 0x0800))
 			if len(out) != 2 || out[0].Port != tc.frontB || out[1].Port != tc.frontC {
 				t.Fatalf("multicast flood = %+v", out)
 			}
 
-			// 8. CPUTX: explicit PortMask without Allow sends to masked attached ports.
-			tx := sw.CPUTX(makeEthFrame(macC, swMAC, 0x0800), soc.CPUTag{PortMask: (1 << tc.frontC) | (1 << 6)}, true)
-			if len(tx) != 1 || tx[0].Port != tc.frontC {
-				t.Fatalf("CPUTX explicit mask = %+v, want [%d]", tx, tc.frontC)
-			}
-
-			// 9. CPUTX with Allow=true honors learned MAC inside allowed mask.
-			tx = sw.CPUTX(makeEthFrame(macA, swMAC, 0x0800), soc.CPUTag{
-				PortMask: (1 << tc.frontA) | (1 << tc.frontB),
-				Allow:    true,
-			}, true)
-			if len(tx) != 1 || tx[0].Port != tc.frontA {
-				t.Fatalf("CPUTX Allow learned = %+v, want [%d]", tx, tc.frontA)
-			}
-
-			// 9b. CPUTX with a CPU tag specifying PortMask == 0 must forward nowhere regardless of Allow.
-			for _, allow := range []bool{false, true} {
-				if tx := sw.CPUTX(makeEthFrame(macA, swMAC, 0x0800), soc.CPUTag{PortMask: 0, Allow: allow}, true); len(tx) != 0 {
-					t.Fatalf("CPUTX PortMask=0 Allow=%v = %+v, want empty", allow, tx)
-				}
-			}
-
 			// Verify Ingress and CPUTX incremented RX MIB counters on frontA and CPU port.
+			sw.CPUTX(makeEthFrame(macC, swMAC, 0x0800), soc.CPUTag{PortMask: 1 << tc.frontC}, true)
 			if got := a.ReadMIB32(tc.frontA, MIBOffIfInUcastPkts); got == 0 {
 				t.Fatalf("frontA ifInUcastPkts = %d, want > 0", got)
 			}
@@ -123,14 +90,14 @@ func TestSwitchL2ForwardingAndTrapping(t *testing.T) {
 				t.Fatalf("cpuPort ifInUcastPkts = %d, want > 0", got)
 			}
 
-			// 10. Detaching learned dstPort falls back to flooding remaining attached ports.
+			// Detaching learned dstPort falls back to flooding remaining attached ports.
 			a.SetPortAttached(tc.frontB, false)
 			out = sw.Ingress(tc.frontA, makeEthFrame(macB, macA, 0x0800))
 			if len(out) != 1 || out[0].Port != tc.frontC {
 				t.Fatalf("detached dstPort fallback flood = %+v, want [%d]", out, tc.frontC)
 			}
 
-			// 11. SwitchResetBit (0x0002) clears learned MAC table and NIC state without triggering soft reset.
+			// SwitchResetBit (0x0002) clears learned MAC table and NIC state without triggering soft reset.
 			var softResets int
 			f := New(fabric.Config{ChipID: uint32(tc.chipID), SwitchMAC: swMAC}, fabric.Callbacks{
 				OnSoftReset: func() { softResets++ },

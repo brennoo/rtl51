@@ -540,3 +540,30 @@ func TestEX0PortLinkInterruptGating(t *testing.T) {
 		t.Fatalf("Reset left pending EX0 state: RegIntrLinkSts=0x%03X EX0Pending=%v", got, a.EX0Pending())
 	}
 }
+
+func TestStatTriggerBitsSelfClear(t *testing.T) {
+	a := NewASIC(0)
+	a.MIB[4][MIBRxGoodCnt] = 7
+	a.Regs[RegStatVLow] = 0xDEAD
+
+	a.WriteReg(RegStatGet, MIBRxGoodCnt<<5|4<<1)
+	if a.Regs[RegStatVLow] != 0xDEAD {
+		t.Fatalf("RegStatGet without bit 0 ran a read: RegStatVLow = 0x%X", a.Regs[RegStatVLow])
+	}
+	a.WriteReg(RegStatGet, MIBRxGoodCnt<<5|4<<1|1)
+	if a.Regs[RegStatGet]&1 != 0 {
+		t.Fatal("RegStatGet busy bit did not clear")
+	}
+	if got := uint64(a.Regs[RegStatVHigh])<<32 | uint64(a.Regs[RegStatVLow]); got != 7 {
+		t.Fatalf("RxGoodCnt = %d, want 7", got)
+	}
+
+	a.WriteReg(RegStatPortReset, 0x10|4)
+	if got := a.Regs[RegStatPortReset]; got != 4 {
+		t.Errorf("RegStatPortReset = 0x%X after reset, want 0x4 (RST_PORT_FLAG cleared)", got)
+	}
+	a.WriteReg(RegStatReset, 1)
+	if got := a.Regs[RegStatReset]; got != 0 {
+		t.Errorf("RegStatReset = 0x%X after reset, want 0", got)
+	}
+}

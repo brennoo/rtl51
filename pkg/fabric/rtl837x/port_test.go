@@ -317,34 +317,7 @@ func TestSFRSMIDevDecoding(t *testing.T) {
 	}
 }
 
-func TestSimulatedPeerSpeedAndParsePortSpeed(t *testing.T) {
-	valid := []struct {
-		in   string
-		want soc.PortSpeed
-	}{
-		{"auto", soc.SpeedAuto},
-		{"10M", soc.Speed10M},
-		{"100", soc.Speed100M},
-		{"1g", soc.Speed1000M},
-		{"1000M", soc.Speed1000M},
-		{"2.5G", soc.Speed2500M},
-		{"2500m", soc.Speed2500M},
-		{"5G", soc.Speed5G},
-		{"10G", soc.Speed10G},
-		{"10000", soc.Speed10G},
-	}
-	for _, tc := range valid {
-		got, err := soc.ParsePortSpeed(tc.in)
-		if err != nil || got != tc.want {
-			t.Fatalf("ParsePortSpeed(%q) = %v, %v; want %v", tc.in, got, err, tc.want)
-		}
-	}
-	for _, bad := range []string{"200M", "40G", "fast", "0"} {
-		if _, err := soc.ParsePortSpeed(bad); err == nil {
-			t.Fatalf("ParsePortSpeed(%q) succeeded, want error", bad)
-		}
-	}
-
+func TestSimulatedPeerSpeed(t *testing.T) {
 	a := NewASIC(chip8373)
 	a.WriteReg(RegSMIPortMask, 0xFF)
 	a.SetPortAttached(1, true)

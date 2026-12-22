@@ -6,27 +6,10 @@ import (
 	"testing"
 )
 
-func minimalUpdateSeed() []byte {
-	out := make([]byte, UpdatePayloadBlock3Offset+HeaderLength+0x40)
-	h := RuntimeHeader{
-		Magic:    HeaderMagic,
-		Length:   HeaderLength + 0x40,
-		Reserved: HeaderReserved,
-	}
-	enc := h.Encode()
-	copy(out[:HeaderLength], enc[:])
-	copy(out[UpdatePayloadBlock3Offset:UpdatePayloadBlock3Offset+HeaderLength], enc[:])
-	updated, _, err := UpdateChecksum(out)
-	if err != nil {
-		return out
-	}
-	return updated
-}
-
 func FuzzInspect(f *testing.F) {
 	f.Add([]byte(nil))
 	f.Add([]byte{0x00, 0x40, 0x02, 0x00, 0x10})
-	f.Add(minimalUpdateSeed())
+	f.Add(makeSyntheticUpdate(f, syntheticUpdateOpts{b3BodyLen: 0x40}))
 
 	full := make([]byte, FullPayloadBlock3Offset+HeaderLength+0x20)
 	full[0], full[1] = 0x00, 0x40
@@ -49,7 +32,7 @@ func FuzzInspect(f *testing.F) {
 }
 
 func FuzzUpdateChecksum(f *testing.F) {
-	f.Add(minimalUpdateSeed())
+	f.Add(makeSyntheticUpdate(f, syntheticUpdateOpts{b3BodyLen: 0x40}))
 	f.Add([]byte{0x12, 0x34, 0x56, 0x78})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -75,7 +58,7 @@ func FuzzUpdateChecksum(f *testing.F) {
 }
 
 func FuzzExpandUpdateToFull(f *testing.F) {
-	f.Add(minimalUpdateSeed())
+	f.Add(makeSyntheticUpdate(f, syntheticUpdateOpts{b3BodyLen: 0x40}))
 	f.Add([]byte{0x00, 0x40})
 
 	f.Fuzz(func(t *testing.T, data []byte) {

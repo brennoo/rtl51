@@ -264,6 +264,9 @@ func TestRTL8367NetbridgeUDPAndPcap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(pcap): %v", err)
 	}
+	if len(pcapRaw) < 28 || binary.LittleEndian.Uint32(pcapRaw) != 0x0A0D0D0A {
+		t.Fatal("missing pcapng SHB")
+	}
 	var idbs, epbs int
 	for off := 0; off+8 <= len(pcapRaw); {
 		btype := binary.LittleEndian.Uint32(pcapRaw[off:])

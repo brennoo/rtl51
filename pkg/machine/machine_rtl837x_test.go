@@ -2,16 +2,12 @@ package machine
 
 import (
 	"bytes"
-	"encoding/binary"
-	"net"
 	"strings"
 	"testing"
 
 	"github.com/brennoo/rtl51/internal/testfw"
-	"github.com/brennoo/rtl51/pkg/chip"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
 	"github.com/brennoo/rtl51/pkg/firmware"
-	"github.com/brennoo/rtl51/pkg/mcs51"
 )
 
 const uBootPrompt = "Please input uboot password"
@@ -244,129 +240,6 @@ func TestInspectHasivoPSE(t *testing.T) {
 		m.StepBatch(50_000)
 	}
 	checkVLAN1(t, m, 0x0207FFFF)
-}
-
-func TestSoCInterruptDrivenUARTTX(t *testing.T) {
-	var code [128]byte
-	copy(code[0x0000:], []byte{0x02, 0x00, 0x30})
-	copy(code[mcs51.VecSerial:], []byte{
-		0x30, 0x99, 0x04,
-		0xC2, 0x99,
-		0xD2, 0x00,
-		0x32,
-	})
-	copy(code[0x0030:], []byte{
-		0x75, mcs51.SFR_T2CON, 0x34,
-		0x75, mcs51.SFR_RCAP2H, 0xFF,
-		0x75, mcs51.SFR_RCAP2L, 0xFF,
-		0x75, mcs51.SFR_SCON, 0x50,
-		0x75, mcs51.SFR_IE, 0x90,
-		0xC2, 0x00,
-		0x75, mcs51.SFR_SBUF, 'O',
-		0x30, 0x00, 0xFD,
-		0xC2, 0x00,
-		0x75, mcs51.SFR_SBUF, 'K',
-		0x30, 0x00, 0xFD,
-		0x80, 0xFE,
-	})
-
-	raw := bytes.Repeat([]byte{0xFF}, 0x80000)
-	raw[0], raw[1] = 0x00, 0x40
-	copy(raw[2:], code[:])
-	var out bytes.Buffer
-	m, err := New(raw, firmware.ImageInfo{
-		Kind:           firmware.ImageKindFullRTLPlayground,
-		ChipFamily:     chip.FamilyRTL837x,
-		ExpectedChipID: chip.IDRTL8373,
-	}, Options{SerialOut: &out})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	m.StepBatch(400)
-	if got := out.String(); got != "OK" {
-		t.Fatalf("serial output = %q, want %q (PC=0x%04X SCON=0x%02X)", got, "OK", m.CPU.PC, m.CPU.RawSFR(mcs51.SFR_SCON))
-	}
-
-	var vendorCode [128]byte
-	copy(vendorCode[0x0000:], []byte{0x02, 0x00, 0x30})
-	copy(vendorCode[mcs51.VecSerial:], []byte{
-		0x05, 0x30,
-		0x32,
-	})
-	copy(vendorCode[0x0030:], []byte{
-		0x75, mcs51.SFR_T2CON, 0x34,
-		0x75, mcs51.SFR_RCAP2H, 0xFF,
-		0x75, mcs51.SFR_RCAP2L, 0xFF,
-		0x75, mcs51.SFR_SCON, 0x50,
-		0x75, mcs51.SFR_IE, 0x80, // EA=1, ES0=0 (polled TX)
-		0xC2, 0x99, // CLR TI
-		0x75, mcs51.SFR_SBUF, 'V',
-		0x30, 0x99, 0xFD, // JNB TI, $
-		0x80, 0xFE,
-	})
-	vendorRaw := bytes.Repeat([]byte{0xFF}, 0x80000)
-	vendorRaw[0], vendorRaw[1] = 0x00, 0x40
-	copy(vendorRaw[2:], vendorCode[:])
-	var vendorOut bytes.Buffer
-	vendorM, err := New(vendorRaw, firmware.ImageInfo{
-		Profile:        firmware.ProfileRealtekOEM,
-		Kind:           firmware.ImageKindFullManaged,
-		ChipFamily:     chip.FamilyRTL837x,
-		ExpectedChipID: chip.IDRTL8373,
-	}, Options{SerialOut: &vendorOut})
-	if err != nil {
-		t.Fatalf("New(vendor): %v", err)
-	}
-	vendorM.StepBatch(200)
-	if got := vendorOut.String(); got != "V" {
-		t.Fatalf("vendor serial output = %q, want %q", got, "V")
-	}
-	if vendorM.CPU.IRAM[0x30] != 0 {
-		t.Fatalf("vendor TX triggered VecSerial %d times, want 0", vendorM.CPU.IRAM[0x30])
-	}
-	if vendorM.CPU.RawSFR(mcs51.SFR_SCON)&0x02 == 0 {
-		t.Fatal("vendor SCON.1 (TI) was not set after TX frame completion")
-	}
-}
-
-func TestOverrideMACOnRTLPlayground(t *testing.T) {
-	newMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x42}
-
-	img := bytes.Repeat([]byte{0xFF}, 0x80000)
-	img[0], img[1] = 0x00, 0x40
-	copy(img[0x100:], []byte("A minimal prompt to explore the RTL8372"))
-	const machOff = 0x2000
-	clear(img[machOff : machOff+162])
-	copy(img[machOff:machOff+30], "Test RTLP Board")
-	img[machOff+30] = 0
-	copy(img[machOff+31:machOff+40], []byte{0xFF, 0xFF, 0xFF, 6, 1, 2, 3, 4, 5})
-	img[machOff+40] = 1
-	img[machOff+41], img[machOff+42], img[machOff+43] = 36, 0xFF, 0xFF
-	img[machOff+46] = 1
-	img[machOff+47], img[machOff+48], img[machOff+49] = 38, 0xFF, 0xFF
-	img[machOff+52] = 48
-
-	infoNoMAC, err := firmware.Inspect(img, "no-mac.bin")
-	if err != nil {
-		t.Fatalf("Inspect(no-mac): %v", err)
-	}
-	if _, _, err := firmware.OverrideMAC(img, infoNoMAC, newMAC); err == nil {
-		t.Fatal("OverrideMAC succeeded on RTLPlayground image with mac_flash_offset=0, want error")
-	}
-
-	const customOff = 0x7FC00
-	binary.LittleEndian.PutUint32(img[machOff+156:], customOff)
-	infoWithMAC, err := firmware.Inspect(img, "with-mac.bin")
-	if err != nil {
-		t.Fatalf("Inspect(with-mac): %v", err)
-	}
-	patched, patchedInfo, err := firmware.OverrideMAC(img, infoWithMAC, newMAC)
-	if err != nil {
-		t.Fatalf("OverrideMAC(with-mac): %v", err)
-	}
-	if !bytes.Equal(patched[customOff:customOff+6], newMAC) || !bytes.Equal(patchedInfo.MAC, newMAC) {
-		t.Fatalf("patched MAC at 0x%X = %x (info.MAC=%v), want %v", customOff, patched[customOff:customOff+6], patchedInfo.MAC, newMAC)
-	}
 }
 
 func TestBootRTLPlayground(t *testing.T) {

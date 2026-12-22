@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,8 +15,8 @@ import (
 	"testing"
 )
 
-// Entry describes a reference firmware image with a pinned SHA-256 digest.
-type Entry struct {
+// entry describes a reference firmware image with a pinned SHA-256 digest.
+type entry struct {
 	Name   string
 	URL    string
 	SHA256 string
@@ -44,7 +43,7 @@ func isLowerHex64(s string) bool {
 	return true
 }
 
-var loadManifest = sync.OnceValues(func() (map[string]Entry, error) {
+var loadManifest = sync.OnceValues(func() (map[string]entry, error) {
 	root, err := repoRoot()
 	if err != nil {
 		return nil, err
@@ -55,7 +54,7 @@ var loadManifest = sync.OnceValues(func() (map[string]Entry, error) {
 		return nil, fmt.Errorf("read %s: %w", manifestPath, err)
 	}
 
-	out := make(map[string]Entry)
+	out := make(map[string]entry)
 	lineNo := 0
 	for rawLine := range strings.SplitSeq(string(raw), "\n") {
 		lineNo++
@@ -76,7 +75,7 @@ var loadManifest = sync.OnceValues(func() (map[string]Entry, error) {
 		if _, dup := out[name]; dup {
 			return nil, fmt.Errorf("%s:%d: duplicate entry %q", manifestPath, lineNo, name)
 		}
-		out[name] = Entry{
+		out[name] = entry{
 			Name:   name,
 			URL:    url,
 			SHA256: sha,
@@ -85,15 +84,6 @@ var loadManifest = sync.OnceValues(func() (map[string]Entry, error) {
 
 	return out, nil
 })
-
-// Manifest returns a copy of the pinned reference firmware manifest keyed by filename.
-func Manifest() (map[string]Entry, error) {
-	m, err := loadManifest()
-	if err != nil {
-		return nil, err
-	}
-	return maps.Clone(m), nil
-}
 
 type cacheKey struct {
 	absPath string

@@ -55,6 +55,4 @@ type SoC interface {
 	FlashExporter
 	PcapCapturer
 	BoardProfile() board.Profile
-	SetBoard(board.Profile)
-	ValidFrontPortMask() uint16
 }

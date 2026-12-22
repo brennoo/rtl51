@@ -123,25 +123,33 @@ func TestComputeChecksums(t *testing.T) {
 	}
 }
 
-func TestNewPcapSinkGenericTopology(t *testing.T) {
-	extractIDBs := func(raw []byte) []string {
-		var names []string
-		for off := 0; off+8 <= len(raw); {
-			btype := binary.LittleEndian.Uint32(raw[off:])
-			blen := int(binary.LittleEndian.Uint32(raw[off+4:]))
-			if blen < 12 || off+blen > len(raw) {
-				t.Fatalf("invalid pcap block len %d at %d", blen, off)
-			}
-			if btype == 1 {
-				// IDB: 16B header, opt_code=2 (2B), opt_len (2B), name...
-				optLen := int(binary.LittleEndian.Uint16(raw[off+18:]))
-				names = append(names, string(raw[off+20:off+20+optLen]))
-			}
-			off += blen
-		}
-		return names
+func parsePcapng(t *testing.T, raw []byte) (idbNames []string, epbTimestamps []uint64) {
+	t.Helper()
+	if len(raw) < 28 || binary.LittleEndian.Uint32(raw[:4]) != 0x0A0D0D0A {
+		t.Fatal("missing pcapng SHB")
 	}
+	for off := 0; off+8 <= len(raw); {
+		btype := binary.LittleEndian.Uint32(raw[off:])
+		blen := int(binary.LittleEndian.Uint32(raw[off+4:]))
+		if blen < 12 || off+blen > len(raw) || binary.LittleEndian.Uint32(raw[off+blen-4:]) != uint32(blen) {
+			t.Fatalf("invalid pcap block len %d at %d", blen, off)
+		}
+		switch btype {
+		case 1:
+			// IDB: 16B header, opt_code=2 (2B), opt_len (2B), name...
+			optLen := int(binary.LittleEndian.Uint16(raw[off+18:]))
+			idbNames = append(idbNames, string(raw[off+20:off+20+optLen]))
+		case 6:
+			hi := binary.LittleEndian.Uint32(raw[off+12:])
+			lo := binary.LittleEndian.Uint32(raw[off+16:])
+			epbTimestamps = append(epbTimestamps, uint64(hi)<<32|uint64(lo))
+		}
+		off += blen
+	}
+	return idbNames, epbTimestamps
+}
 
+func TestNewPcapSinkGenericTopology(t *testing.T) {
 	t.Run("rtl837x_10_ports_cpu9", func(t *testing.T) {
 		var buf bytes.Buffer
 		b := board.Profile{Name: "8GT+1SFP", FrontToChip: []uint8{0, 1, 2, 3, 4, 5, 6, 7, 8}}
@@ -155,7 +163,7 @@ func TestNewPcapSinkGenericTopology(t *testing.T) {
 		if err := sink.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		ids := extractIDBs(buf.Bytes())
+		ids, _ := parsePcapng(t, buf.Bytes())
 		if len(ids) != 10 || ids[9] != "cpu9" || ids[0] != "port1-chip0" {
 			t.Fatalf("IDBs = %v", ids)
 		}
@@ -172,44 +180,20 @@ func TestNewPcapSinkGenericTopology(t *testing.T) {
 		if err := sink.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		raw := buf.Bytes()
-		ids := extractIDBs(raw)
+		ids, ts := parsePcapng(t, buf.Bytes())
 		if len(ids) != 11 || ids[10] != "cpu10" || !strings.HasPrefix(ids[8], "chip8") {
 			t.Fatalf("IDBs = %v", ids)
 		}
-		// Verify EPB was emitted for port 10.
-		epbCount := 0
-		for off := 0; off+8 <= len(raw); {
-			btype := binary.LittleEndian.Uint32(raw[off:])
-			blen := int(binary.LittleEndian.Uint32(raw[off+4:]))
-			if btype == 6 {
-				epbCount++
-			}
-			off += blen
-		}
-		if epbCount != 1 {
-			t.Fatalf("EPB count = %d, want 1", epbCount)
+		if len(ts) != 1 {
+			t.Fatalf("EPB count = %d, want 1", len(ts))
 		}
 	})
 }
 
 func extractEPBTimestamps(t *testing.T, raw []byte) []uint64 {
 	t.Helper()
-	var out []uint64
-	for off := 0; off+8 <= len(raw); {
-		btype := binary.LittleEndian.Uint32(raw[off:])
-		blen := int(binary.LittleEndian.Uint32(raw[off+4:]))
-		if blen < 12 || off+blen > len(raw) || binary.LittleEndian.Uint32(raw[off+blen-4:]) != uint32(blen) {
-			t.Fatalf("invalid pcap block len %d at %d", blen, off)
-		}
-		if btype == 6 {
-			hi := binary.LittleEndian.Uint32(raw[off+12:])
-			lo := binary.LittleEndian.Uint32(raw[off+16:])
-			out = append(out, uint64(hi)<<32|uint64(lo))
-		}
-		off += blen
-	}
-	return out
+	_, ts := parsePcapng(t, raw)
+	return ts
 }
 
 func TestPcapSinkEmulatedTimestampsAndMonotonicity(t *testing.T) {

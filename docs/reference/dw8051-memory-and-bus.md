@@ -168,8 +168,8 @@ Standard `DW8051_core` addresses at most 64 KB of program memory (`0x0000`–`0x
 
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestMOVDirectSrcDstAndBankTrampoline` (verifies `0x85` `MOV direct, direct` operand order on a flat `CPU` without `SoC` hooks)
-  - [`pkg/soc/banking_test.go`](../../pkg/soc/banking_test.go): `TestCodeBankerCommonCodeIsolationAndReset`, `TestCodeBankerPSBANKBounds`, `TestCodeBankerLIFOStack`, `TestCodeBankerDirectWindowsMatchReadCode`
-  - [`pkg/machine/reset_rtl837x_test.go`](../../pkg/machine/reset_rtl837x_test.go): `TestNICResetBitResetsOnlyNIC`, `TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments`, `TestSFRBankRetLIFOStack`, `TestPSBANKCodeBankingBounds`
+  - [`pkg/soc/banking_test.go`](../../pkg/soc/banking_test.go): `TestCodeBankerCommonCodeIsolationAndReset`, `TestCodeBankerPSBANKBounds`, `TestCodeBankerLIFOStack`, `TestCodeBankerDirectWindowsMatchReadCode`, `TestCodeBankerMOVCWrapAndWindowsParity`
+  - [`pkg/machine/reset_rtl837x_test.go`](../../pkg/machine/reset_rtl837x_test.go): `TestNICResetBitResetsOnlyNIC`, `TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments`
   - [`pkg/machine/machine_rtl837x_test.go`](../../pkg/machine/machine_rtl837x_test.go): `TestBootSWTG118ASV2`, `TestBootStandaloneUpdateImage`, `TestBootRTLPlayground` (all three skip under `-short`)
 - Needed: None.
 

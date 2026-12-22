@@ -18,28 +18,16 @@ import (
 
 func makeSyntheticTPLinkUpdate(t *testing.T, magic, reserved uint32, b3Extra []byte) []byte {
 	t.Helper()
-	b1 := bytes.Repeat([]byte{0x11}, PayloadBlock1Length)
-	b2 := bytes.Repeat([]byte{0x22}, PayloadBlock2Length)
-	b3Body := bytes.Repeat([]byte{0x33}, 0x400)
-	copy(b3Body, b3Extra)
-
-	totalLen := uint32(PayloadBlock1Length + PayloadBlock2Length + HeaderLength + len(b3Body))
-	hdr := RuntimeHeader{
-		Magic:    magic,
-		Length:   totalLen,
-		Reserved: reserved,
-	}
-	hdr.PayloadSum = sum8(b1) + sum8(b2) + 0xff*HeaderLength + sum8(b3Body)
-	hdr.HeaderSum = hdr.CalcHeaderSum()
-	enc := hdr.Encode()
-
-	out := make([]byte, 0, HeaderLength+int(totalLen))
-	out = append(out, enc[:]...)
-	out = append(out, b1...)
-	out = append(out, b2...)
-	out = append(out, enc[:]...)
-	out = append(out, b3Body...)
-	return out
+	return makeSyntheticUpdate(t, syntheticUpdateOpts{
+		magic:    magic,
+		reserved: reserved,
+		b1Fill:   new(byte(0x11)),
+		b2Fill:   new(byte(0x22)),
+		b3Fill:   new(byte(0x33)),
+		mutate: func(raw []byte) {
+			copy(raw[UpdatePayloadBlock3Offset+HeaderLength:], b3Extra)
+		},
+	})
 }
 
 func makeSyntheticTPLinkFullWithKey(t *testing.T, magic, reserved uint32, pub *rsa.PublicKey) []byte {
@@ -94,11 +82,28 @@ func TestTPLinkHeaderValidation(t *testing.T) {
 		})
 	}
 
-	// Verify 0x12341085 bad reserved surfaces TP-Link's "invalid header reserved" through resolveContainer too.
+	// Verify 0x12341085 and OEM magic bad reserved, plus unrelated magic diagnostics via resolveContainer.
 	bad := makeSyntheticTPLinkUpdate(t, 0x12341085, 0x332255FF, nil)
 	binary.BigEndian.PutUint32(bad[16:20], 0x11111111)
 	if _, _, err := resolveContainer(bad); err == nil || !strings.Contains(err.Error(), "invalid header reserved") {
 		t.Fatalf("resolveContainer(0x12341085 bad reserved) = %v, want invalid header reserved", err)
+	}
+	badOEM := bytes.Repeat([]byte{0xFF}, HeaderLength+32)
+	encOEM := RuntimeHeader{Magic: HeaderMagic, Length: 32, Reserved: 0x11111111}.Encode()
+	copy(badOEM[:HeaderLength], encOEM[:])
+	if _, _, err := resolveContainer(badOEM); err == nil || !strings.Contains(err.Error(), "invalid header reserved") {
+		t.Fatalf("resolveContainer(HeaderMagic bad reserved) = %v, want invalid header reserved", err)
+	}
+	unrel := bytes.Repeat([]byte{0xFF}, HeaderLength+32)
+	binary.BigEndian.PutUint32(unrel[:4], 0xCAFEBABE)
+	if _, _, err := resolveContainer(unrel); err == nil || !strings.Contains(err.Error(), "unrecognized image magic 0xfeca") {
+		t.Fatalf("resolveContainer(0xCAFEBABE) = %v, want unrecognized image magic 0xfeca", err)
+	}
+	badLen := bytes.Repeat([]byte{0xFF}, HeaderLength+32)
+	encLen := RuntimeHeader{Magic: 0x50451085, Length: 64, Reserved: 0x332256FF}.Encode()
+	copy(badLen[:HeaderLength], encLen[:])
+	if _, _, err := resolveContainer(badLen); err == nil || !strings.Contains(err.Error(), "update header length") {
+		t.Fatalf("resolveContainer(mismatched length) = %v, want update header length error", err)
 	}
 }
 
@@ -616,22 +621,18 @@ func TestTPLinkFactoryAndSignCheckMetadata(t *testing.T) {
 
 	t.Run("oversized_update_container_not_patched_and_checksum_preserved", func(t *testing.T) {
 		// Build a 2 MB ContainerUpdate image (>= tplinkSignOffset+tplinkSignLength, exceeding maxB3Len).
-		b1 := bytes.Repeat([]byte{0x11}, PayloadBlock1Length)
-		b2 := bytes.Repeat([]byte{0x22}, PayloadBlock2Length)
-		b3Body := bytes.Repeat([]byte{0x44}, 0x200000-UpdatePayloadBlock3Offset-HeaderLength)
-		copy(b3Body[0x40:], donorBlob[:])
-		hdr := RuntimeHeader{
-			Magic:    0x12341085,
-			Length:   uint32(PayloadBlock1Length + PayloadBlock2Length + HeaderLength + len(b3Body)),
-			Reserved: 0x332255FF,
-		}
-		enc := hdr.Encode()
-		rawUpd := slices.Concat(enc[:], b1, b2, enc[:], b3Body)
-		copy(rawUpd[tplinkFactoryOffset:], "NOT-NVRAM-MODEL\x00")
-		oversizedUpd, _, err := UpdateChecksum(rawUpd)
-		if err != nil {
-			t.Fatalf("UpdateChecksum(oversized update): %v", err)
-		}
+		oversizedUpd := makeSyntheticUpdate(t, syntheticUpdateOpts{
+			magic:     0x12341085,
+			reserved:  0x332255FF,
+			totalSize: 0x200000,
+			b1Fill:    new(byte(0x11)),
+			b2Fill:    new(byte(0x22)),
+			b3Fill:    new(byte(0x44)),
+			mutate: func(raw []byte) {
+				copy(raw[UpdatePayloadBlock3Offset+HeaderLength+0x40:], donorBlob[:])
+				copy(raw[tplinkFactoryOffset:], "NOT-NVRAM-MODEL\x00")
+			},
+		})
 
 		ovInfo, err := Inspect(oversizedUpd, "oversized_up.bin")
 		if err != nil {
