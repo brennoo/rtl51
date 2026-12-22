@@ -147,13 +147,13 @@ func FuzzNICCoreDMARings(f *testing.F) {
 		for i := 0; i+5 <= len(ops); {
 			op := ops[i] % 6
 			switch op {
-			case 0: // InjectRXFrame
+			case 0: // InjectRXFrameWithReason
 				srcPort := ops[i+1] & 0x0F
 				flen := int(ops[i+2]) % 160
 				if i+3+flen > len(ops) {
 					flen = len(ops) - (i + 3)
 				}
-				n.InjectRXFrame(ops[i+3:i+3+flen], srcPort)
+				n.InjectRXFrameWithReason(ops[i+3:i+3+flen], srcPort, 0)
 				i += 3 + flen
 			case 1: // ReadRXDMA
 				ringOff := int(binary.LittleEndian.Uint16(ops[i+1:i+3])) & 0x0FFF

@@ -95,7 +95,6 @@ const (
 	eiconWDTI    byte = 1 << 3 // EICON.3: external watchdog interrupt flag
 	eiconPFI     byte = 1 << 4 // EICON.4: power-fail interrupt flag
 	eiconEPFI    byte = 1 << 5 // EICON.5: power-fail interrupt enable (ignores EA)
-	eiconSMOD1   byte = 1 << 7 // EICON.7: Serial Port 1 baud doubler
 	eieReset     byte = 0xE0   // EIE bits 7:5 hardwired to 1
 	eieEWDI      byte = 1 << 4 // EIE.4: watchdog interrupt enable
 	eipReset     byte = 0xE0   // EIP bits 7:5 hardwired to 1
@@ -112,7 +111,6 @@ const (
 	t2conTR2     byte = 1 << 2 // T2CON TR2: Timer 2 run control
 	t2conEXEN2   byte = 1 << 3 // T2CON EXEN2: enable t2ex capture/reload and EXF2
 	t2conTCLK    byte = 1 << 4 // T2CON TCLK: Timer 2 transmit clock enable
-	t2conRCLK    byte = 1 << 5 // T2CON RCLK: Timer 2 receive clock enable
 	t2conBaudGen byte = 0x30   // T2CON RCLK | TCLK: Timer 2 is a baud-rate generator
 	t2conEXF2    byte = 1 << 6 // T2CON EXF2: Timer 2 external flag
 	t2conTF2     byte = 1 << 7 // T2CON TF2: Timer 2 overflow flag
@@ -418,8 +416,8 @@ func (c *CPU) WriteDirect(addr, val byte) {
 	} else {
 		c.SFR[idx] = norm
 	}
-	if c.OnUnsupported != nil && sfrUnsupportedWatch[idx] {
-		c.reportUnsupportedSFRWrite(addr, val)
+	if c.OnUnsupported != nil && addr == SFR_SPC_FNC && val&0x01 != 0 {
+		c.OnUnsupported("spc-fnc", fmt.Sprintf("SPC_FNC=0x%02X", val))
 	}
 	switch addr {
 	case SFR_PSW:
@@ -448,16 +446,7 @@ var (
 		SFR_EIE - 0x80:   eieReset,
 		SFR_EIP - 0x80:   eipReset,
 	}
-	sfrUnsupportedWatch = [128]bool{
-		SFR_SPC_FNC - 0x80: true,
-	}
 )
-
-func (c *CPU) reportUnsupportedSFRWrite(addr, val byte) {
-	if addr == SFR_SPC_FNC && val&0x01 != 0 {
-		c.OnUnsupported("spc-fnc", fmt.Sprintf("SPC_FNC=0x%02X", val))
-	}
-}
 
 // ReadIndirect reads from indirect IRAM address 0x00..0xFF (@R0, @R1, stack).
 func (c *CPU) ReadIndirect(addr byte) byte {
@@ -589,11 +578,9 @@ func (c *CPU) SetR(idx, val byte) {
 func (c *CPU) CY() bool     { return (c.SFR[SFR_PSW-0x80] & PSW_CY) != 0 }
 func (c *CPU) SetCY(v bool) { c.setPSWFlag(PSW_CY, v) }
 
-func (c *CPU) AC() bool     { return (c.SFR[SFR_PSW-0x80] & PSW_AC) != 0 }
-func (c *CPU) SetAC(v bool) { c.setPSWFlag(PSW_AC, v) }
+func (c *CPU) AC() bool { return (c.SFR[SFR_PSW-0x80] & PSW_AC) != 0 }
 
-func (c *CPU) OV() bool     { return (c.SFR[SFR_PSW-0x80] & PSW_OV) != 0 }
-func (c *CPU) SetOV(v bool) { c.setPSWFlag(PSW_OV, v) }
+func (c *CPU) OV() bool { return (c.SFR[SFR_PSW-0x80] & PSW_OV) != 0 }
 
 func (c *CPU) setPSWFlag(mask byte, v bool) {
 	if v {
@@ -1005,10 +992,6 @@ func (c *CPU) clockTimer2(ticks, earlyTicks uint32, baudGen, trackEarly bool) ui
 	c.SFR[SFR_TL2-0x80] = byte(val)
 	c.SFR[SFR_TH2-0x80] = byte(val >> 8)
 	return ovf
-}
-
-func (c *CPU) checkInterrupts() {
-	c.checkInterruptsMask(c.pendingIRQMaskFor(0x1FFF))
 }
 
 func (c *CPU) checkInterruptsMask(detected uint16) {

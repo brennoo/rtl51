@@ -154,11 +154,6 @@ func (s Spec) Models() iter.Seq[ModelSpec] {
 	return slices.Values(s.models)
 }
 
-// ModelCount returns the number of silicon SKUs registered in this family.
-func (s Spec) ModelCount() int {
-	return len(s.models)
-}
-
 var allSpecs = []Spec{
 	specRTL837x,
 	specRTL8367,

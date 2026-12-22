@@ -904,10 +904,6 @@ func readResponseHeaders(swBR *bufio.Reader) (hdr []byte, hasHeaders bool, err e
 	}
 }
 
-func streamSwitchResponse(swConn io.Reader, clientConn io.Writer, isIPPost, isHEAD, keepAlive, clientIsHTTP11 bool, onHeadersWritten func()) bool {
-	return streamSwitchResponseWithCookie(swConn, clientConn, isIPPost, isHEAD, keepAlive, clientIsHTTP11, onHeadersWritten, nil)
-}
-
 func streamSwitchResponseWithCookie(swConn io.Reader, clientConn io.Writer, isIPPost, isHEAD, keepAlive, clientIsHTTP11 bool, onHeadersWritten func(), onSetCookie func(string)) bool {
 	swBR := bufio.NewReaderSize(swConn, 4096)
 	rawHdr, hasHeaders, readErr := readResponseHeaders(swBR)
@@ -1136,11 +1132,6 @@ func (h *headerBoundReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func readHTTPRequest(r io.Reader) (hdr, body []byte, hasHeaders bool, err error) {
-	hbr := &headerBoundReader{r: r, remaining: maxHTTPHeaderBytes}
-	return readHTTPRequestFromBuf(bufio.NewReaderSize(hbr, 4096), nil, 0, hbr.endHeader)
-}
-
 func readHTTPRequestFromBuf(br *bufio.Reader, conn net.Conn, bodyReadTimeout time.Duration, onHeadersDone func()) (hdr, body []byte, hasHeaders bool, err error) {
 	var raw []byte
 	headerEnd := -1
@@ -1205,17 +1196,6 @@ func readHTTPRequestFromBuf(br *bufio.Reader, conn net.Conn, bodyReadTimeout tim
 	}
 
 	return raw, body, true, nil
-}
-
-func readAndNormalizeHTTPRequest(r io.Reader, switchIP netip.Addr) ([]byte, error) {
-	hdr, body, hasHeaders, err := readHTTPRequest(r)
-	if err != nil {
-		return nil, err
-	}
-	if !hasHeaders {
-		return hdr, nil
-	}
-	return normalizeHTTPHeaders(hdr, body, switchIP), nil
 }
 
 func headerHasTransferEncoding(hdr []byte) bool {
@@ -1359,16 +1339,12 @@ func normalizeCookieHeader(val string, allowedCookies []string) string {
 	return val
 }
 
-// normalizeHTTPHeaders ensures that:
+// normalizeHTTPHeadersForCookie ensures that:
 //  1. Unrelated localhost cookies are stripped so exact-match 8051 httpd parsers see only cookies issued by this switch
 //     (preferring cookie names learned from Set-Cookie such as H_P_SSID or session, and otherwise falling back to
 //     exact-name extraction of admin= or H_P_SSID= for JS-set cookies).
 //  2. Non-essential browser headers (Sec-Fetch-*, Sec-Ch-Ua*, User-Agent, Accept-*) are trimmed so the entire
 //     HTTP request fits inside a single 8051 uIP packet buffer.
-func normalizeHTTPHeaders(hdr, body []byte, switchIP netip.Addr) []byte {
-	return normalizeHTTPHeadersForCookie(hdr, body, switchIP, nil)
-}
-
 func normalizeHTTPHeadersForCookie(hdr, body []byte, switchIP netip.Addr, allowedCookies []string) []byte {
 	var out bytes.Buffer
 	first := true

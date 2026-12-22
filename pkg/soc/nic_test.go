@@ -54,11 +54,11 @@ func TestNICCoreLEAndBEModes(t *testing.T) {
 			MinRXTaggedLen:   68,
 			RXIntBit:         0x02,
 		})
-		if n.InjectRXFrame(make([]byte, 13), 1) {
-			t.Fatal("InjectRXFrame accepted undersized <14B frame")
+		if n.InjectRXFrameWithReason(make([]byte, 13), 1, 0) {
+			t.Fatal("InjectRXFrameWithReason accepted undersized <14B frame")
 		}
-		if !n.InjectRXFrame(shortFrame, 3) {
-			t.Fatal("InjectRXFrame dropped valid frame on empty queue")
+		if !n.InjectRXFrameWithReason(shortFrame, 3, 0) {
+			t.Fatal("InjectRXFrameWithReason dropped valid frame on empty queue")
 		}
 		if got := n.RXAvailableBytes(); got != 8+68 {
 			t.Fatalf("RXAvailableBytes = %d, want 76", got)
@@ -84,8 +84,8 @@ func TestNICCoreLEAndBEModes(t *testing.T) {
 			MinRXTaggedLenFunc: func() int { return minLen },
 			RXIntBit:           0x80,
 		})
-		if !n.InjectRXFrame(shortFrame, 2) {
-			t.Fatal("InjectRXFrame(72) failed")
+		if !n.InjectRXFrameWithReason(shortFrame, 2, 0) {
+			t.Fatal("InjectRXFrameWithReason(72) failed")
 		}
 		var ring [80]byte
 		n.ReadRXDMA(0, ring[:], 0, 80)
@@ -94,8 +94,8 @@ func TestNICCoreLEAndBEModes(t *testing.T) {
 		}
 		n.ConsumeRX()
 		minLen = 64
-		if !n.InjectRXFrame(shortFrame, 4) {
-			t.Fatal("InjectRXFrame(64) failed")
+		if !n.InjectRXFrameWithReason(shortFrame, 4, 0) {
+			t.Fatal("InjectRXFrameWithReason(64) failed")
 		}
 		n.ReadRXDMA(0, ring[:], 0, 72)
 		if got := binary.BigEndian.Uint16(ring[6:8]); got != 64 {
@@ -171,14 +171,14 @@ func TestNICCoreControlPreemptionAndIRQ(t *testing.T) {
 	bpdu := makeTestFrame(bpduMAC, src, 0x0026, 46)
 
 	for range MaxNICRXQueueDepth - NICRXControlHeadroom {
-		if !n.InjectRXFrame(flood, 1) {
+		if !n.InjectRXFrameWithReason(flood, 1, 0) {
 			t.Fatal("unexpected drop before data cap")
 		}
 	}
-	if n.InjectRXFrame(flood, 1) {
+	if n.InjectRXFrameWithReason(flood, 1, 0) {
 		t.Fatal("expected data drop past control headroom cap")
 	}
-	if !n.InjectRXFrame(bpdu, 2) {
+	if !n.InjectRXFrameWithReason(bpdu, 2, 0) {
 		t.Fatal("expected control frame to use reserved headroom")
 	}
 
@@ -276,15 +276,15 @@ func TestNICCoreTraceNICAndIRQ(t *testing.T) {
 	cpu.SetRawSFR(mcs51.SFR_IE, 1<<2) // enable EX1
 
 	// Undersized drop emits rx-drop.
-	if n.InjectRXFrame(make([]byte, 8), 1) {
+	if n.InjectRXFrameWithReason(make([]byte, 8), 1, 0) {
 		t.Fatal("expected undersized frame drop")
 	}
 
 	bcast := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 	src := [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
 	eth := makeTestFrame(bcast, src, 0x0806, 28)
-	if !n.InjectRXFrame(eth, 2) {
-		t.Fatal("InjectRXFrame failed")
+	if !n.InjectRXFrameWithReason(eth, 2, 0) {
+		t.Fatal("InjectRXFrameWithReason failed")
 	}
 
 	// Rising-edge IRQ emits once across repeated PumpIRQ calls while TCON.3 stays set.
@@ -667,8 +667,8 @@ func TestNICCoreSetRingBoundsEdgeCases(t *testing.T) {
 		n.SetTracer(tr)
 
 		oversize := makeTestFrame(dst, src, 0x88B5, 500) // +8 tag +8 desc = 530B > 512B
-		if n.InjectRXFrame(oversize, 1) {
-			t.Fatal("InjectRXFrame accepted frame larger than rxRing")
+		if n.InjectRXFrameWithReason(oversize, 1, 0) {
+			t.Fatal("InjectRXFrameWithReason accepted frame larger than rxRing")
 		}
 		if !strings.Contains(buf.String(), `"ring-too-small"`) {
 			t.Fatalf("missing ring-too-small rx-drop trace: %s", buf.String())
@@ -679,7 +679,7 @@ func TestNICCoreSetRingBoundsEdgeCases(t *testing.T) {
 		large := makeTestFrame(dst, src, 0x88B5, 240) // 254 + 8 + 8 = 270B
 		small1 := makeTestFrame(dst, src, 0x88B5, 46) // 60 + 8 + 8 = 76B
 		small2 := makeTestFrame(dst, src, 0x88B5, 46) // 60 + 8 + 8 = 76B
-		if !n.InjectRXFrame(small1, 1) || !n.InjectRXFrame(large, 2) || !n.InjectRXFrame(small2, 3) {
+		if !n.InjectRXFrameWithReason(small1, 1, 0) || !n.InjectRXFrameWithReason(large, 2, 0) || !n.InjectRXFrameWithReason(small2, 3, 0) {
 			t.Fatal("failed to queue frames before shrink")
 		}
 		// Shrink to 128B: prunes the middle large frame immediately and preserves small1 & small2.

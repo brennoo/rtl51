@@ -66,9 +66,6 @@ func (m *PortMux) Attachment(port uint8) *Attachment {
 // SetPcap attaches or detaches a pcapng capture sink.
 func (m *PortMux) SetPcap(p *PcapSink) { m.pcap = p }
 
-// Pcap returns the active pcapng capture sink, if any.
-func (m *PortMux) Pcap() *PcapSink { return m.pcap }
-
 // SetPcapClock registers a callback returning the current emulated-time timestamp in microseconds.
 // Callers must ensure the callback is safe to invoke under the same synchronization as mutating PortMux calls.
 func (m *PortMux) SetPcapClock(fn func() uint64) { m.pcapClock = fn }
@@ -179,11 +176,6 @@ func (m *PortMux) ObserveCPUTX(eth []byte, tag CPUTag, hasTag bool) (mac [6]byte
 		}
 	}
 	return mac, learned
-}
-
-// RecordCPURX logs a switch-to-CPU frame to pcap with its synthesized 0x8899 source port tag.
-func (m *PortMux) RecordCPURX(frame []byte, srcPort uint8) {
-	m.RecordCPURXWithReason(frame, srcPort, 0, true)
 }
 
 // RecordCPURXWithReason logs a switch-to-CPU frame to pcap, wrapping it in a synthesized 0x8899 v4

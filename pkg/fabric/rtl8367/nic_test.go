@@ -176,7 +176,7 @@ func TestNIC16BitRXPaddingAndIRQ(t *testing.T) {
 	binary.BigEndian.PutUint16(shortEth[12:14], 0x0806)
 
 	// CPU_CTRL bit 7 == 0 -> minimum 72-byte padded tagged RX length
-	n.InjectRXFrame(shortEth, 2)
+	n.InjectRXFrameWithReason(shortEth, 2, 0)
 	if got := a.ReadReg16(RegNICRXRDRL); got != 8+72 {
 		t.Fatalf("RXRDRL (CPU_TAG_RXBYTECOUNT=0) = %d, want 80 (8+72)", got)
 	}
@@ -206,7 +206,7 @@ func TestNIC16BitRXPaddingAndIRQ(t *testing.T) {
 		t.Fatalf("RegNICIMS after draining = 0x%04X, want 0", got)
 	}
 	a.WriteReg16(RegCPUCtrl, CPUCtrlTagRXByteCountBit)
-	n.InjectRXFrame(shortEth, 3)
+	n.InjectRXFrameWithReason(shortEth, 3, 0)
 	if got := a.ReadReg16(RegNICRXRDRL); got != 8+64 {
 		t.Fatalf("RXRDRL (CPU_TAG_RXBYTECOUNT=1) = %d, want 72 (8+64)", got)
 	}
@@ -239,19 +239,19 @@ func TestNIC16BitRXPaddingAndIRQ(t *testing.T) {
 	// Flood queue up to headroom and ensure control frame (01:80:C2:00:00:00) still preempts behind slot 0.
 	a.WriteReg16(RegNICRXCMDR, 1)
 	for range soc.MaxNICRXQueueDepth - soc.NICRXControlHeadroom {
-		if !n.InjectRXFrame(shortEth, 1) {
-			t.Fatal("InjectRXFrame unexpectedly failed before reaching headroom cap")
+		if !n.InjectRXFrameWithReason(shortEth, 1, 0) {
+			t.Fatal("InjectRXFrameWithReason unexpectedly failed before reaching headroom cap")
 		}
 	}
-	if n.InjectRXFrame(shortEth, 1) {
-		t.Fatal("InjectRXFrame unexpectedly succeeded past headroom cap")
+	if n.InjectRXFrameWithReason(shortEth, 1, 0) {
+		t.Fatal("InjectRXFrameWithReason unexpectedly succeeded past headroom cap")
 	}
 	if n.core.RXQueueLen() != soc.MaxNICRXQueueDepth-soc.NICRXControlHeadroom {
 		t.Fatalf("rxQueue flood cap = %d, want %d", n.core.RXQueueLen(), soc.MaxNICRXQueueDepth-soc.NICRXControlHeadroom)
 	}
 	bpdu := bytes.Clone(shortEth)
 	copy(bpdu[0:6], []byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x00})
-	if !n.InjectRXFrame(bpdu, 4) {
+	if !n.InjectRXFrameWithReason(bpdu, 4, 0) {
 		t.Fatal("control frame should bypass flood cap using reserved headroom")
 	}
 	a.WriteReg16(RegNICRXCMDR, 1) // consume slot 0 -> BPDU should now be staged!
@@ -364,8 +364,8 @@ func TestNIC16BitRingBoundsAndNICReset(t *testing.T) {
 	a.WriteReg16(RegTableAccessCtrl, TableCmdWrite|TableTypeL2)
 	txDMA16(n, xdata, 0x0300*8, pkt)
 	a.WriteReg16(RegNICTXCMDR, 1)
-	if !n.InjectRXFrame(eth, 1) {
-		t.Fatal("InjectRXFrame before NICResetBit failed")
+	if !n.InjectRXFrameWithReason(eth, 1, 0) {
+		t.Fatal("InjectRXFrameWithReason before NICResetBit failed")
 	}
 
 	a.WriteReg16(RegChipReset, NICResetBit)

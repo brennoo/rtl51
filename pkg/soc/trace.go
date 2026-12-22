@@ -4,10 +4,8 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"io"
-	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
@@ -133,7 +131,7 @@ type TraceEvent struct {
 
 // Tracer writes filtered SoC and fabric trace events with zero overhead when nil or disabled.
 type Tracer struct {
-	mask   atomic.Uint32
+	mask   TraceMask
 	mu     sync.Mutex
 	out    io.Writer
 	format TraceFormat
@@ -141,17 +139,16 @@ type Tracer struct {
 
 // NewTracer constructs a Tracer writing events matching mask to out in format.
 func NewTracer(out io.Writer, mask TraceMask, format TraceFormat) *Tracer {
-	t := &Tracer{
+	return &Tracer{
+		mask:   mask,
 		out:    out,
 		format: format,
 	}
-	t.mask.Store(uint32(mask))
-	return t
 }
 
 // Enabled reports whether cat has any bit active in t's mask. Safe to call on a nil receiver.
 func (t *Tracer) Enabled(cat TraceMask) bool {
-	return t != nil && (TraceMask(t.mask.Load())&cat) != 0
+	return t != nil && (t.mask&cat) != 0
 }
 
 // Mask returns the active trace category mask. Safe to call on a nil receiver.
@@ -159,15 +156,7 @@ func (t *Tracer) Mask() TraceMask {
 	if t == nil {
 		return 0
 	}
-	return TraceMask(t.mask.Load())
-}
-
-// SetMask atomically replaces t's enabled trace category mask. Safe to call on a nil receiver.
-func (t *Tracer) SetMask(mask TraceMask) {
-	if t == nil {
-		return
-	}
-	t.mask.Store(uint32(mask))
+	return t.mask
 }
 
 // EmitCPU populates CPU context from cpu (when non-nil and not already set) and delegates to Emit.
@@ -270,13 +259,4 @@ func formatTraceLine(ev TraceEvent, format TraceFormat) ([]byte, error) {
 	}
 	b.WriteByte('\n')
 	return []byte(b.String()), nil
-}
-
-// TraceCategories returns all canonical trace category names in mask bit order.
-func TraceCategories() []string {
-	out := make([]string, 0, len(traceCategories))
-	for _, cat := range traceCategories {
-		out = append(out, cat.name)
-	}
-	return slices.Clip(out)
 }

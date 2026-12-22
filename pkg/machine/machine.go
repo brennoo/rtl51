@@ -276,13 +276,6 @@ func (m *Machine) CyclesPerSecond() uint64 {
 	return m.Fabric.CyclesPerSecond()
 }
 
-// EmulatedMicros returns the monotonic emulated time elapsed since power-on in microseconds.
-func (m *Machine) EmulatedMicros() uint64 {
-	m.stateMu.Lock()
-	defer m.stateMu.Unlock()
-	return m.emulatedMicrosLocked()
-}
-
 func (m *Machine) advanceEmulatedTimeLocked(targetCycle uint64) {
 	rate := m.secRate
 	if rate == 0 && m.Fabric != nil {
@@ -439,7 +432,6 @@ func (m *Machine) CPUMAC() ([6]byte, bool) {
 func (m *Machine) SetPcap(p *soc.PcapSink) {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
-	m.Ports.SetPcapClock(m.emulatedMicrosLocked)
 	m.Ports.SetPcap(p)
 }
 

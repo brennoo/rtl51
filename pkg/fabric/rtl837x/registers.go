@@ -132,7 +132,6 @@ const (
 
 // RegVLANPortEgrTag (0x6738) 2-bit per-port CVLAN egress tag modes [SDK].
 const (
-	EgressTagOriginal       = regmap.RTL837xVLANPortEgrTagOriginal
 	EgressTagKeepFormat     = regmap.RTL837xVLANPortEgrTagKeepFormat
 	EgressTagPriority       = regmap.RTL837xVLANPortEgrTagPriority
 	EgressTagRealKeepFormat = regmap.RTL837xVLANPortEgrTagRealKeep

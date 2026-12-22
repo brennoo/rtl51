@@ -42,7 +42,6 @@ func TestTracerNilAndDisabledZeroAllocs(t *testing.T) {
 	if nilTracer.Enabled(TraceAll) || nilTracer.Mask() != 0 {
 		t.Fatal("nil Tracer must report disabled and mask 0")
 	}
-	nilTracer.SetMask(TraceAll)
 	nilTracer.Emit(TraceReg, TraceEvent{Op: "read", Addr: 1, HasAddr: true})
 
 	var buf bytes.Buffer
@@ -130,20 +129,13 @@ func TestTracerTextAndJSONLEncoding(t *testing.T) {
 	}
 }
 
-func TestTracerConcurrentSetMaskAndEmit(t *testing.T) {
+func TestTracerConcurrentEmit(t *testing.T) {
 	var buf bytes.Buffer
 	tr := NewTracer(&buf, TraceAll, TraceText)
 	var wg sync.WaitGroup
-	for i := range 6 {
+	for range 6 {
 		wg.Go(func() {
 			for j := range 200 {
-				if j%20 == 0 {
-					if (i+j)%2 == 0 {
-						tr.SetMask(TraceAll)
-					} else {
-						tr.SetMask(0)
-					}
-				}
 				tr.Emit(TraceReg, TraceEvent{Op: "read", Addr: uint32(j), HasAddr: true})
 			}
 		})

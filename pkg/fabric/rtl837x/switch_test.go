@@ -855,12 +855,12 @@ func TestSwitchMulticastEntries(t *testing.T) {
 	}
 }
 
-// Port 9 egress feeds NIC.InjectRXFrame, which wraps it in the RX descriptor and 0x8899 tag.
+// Port 9 egress feeds NIC.InjectRXFrameWithReason, which wraps it in the RX descriptor and 0x8899 tag.
 func TestSwitchCPUEgressThroughNIC(t *testing.T) {
 	sw, a := newVendorSwitch(t, chip8373)
 	nic := NewNIC(a)
 	e := egressTo(t, sw.Ingress(2, eth(bcast, macA, -1, 0x0806)), CPUPort)
-	nic.InjectRXFrame(e.Frame, e.SrcPort)
+	nic.InjectRXFrameWithReason(e.Frame, e.SrcPort, e.Reason)
 	pkt := make([]byte, 64)
 	nic.Core().ReadRXDMA(0, pkt, 0, len(pkt))
 	if pkt[3] != 2 || binary.BigEndian.Uint16(pkt[20:22]) != RTLTagEtherType || binary.BigEndian.Uint16(pkt[26:28]) != 2 {

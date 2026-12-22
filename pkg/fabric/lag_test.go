@@ -136,19 +136,3 @@ func TestSelectLAGMemberAndApplyLAG(t *testing.T) {
 		t.Fatalf("TrunkOf(16) = %#x, want 0", got)
 	}
 }
-
-func TestIsLACP(t *testing.T) {
-	raw := make([]byte, 60)
-	copy(raw[0:6], []byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x02})
-	binary.BigEndian.PutUint16(raw[12:14], 0x8809)
-	lacp, _ := ParseFrame(raw)
-	if !IsLACP(&lacp) {
-		t.Fatal("expected LACP frame to match IsLACP")
-	}
-
-	binary.BigEndian.PutUint16(raw[12:14], 0x8808) // PAUSE on 01:80:C2:00:00:01 or wrong etype on :02
-	nonLACP, _ := ParseFrame(raw)
-	if IsLACP(&nonLACP) || IsLACP(nil) {
-		t.Fatal("non-LACP / nil unexpectedly matched IsLACP")
-	}
-}

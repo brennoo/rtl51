@@ -171,7 +171,7 @@ func TestAttachIngressLearnsAndEgresses(t *testing.T) {
 		t.Fatalf("source not learned on port 4 at hashed slot %d: idx=%d port=%d", wantIdx, i, p)
 	}
 	if f.NIC.Core().RXQueueLen() == 0 {
-		t.Fatalf("CPU did not receive the flooded frame via NIC.InjectRXFrame")
+		t.Fatalf("CPU did not receive the flooded frame via NIC.InjectRXFrameWithReason")
 	}
 
 	other := [6]byte{0x02, 0, 0, 0, 0, 0x22}

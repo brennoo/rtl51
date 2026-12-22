@@ -90,13 +90,3 @@ func TrunkOf(groups []LAGGroup, port uint8) uint16 {
 	}
 	return 0
 }
-
-// IsLACP reports whether f carries the IEEE 802.3ad Slow Protocols / LACP multicast DA
-// (01:80:C2:00:00:02) and EtherType 0x8809.
-func IsLACP(f *Frame) bool {
-	if f == nil || f.Etype != 0x8809 {
-		return false
-	}
-	kind, idx := ClassifyRMA(f.Dst())
-	return kind == RMAReserved && idx == 0x02
-}

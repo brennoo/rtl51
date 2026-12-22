@@ -307,12 +307,6 @@ func (n *NICCore) readRXDMA(ringOff int, xdata []byte, addr uint16, count int, c
 	}
 }
 
-// InjectRXFrame wraps ethFrame in an 8-byte 0x8899 v4 CPU tag and 8-byte RX ring descriptor
-// and stages or queues it for DW8051 consumption. It returns false when dropped.
-func (n *NICCore) InjectRXFrame(ethFrame []byte, srcPort byte) bool {
-	return n.InjectRXFrameWithReason(ethFrame, srcPort, 0)
-}
-
 // InjectRXFrameWithReason wraps ethFrame in an 8-byte RX ring descriptor and optional 0x8899 v4 CPU
 // tag carrying reason, staging or queuing it for DW8051 consumption. It returns false when dropped.
 func (n *NICCore) InjectRXFrameWithReason(ethFrame []byte, srcPort, reason byte) bool {
@@ -570,12 +564,20 @@ func (n *NICCore) ClearIntStatus(mask uint32) {
 	n.rxIntSts.And(^mask)
 }
 
-// PumpIRQ asserts External Interrupt 1 (TCON.3 / IE1) when rxIEEnabled and RXIS are both set.
+// PumpIRQ asserts External Interrupt 1 (TCON.3 / IE1) when rxIEEnabled, RXIS, and IE.EX1 are all set,
+// emitting a rising-edge TraceIRQ event when enabled.
 func (n *NICCore) PumpIRQ(cpu *mcs51.CPU, rxIEEnabled bool) {
 	if !rxIEEnabled || (n.rxIntSts.Load()&n.cfg.RXIntBit) == 0 {
 		return
 	}
-	PumpEX1IRQWithTracer(cpu, true, true, n.tracer.Load(), "nic-rx")
+	if (cpu.RawSFR(mcs51.SFR_IE) & (1 << 2)) == 0 {
+		return
+	}
+	tcon := cpu.RawSFR(mcs51.SFR_TCON)
+	if (tcon & (1 << 3)) != 0 {
+		return
+	}
+	updateTCONIRQ(cpu, tcon|(1<<3), n.tracer.Load(), "assert", "nic-rx", "EX1/IE1")
 }
 
 func (n *NICCore) stageNextRXLocked() {

@@ -118,7 +118,7 @@ func TestPortMuxCPUMACAndPcap(t *testing.T) {
 		t.Fatalf("VLAN IPv4 ObserveCPUTX = (%X, %v), want (%X, true)", mac, ok, v4Src)
 	}
 	emuMicros = 400
-	mux.RecordCPURX(testEthFrame(dst, slowSrc, -1, 0x0806), 2)
+	mux.RecordCPURXWithReason(testEthFrame(dst, slowSrc, -1, 0x0806), 2, 0, true)
 	mux.EnqueueIngress(1, testEthFrame(dst, slowSrc, -1, 0x0806))
 	var drained int
 	emuMicros = 500
