@@ -34,11 +34,11 @@ func buildSyntheticRTL8367TXMachine(t *testing.T, chipID uint16, frame []byte) *
 	words8 := byte((len(pkt) + 7) / 8)
 
 	code := []byte{
-		0x75, rtl8367.SFR_NIC_DATA_H, 0x02,
-		0x75, rtl8367.SFR_NIC_DATA_L, 0x00,
-		0x75, rtl8367.SFR_NIC_RING_H, 0x80 | byte(rtl8367.NICRXRingBytes>>8),
-		0x75, rtl8367.SFR_NIC_RING_L, 0x00,
-		0x75, rtl8367.SFR_NIC_CTRL, words8,
+		0x75, soc.SFR_NIC_DATA_H, 0x02,
+		0x75, soc.SFR_NIC_DATA_L, 0x00,
+		0x75, soc.SFR_NIC_RING_H, 0x80 | byte(rtl8367.NICRXRingBytes>>8),
+		0x75, soc.SFR_NIC_RING_L, 0x00,
+		0x75, soc.SFR_NIC_CTRL, words8,
 		0x75, soc.SFR_REG_ADDRH, byte(rtl8367.RegNICTXCMDR >> 8),
 		0x75, soc.SFR_REG_ADDRL, byte(rtl8367.RegNICTXCMDR & 0xFF),
 		0x75, soc.SFR_REG_WR_H, 0x00,
@@ -51,6 +51,7 @@ func buildSyntheticRTL8367TXMachine(t *testing.T, chipID uint16, frame []byte) *
 	copy(raw[2:], code)
 
 	m, err := machine.New(raw, firmware.ImageInfo{
+		Profile:        firmware.ProfileTPLinkEasySmart,
 		Kind:           firmware.ImageKindFullManaged,
 		ChipFamily:     chip.FamilyRTL8367,
 		ExpectedChipID: uint32(chipID),
@@ -66,6 +67,7 @@ func buildSyntheticRTL8367TXMachine(t *testing.T, chipID uint16, frame []byte) *
 
 func TestRTL8367BoardDefaultsAndSoftResetViaReg1322(t *testing.T) {
 	m5, err := machine.New(bytes.Repeat([]byte{0xFF}, 0x80000), firmware.ImageInfo{
+		Profile:        firmware.ProfileTPLinkEasySmart,
 		Kind:           firmware.ImageKindFullManaged,
 		ChipFamily:     chip.FamilyRTL8367,
 		ExpectedChipID: uint32(rtl8367.ChipIDRTL8367C),
@@ -78,6 +80,7 @@ func TestRTL8367BoardDefaultsAndSoftResetViaReg1322(t *testing.T) {
 	}
 
 	m8, err := machine.New(bytes.Repeat([]byte{0xFF}, 0x80000), firmware.ImageInfo{
+		Profile:        firmware.ProfileTPLinkEasySmart,
 		Kind:           firmware.ImageKindFullManaged,
 		ChipFamily:     chip.FamilyRTL8367,
 		ExpectedChipID: uint32(rtl8367.ChipIDRTL8370B),
@@ -139,6 +142,7 @@ func TestRTL8367BoardDefaultsAndSoftResetViaReg1322(t *testing.T) {
 
 	var uart bytes.Buffer
 	m, err := machine.New(raw, firmware.ImageInfo{
+		Profile:        firmware.ProfileTPLinkEasySmart,
 		Kind:           firmware.ImageKindFullManaged,
 		ChipFamily:     chip.FamilyRTL8367,
 		ExpectedChipID: uint32(rtl8367.ChipIDRTL8367C),
@@ -467,6 +471,7 @@ func TestRTL8367PortMIBAccountingAndDrops(t *testing.T) {
 	raw[3] = 0xFE
 
 	m, err := machine.New(raw, firmware.ImageInfo{
+		Profile:        firmware.ProfileTPLinkEasySmart,
 		Kind:           firmware.ImageKindFullManaged,
 		ChipFamily:     chip.FamilyRTL8367,
 		ExpectedChipID: uint32(rtl8367.ChipIDRTL8370B),
@@ -584,6 +589,7 @@ func TestRTL8367ResetModesClearAllVolatileState(t *testing.T) {
 			var traceBuf bytes.Buffer
 			tr := soc.NewTracer(&traceBuf, soc.TraceReset, soc.TraceJSONL)
 			m, err := machine.New(raw, firmware.ImageInfo{
+				Profile:        firmware.ProfileTPLinkEasySmart,
 				Kind:           firmware.ImageKindFullManaged,
 				ChipFamily:     chip.FamilyRTL8367,
 				ExpectedChipID: uint32(rtl8367.ChipIDRTL8370B),
@@ -753,6 +759,7 @@ func TestRTL8367NICResetBitPreservesSwitchcoreAndCPU(t *testing.T) {
 	var traceBuf bytes.Buffer
 	tr := soc.NewTracer(&traceBuf, soc.TraceReset, soc.TraceJSONL)
 	m, err := machine.New(raw, firmware.ImageInfo{
+		Profile:        firmware.ProfileTPLinkEasySmart,
 		Kind:           firmware.ImageKindFullManaged,
 		ChipFamily:     chip.FamilyRTL8367,
 		ExpectedChipID: uint32(rtl8367.ChipIDRTL8367C),

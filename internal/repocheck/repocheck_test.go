@@ -189,9 +189,8 @@ func TestPackageImportDAG(t *testing.T) {
 	root := repoRoot(t)
 
 	allowedByPkg := map[string]map[string]bool{
-		"pkg/mcs51":       {},
-		"pkg/chip":        {},
-		"pkg/chip/regmap": {},
+		"pkg/mcs51": {},
+		"pkg/chip":  {},
 		"pkg/board": {
 			"pkg/chip": true,
 		},
@@ -214,18 +213,16 @@ func TestPackageImportDAG(t *testing.T) {
 			"pkg/soc":   true,
 		},
 		"pkg/fabric/rtl837x": {
-			"pkg/mcs51":       true,
-			"pkg/chip":        true,
-			"pkg/chip/regmap": true,
-			"pkg/soc":         true,
-			"pkg/fabric":      true,
+			"pkg/mcs51":  true,
+			"pkg/chip":   true,
+			"pkg/soc":    true,
+			"pkg/fabric": true,
 		},
 		"pkg/fabric/rtl8367": {
-			"pkg/mcs51":       true,
-			"pkg/chip":        true,
-			"pkg/chip/regmap": true,
-			"pkg/soc":         true,
-			"pkg/fabric":      true,
+			"pkg/mcs51":  true,
+			"pkg/chip":   true,
+			"pkg/soc":    true,
+			"pkg/fabric": true,
 		},
 		"pkg/machine": {
 			"pkg/mcs51":          true,

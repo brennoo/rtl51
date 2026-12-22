@@ -7,7 +7,6 @@ import (
 
 	socconf "github.com/brennoo/rtl51/internal/conformance/soc"
 	"github.com/brennoo/rtl51/pkg/chip"
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl8367"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
 	"github.com/brennoo/rtl51/pkg/firmware"
@@ -51,16 +50,16 @@ func newRTL837xInstance(t *testing.T, model chip.ModelSpec, portA, portB uint8) 
 	f := m.Fabric.(*rtl837x.Fabric)
 	seedVLAN1 := func() {
 		allPorts := uint32(model.FrontPortMask) | (uint32(1) << model.CPUPort)
-		f.ASIC.VLANTable[1] = regmap.RTL837xVLANTableIVLBit | allPorts | (allPorts << 10)
+		f.ASIC.VLANTable[1] = rtl837x.VLANTableIVLBit | allPorts | (allPorts << 10)
 		f.ASIC.Regs[rtl837x.RegVLANCtrl] = 1 << 2
 		f.ASIC.Regs[rtl837x.RegVLANPortIgrFltr] = allPorts
 		for p := range uint16(5) {
 			f.ASIC.Regs[rtl837x.RegVLANPortPVID+4*p] = 0x001001
 		}
 		f.ASIC.Regs[rtl837x.RegExtCPUCtrl] = rtl837x.CPUPort
-		f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
-		f.ASIC.Regs[rtl837x.RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
-		f.ASIC.Regs[rtl837x.RegCPUTagCtrl] = regmap.RTL837xCPUTagIntEnBit
+		f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= rtl837x.NICRXCtrlEnBit
+		f.ASIC.Regs[rtl837x.RegNICTXCtrl] |= rtl837x.NICTXCtrlEnBit
+		f.ASIC.Regs[rtl837x.RegCPUTagCtrl] = rtl837x.CPUTagIntEnBit
 		f.ASIC.Regs[rtl837x.RegCPUTagAwareCtrl] = 1 << rtl837x.CPUPort
 	}
 	seedVLAN1()
@@ -110,6 +109,7 @@ func newRTL837xInstance(t *testing.T, model chip.ModelSpec, portA, portB uint8) 
 func newRTL8367Instance(t *testing.T, model chip.ModelSpec, portA, portB uint8) socconf.Instance {
 	t.Helper()
 	m, err := machine.New(buildIdleImage(), firmware.ImageInfo{
+		Profile:        firmware.ProfileTPLinkEasySmart,
 		Kind:           firmware.ImageKindFullManaged,
 		ChipFamily:     chip.FamilyRTL8367,
 		ExpectedChipID: model.ID,

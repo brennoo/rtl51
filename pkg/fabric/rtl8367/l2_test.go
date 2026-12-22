@@ -183,10 +183,7 @@ func TestL2TableAccessMethods(t *testing.T) {
 }
 
 func TestL2AgingStaticAndLinkDownFlush(t *testing.T) {
-	f, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B)}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	f := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B)}, fabric.Callbacks{})
 	for p := range uint8(4) {
 		f.SetPortAttached(p, true)
 	}
@@ -251,10 +248,7 @@ func TestL2AgingStaticAndLinkDownFlush(t *testing.T) {
 }
 
 func TestL2FlushLearnLimitsAndBlocks(t *testing.T) {
-	f, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B)}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	f := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B)}, fabric.Callbacks{})
 	cpu := CPUPortForChip(ChipIDRTL8370B)
 	for p := range uint8(maxFrontPorts) {
 		f.SetPortAttached(p, true)
@@ -371,10 +365,7 @@ func TestL2FlushLearnLimitsAndBlocks(t *testing.T) {
 }
 
 func TestL2FlushFIDUsesStoredFIDNotLiveCVLAN(t *testing.T) {
-	f, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B)}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	f := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B)}, fabric.Callbacks{})
 	cpu := CPUPortForChip(ChipIDRTL8370B)
 	f.SetPortAttached(0, true)
 	f.SetPortAttached(1, true)

@@ -97,7 +97,7 @@ Cable emulated switches together over localhost UDP and capture traffic across a
 | Package | Role | Highlights |
 | :--- | :--- | :--- |
 | `pkg/mcs51` | 8051 CPU | DW8051 core, `PSBANK` code banking, timers 0–2 (incl. T0 Mode 3), `CKCON`, idle mode, 2-level IRQ preemption |
-| `pkg/chip` | Silicon metadata | Family descriptors, capabilities, chip IDs, `pkg/chip/regmap` register/bit constants |
+| `pkg/chip` | Silicon metadata | Family descriptors, capabilities, chip IDs |
 | `pkg/board` | Physical boards | Front-to-chip port maps and physical board profiles (HRUI, TP-Link, `RTLPlayground`) |
 | `pkg/firmware` | Image tools | Auto-detects chip/board/IP/passwords, OTP provisioning, TP-Link `SignCheck`, checksums, standalone `.bin` boot |
 | `pkg/soc` | Shared SoC | SPI NOR flash + OTP, code banker, UART0, SFR register buses, `NICCore` DMA, `PortMux`, `Tracer`, `UnsupportedTracker`, `pcapng` |

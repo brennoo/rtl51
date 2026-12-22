@@ -58,12 +58,12 @@ func (a *ASIC) PortAcceptFrameType(port uint8) fabric.AcceptFrameType {
 }
 
 // PortEgressTagMode returns the per-port egress tag mode from RegPort0MiscCfg (0x000E + (port<<5)) bits [5:4].
-func (a *ASIC) PortEgressTagMode(port uint8) uint8 {
+func (a *ASIC) PortEgressTagMode(port uint8) fabric.EgressTagMode {
 	if port >= mibMaxPorts {
-		return EgressTagOriginal
+		return fabric.EgressTagOriginal
 	}
 	reg := RegPort0MiscCfg + (uint16(port) << 5)
-	return uint8((a.Regs[reg] & PortMiscCfgEgressModeMask) >> PortMiscCfgEgressModeShift)
+	return fabric.EgressTagMode((a.Regs[reg] & PortMiscCfgEgressModeMask) >> PortMiscCfgEgressModeShift)
 }
 
 // PortIsolationMask returns the 11-bit allowed egress port mask configured for chip port.

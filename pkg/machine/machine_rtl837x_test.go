@@ -309,6 +309,7 @@ func TestSoCInterruptDrivenUARTTX(t *testing.T) {
 	copy(vendorRaw[2:], vendorCode[:])
 	var vendorOut bytes.Buffer
 	vendorM, err := New(vendorRaw, firmware.ImageInfo{
+		Profile:        firmware.ProfileRealtekOEM,
 		Kind:           firmware.ImageKindFullManaged,
 		ChipFamily:     chip.FamilyRTL837x,
 		ExpectedChipID: chip.IDRTL8373,

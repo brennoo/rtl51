@@ -27,14 +27,11 @@ func FuzzSwitchIngressAndCPUTX(f *testing.F) {
 		if chipSel&1 != 0 {
 			chipID = ChipIDRTL8367C
 		}
-		fab, err := New(fabric.Config{
+		fab := New(fabric.Config{
 			ChipID:      uint32(chipID),
 			SwitchMAC:   [6]byte{0x02, 0x50, 0x45, 0, 0, 0x99},
 			Unsupported: soc.NewUnsupportedTracker(nil),
 		}, fabric.Callbacks{})
-		if err != nil {
-			t.Fatalf("New failed: %v", err)
-		}
 		a, sw := fab.ASIC, fab.Switch
 		for p := range uint8(maxFrontPorts) {
 			attached := len(cfg) == 0 || (cfg[int(p)%len(cfg)]&(1<<(p&7))) != 0
@@ -119,13 +116,10 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 		if chipSel&1 != 0 {
 			chipID = ChipIDRTL8367C
 		}
-		fab, err := New(fabric.Config{
+		fab := New(fabric.Config{
 			ChipID:      uint32(chipID),
 			Unsupported: soc.NewUnsupportedTracker(nil),
 		}, fabric.Callbacks{})
-		if err != nil {
-			t.Fatalf("New failed: %v", err)
-		}
 		a := fab.ASIC
 		regs := []uint16{
 			RegTableAccessCtrl, RegTableAccessAddr, RegTableWriteData0, RegTableWriteData0 + 1, RegTableWriteData0 + 2,

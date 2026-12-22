@@ -47,7 +47,7 @@ type Fabric struct {
 }
 
 // New constructs an RTL837x Fabric instance from cfg and cb.
-func New(cfg fabric.Config, cb fabric.Callbacks) (*Fabric, error) {
+func New(cfg fabric.Config, cb fabric.Callbacks) *Fabric {
 	asic := NewASIC(cfg.ChipID)
 	asic.SetTracer(cfg.Tracer)
 	asic.unsupported = cfg.Unsupported
@@ -74,12 +74,12 @@ func New(cfg fabric.Config, cb fabric.Callbacks) (*Fabric, error) {
 		ASIC:   asic,
 		NIC:    nic,
 		Switch: sw,
-	}, nil
+	}
 }
 
 // NewFabric is the fabric.Constructor entry point registered for chip.FamilyRTL837x.
 func NewFabric(cfg fabric.Config, cb fabric.Callbacks) (fabric.Fabric, error) {
-	return New(cfg, cb)
+	return New(cfg, cb), nil
 }
 
 // Topology returns the resolved RTL8372 / RTL8373 chip port geometry.

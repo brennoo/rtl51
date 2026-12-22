@@ -3,7 +3,6 @@ package firmware
 import (
 	"bytes"
 	"encoding/binary"
-	"fmt"
 	"net"
 	"slices"
 
@@ -31,11 +30,7 @@ func (rtlPlaygroundProfile) Match(data []byte, kind ContainerKind, hdr *RuntimeH
 func (rtlPlaygroundProfile) PopulateInfo(data []byte, info *ImageInfo) {
 	info.Kind = ImageKindFullRTLPlayground
 	info.ChipFamily = chip.FamilyRTL837x
-	otpAlgo, err := detectOTPAlgo(data, info.Container, info.Header)
-	if err != nil {
-		info.Warnings = append(info.Warnings, fmt.Sprintf("OTP algorithm detection skipped: %v", err))
-	}
-	info.OTPAlgo = otpAlgo
+	populateOTP(data, info)
 	info.SerialBaud = 115200
 	info.IP = detectRTLPlaygroundIP(data)
 	if name, chipID, portMap, macOff, ok := parseRTLPlaygroundMachine(data); ok {

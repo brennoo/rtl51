@@ -50,6 +50,7 @@ func BenchmarkMachineStepBatch(b *testing.B) {
 		{
 			name: "rtl8367",
 			info: firmware.ImageInfo{
+				Profile:        firmware.ProfileTPLinkEasySmart,
 				Kind:           firmware.ImageKindFullManaged,
 				ChipFamily:     chip.FamilyRTL8367,
 				ExpectedChipID: uint32(rtl8367.ChipIDRTL8370B),

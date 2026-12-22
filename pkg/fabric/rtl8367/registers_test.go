@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
@@ -29,10 +28,7 @@ func newTestCPUHarness(t *testing.T, chipID uint16, code []byte) *testCPUHarness
 	fc := soc.NewFlashController(soc.FlashMedia{Data: raw})
 	banker := soc.NewCodeBanker(fc)
 	cpu := mcs51.NewCPU(banker.ReadCode)
-	f, err := New(fabric.Config{ChipID: uint32(chipID)}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New(0x%04X): %v", chipID, err)
-	}
+	f := New(fabric.Config{ChipID: uint32(chipID)}, fabric.Callbacks{})
 	banker.AttachCPU(cpu)
 	fc.AttachSFRs(cpu)
 	f.AttachCPU(cpu)
@@ -250,10 +246,7 @@ func TestGPHYOCPPatchReadyHandshake(t *testing.T) {
 }
 
 func TestPortStatusAndTopology(t *testing.T) {
-	f5, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8367C)}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New(RTL8367C): %v", err)
-	}
+	f5 := New(fabric.Config{ChipID: uint32(ChipIDRTL8367C)}, fabric.Callbacks{})
 	topo5 := f5.Topology()
 	if topo5.NumChipPorts != 8 || topo5.CPUPort != 7 || topo5.FrontPortMask != 0x001F {
 		t.Fatalf("RTL8367C topology = %+v", topo5)
@@ -267,10 +260,7 @@ func TestPortStatusAndTopology(t *testing.T) {
 		t.Fatalf("out-of-range port 5 status = 0x%04X, want 0", got)
 	}
 
-	f8, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B)}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New(RTL8370B): %v", err)
-	}
+	f8 := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B)}, fabric.Callbacks{})
 	topo8 := f8.Topology()
 	if topo8.NumChipPorts != 11 || topo8.CPUPort != 10 || topo8.FrontPortMask != 0x00FF {
 		t.Fatalf("RTL8370B topology = %+v", topo8)
@@ -454,10 +444,7 @@ func TestMIBCountersReadAndReset(t *testing.T) {
 
 func TestUnsupportedReporting(t *testing.T) {
 	tracker := soc.NewUnsupportedTracker(nil)
-	fab, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B), Unsupported: tracker}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New failed: %v", err)
-	}
+	fab := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B), Unsupported: tracker}, fabric.Callbacks{})
 	a, sw := fab.ASIC, fab.Switch
 	a.SetPortAttached(0, true)
 	a.SetPortAttached(1, true)
@@ -630,10 +617,7 @@ func TestRTL8367SSiliconDefaultsIPMCAndLUT(t *testing.T) {
 
 func TestMirroringSwitchMACAndRTCT(t *testing.T) {
 	baseMAC := [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
-	fab, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8367C), SwitchMAC: baseMAC}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New failed: %v", err)
-	}
+	fab := New(fabric.Config{ChipID: uint32(ChipIDRTL8367C), SwitchMAC: baseMAC}, fabric.Callbacks{})
 	a, sw := fab.ASIC, fab.Switch
 	a.SetPortAttached(0, true)
 	a.SetPortAttached(1, true)
@@ -642,21 +626,21 @@ func TestMirroringSwitchMACAndRTCT(t *testing.T) {
 	// 1. SwitchMAC sync via 0x1209..0x120B (visible immediately before Ingress and cleared on Reset)
 	//    + CPU-bound mirror exclusion.
 	regMAC := [6]byte{0x06, 0x83, 0x67, 0x10, 0x5E, 0x05}
-	a.WriteReg16(regmap.RTL8367RegSwitchMAC0, 0x5E05)
-	a.WriteReg16(regmap.RTL8367RegSwitchMAC1, 0x6710)
-	a.WriteReg16(regmap.RTL8367RegSwitchMAC2, 0x0683)
+	a.WriteReg16(RegSwitchMAC0, 0x5E05)
+	a.WriteReg16(RegSwitchMAC1, 0x6710)
+	a.WriteReg16(RegSwitchMAC2, 0x0683)
 	if got := fab.SwitchMAC(); got != regMAC {
 		t.Fatalf("Fabric.SwitchMAC() before Ingress = %x, want %x", got, regMAC)
 	}
-	a.WriteReg16(regmap.RTL8367RegMirrorSrcMask, 1<<0)
-	a.WriteReg16(regmap.RTL8367RegMirrorCtrl, (4<<4)|0x0200) // RX mirror port 0 -> port 4
+	a.WriteReg16(RegMirrorSrcMask, 1<<0)
+	a.WriteReg16(RegMirrorCtrl, (4<<4)|0x0200) // RX mirror port 0 -> port 4
 
 	cpuFrame := make([]byte, 64)
 	copy(cpuFrame[0:6], regMAC[:])
 	copy(cpuFrame[6:12], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01})
 	cpuFrame[12], cpuFrame[13] = 0x08, 0x00
 	out := sw.Ingress(0, cpuFrame)
-	if len(out) != 1 || out[0].Port != sw.cpuPort {
+	if len(out) != 1 || out[0].Port != sw.asic.cpuPort {
 		t.Fatalf("CPU-bound frame should trap to CPU without mirror, got %+v", out)
 	}
 
@@ -712,8 +696,8 @@ func TestMirroringSwitchMACAndRTCT(t *testing.T) {
 	a.WriteReg16(RegMSTI0Ctrl0, 0xFFFF)
 
 	// 3. Port-to-port and CPUTX TX mirror: monitor TX on port 1 -> mirror to port 4.
-	a.WriteReg16(regmap.RTL8367RegMirrorSrcMask, 1<<1)
-	a.WriteReg16(regmap.RTL8367RegMirrorCtrl, (4<<4)|0x0400) // TX mirror port 1 -> port 4
+	a.WriteReg16(RegMirrorSrcMask, 1<<1)
+	a.WriteReg16(RegMirrorCtrl, (4<<4)|0x0400) // TX mirror port 1 -> port 4
 	out = sw.Ingress(0, p2p)
 	hitP1, hitMirror = false, false
 	for _, eg := range out {
@@ -781,10 +765,7 @@ func TestMirroringSwitchMACAndRTCT(t *testing.T) {
 func TestEX0PortLinkInterruptGatingAnd8051Vector(t *testing.T) {
 	var traceBuf bytes.Buffer
 	tr := soc.NewTracer(&traceBuf, soc.TraceIRQ, soc.TraceText)
-	fab, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B), Tracer: tr}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	fab := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B), Tracer: tr}, fabric.Callbacks{})
 	a := fab.ASIC
 	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
 	fab.AttachCPU(cpu)

@@ -1,11 +1,8 @@
 package rtl8367
 
-import (
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
-	"github.com/brennoo/rtl51/pkg/fabric"
-)
+import "github.com/brennoo/rtl51/pkg/fabric"
 
-const trunkMaxGroups = regmap.RTL8367PortTrunkMaxGroups
+const trunkMaxGroups = 3
 
 // TrunkMembers returns the front chip ports assigned to trunk group (0=ports 0..3, 1=ports 4..7, 2=ports 8..10).
 func (a *ASIC) TrunkMembers(group uint8) uint16 {
@@ -26,7 +23,7 @@ func (a *ASIC) SetTrunkMembers(group uint8, mask uint16) {
 
 // TrunkHashSelect returns the global 7-bit trunk distribution selector from RegPortTrunkCtrl (0x08CF).
 func (a *ASIC) TrunkHashSelect() uint8 {
-	return uint8(a.Regs[RegPortTrunkCtrl] & regmap.RTL8367PortTrunkHashMask)
+	return uint8(a.Regs[RegPortTrunkCtrl] & PortTrunkHashMask)
 }
 
 // LAGGroups returns all hardware trunk groups paired with the global trunk hash selector.

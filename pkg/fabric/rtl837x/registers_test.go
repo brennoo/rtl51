@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
@@ -275,11 +274,11 @@ func TestASICPowerOnDefaultsAndRNG(t *testing.T) {
 	if a.Regs[RegReset] != ResetDefault {
 		t.Fatalf("RegReset = 0x%08X, want 0x%08X", a.Regs[RegReset], ResetDefault)
 	}
-	if got := a.ReadReg(RegChipInfo); got != regmap.RTL837xChipInfoDefault {
-		t.Fatalf("locked RegChipInfo = 0x%08X, want 0x%08X", got, regmap.RTL837xChipInfoDefault)
+	if got := a.ReadReg(RegChipInfo); got != ChipInfoDefault {
+		t.Fatalf("locked RegChipInfo = 0x%08X, want 0x%08X", got, ChipInfoDefault)
 	}
-	if a.Regs[RegL2PortLimitAct] != regmap.RTL837xL2LimitActDefault {
-		t.Fatalf("RegL2PortLimitAct = %d, want %d", a.Regs[RegL2PortLimitAct], regmap.RTL837xL2LimitActDefault)
+	if a.Regs[RegL2PortLimitAct] != L2LimitActDefault {
+		t.Fatalf("RegL2PortLimitAct = %d, want %d", a.Regs[RegL2PortLimitAct], L2LimitActDefault)
 	}
 	if a.Regs[RegLinksPause] != 1<<CPUPort || a.Regs[RegLinksRXPause] != 1<<CPUPort {
 		t.Fatalf("pause defaults = (TX=0x%08X, RX=0x%08X), want 0x%08X",
@@ -406,10 +405,7 @@ func TestStandaloneASICResetBits(t *testing.T) {
 func TestClkCtrlDynamicCyclesPerSecond(t *testing.T) {
 	var traceBuf bytes.Buffer
 	tr := soc.NewTracer(&traceBuf, soc.TraceReg, soc.TraceText)
-	fab, err := New(fabric.Config{ChipID: chip8373, Tracer: tr}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	fab := New(fabric.Config{ChipID: chip8373, Tracer: tr}, fabric.Callbacks{})
 	a := fab.ASIC
 
 	if a.Regs[RegClkCtrl] != ClkCtrlDefault {
@@ -464,10 +460,7 @@ func TestClkCtrlDynamicCyclesPerSecond(t *testing.T) {
 func TestEX0PortLinkInterruptGating(t *testing.T) {
 	var traceBuf bytes.Buffer
 	tr := soc.NewTracer(&traceBuf, soc.TraceIRQ, soc.TraceText)
-	fab, err := New(fabric.Config{ChipID: chip8373, Tracer: tr}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	fab := New(fabric.Config{ChipID: chip8373, Tracer: tr}, fabric.Callbacks{})
 	a := fab.ASIC
 	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
 	a.AttachSFRs(cpu)

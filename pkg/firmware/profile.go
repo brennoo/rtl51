@@ -234,30 +234,12 @@ func profileByID(id ProfileID) (Profile, bool) {
 	return nil, false
 }
 
-func resolveProfile(info ImageInfo) (Profile, bool) {
-	if info.Profile != ProfileUnknown {
-		return profileByID(info.Profile)
+func populateOTP(data []byte, info *ImageInfo) {
+	otpAlgo, err := detectOTPAlgo(data, info.Container, info.Header)
+	if err != nil {
+		info.Warnings = append(info.Warnings, fmt.Sprintf("OTP algorithm detection skipped: %v", err))
 	}
-	if info.Header != nil {
-		if p, matched, err := validateHeaderWith(specificProfiles, *info.Header); matched && err == nil {
-			return p, true
-		}
-		if info.Header.Magic == 0 && info.Header.PayloadSum != 0 {
-			return oemProfile{}, true
-		}
-	}
-	switch info.Kind {
-	case ImageKindFullManaged, ImageKindUpdate:
-		return oemProfile{}, true
-	case ImageKindFullRTLPlayground:
-		return rtlPlaygroundProfile{}, true
-	case ImageKindFullUnmanaged:
-		return unmanagedProfile{}, true
-	}
-	if info.SerialPassword != "" {
-		return oemProfile{}, true
-	}
-	return nil, false
+	info.OTPAlgo = otpAlgo
 }
 
 func defaultFlashImage(raw []byte) FlashImage {
@@ -305,7 +287,7 @@ func provisionOTP(img *FlashImage, algo OTPAlgo) error {
 
 // ProvisionFlash clones raw and populates SPI NOR UID/OTP defaults according to the image's profile.
 func ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, error) {
-	if prof, ok := resolveProfile(info); ok {
+	if prof, ok := profileByID(info.Profile); ok {
 		if fp, ok := prof.(FlashProvisioner); ok {
 			return fp.ProvisionFlash(raw, info)
 		}
@@ -322,7 +304,7 @@ func ResolveBoard(info ImageInfo) (board.Profile, bool) {
 	if len(info.BoardPortMap) > 0 {
 		return board.RTLPlayground(info.BoardName, info.BoardPortMap), true
 	}
-	if prof, ok := resolveProfile(info); ok {
+	if prof, ok := profileByID(info.Profile); ok {
 		if br, ok := prof.(BoardResolver); ok {
 			return br.ResolveBoard(info)
 		}
@@ -332,7 +314,7 @@ func ResolveBoard(info ImageInfo) (board.Profile, bool) {
 
 // ReadLiveIP inspects live 8051 XDATA or flash NVRAM to read the switch's configured IPv4 address.
 func ReadLiveIP(info ImageInfo, xdata, flash []byte) (ip [4]byte, dhcpPending, ok bool) {
-	if prof, ok := resolveProfile(info); ok {
+	if prof, ok := profileByID(info.Profile); ok {
 		if lr, ok := prof.(LiveIPReader); ok {
 			return lr.ReadLiveIP(xdata, flash)
 		}

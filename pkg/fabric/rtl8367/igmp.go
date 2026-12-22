@@ -1,9 +1,6 @@
 package rtl8367
 
-import (
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
-	"github.com/brennoo/rtl51/pkg/fabric"
-)
+import "github.com/brennoo/rtl51/pkg/fabric"
 
 // UnknownMCBehavior encodes per-port action for unknown multicast packets not matching an RMA or LUT entry.
 type UnknownMCBehavior uint8
@@ -88,7 +85,7 @@ func (a *ASIC) IPMCAllowed(port uint8, f *fabric.Frame, da [6]byte) bool {
 	if a.chipID != ChipIDRTL8367C || port >= mibMaxPorts {
 		return true
 	}
-	if a.Regs[IGMPPortCtrlReg(port)]&regmap.RTL8367IGMPPortCtrlIPMCEnBit != 0 {
+	if a.Regs[IGMPPortCtrlReg(port)]&IGMPPortCtrlIPMCEnBit != 0 {
 		return true
 	}
 	cfg3 := a.Regs[RegIGMPMLDCfg3]
@@ -108,7 +105,7 @@ func (a *ASIC) IPMCAllowed(port uint8, f *fabric.Frame, da [6]byte) bool {
 		}
 		return false
 	}
-	if f.Etype == 0x86DD && da[0] == 0x33 && da[1] == 0x33 && len(f.Body) >= 42 {
+	if f.Etype == 0x86DD && fabric.IsIPv6MulticastMAC(da[:]) && len(f.Body) >= 42 {
 		l3 := f.Body[2:]
 		if l3[0]>>4 == 6 && l3[24] == 0xFF && l3[25] == 0x02 && cfg3&0x0020 != 0 {
 			return true

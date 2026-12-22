@@ -137,7 +137,7 @@ func (tplinkProfile) PopulateInfo(data []byte, info *ImageInfo) {
 		}
 	}
 
-	info.SignCheck = inspectSignCheck(data, info.Container, info.Kind)
+	info.SignCheck = inspectSignCheck(data, info.Container)
 }
 
 func (tplinkProfile) SeedExpandedNVRAM(full []byte, info ImageInfo) error {

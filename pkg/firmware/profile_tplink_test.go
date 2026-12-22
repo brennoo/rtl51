@@ -650,10 +650,6 @@ func TestTPLinkFactoryAndSignCheckMetadata(t *testing.T) {
 		if len(ovInfo.Warnings) != 1 || !strings.Contains(ovInfo.Warnings[0], "unbootable update layout") {
 			t.Fatalf("Warnings(oversized update) = %v, want unbootable update layout warning", ovInfo.Warnings)
 		}
-		// Kind == ImageKindUpdate also triggers the same update-expansion validation as machine.New.
-		if sc := inspectSignCheck(oversizedUpd, ContainerUnknown, ImageKindUpdate); sc.PatchedOnBoot || !strings.Contains(sc.Status, "unbootable update") {
-			t.Fatalf("inspectSignCheck(ImageKindUpdate) = %+v, want unpatched unbootable-update status", sc)
-		}
 
 		// Even when info.Container is left unset (ContainerUnknown), ProvisionFlash must resolve framing
 		// from raw directly and leave ContainerUpdate untouched rather than patching without checksum repair.

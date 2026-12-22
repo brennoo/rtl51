@@ -101,10 +101,7 @@ func TestGPHYDefaultsAndWindowCoherence(t *testing.T) {
 }
 
 func TestPortSpeedDuplexPauseAndBMSR(t *testing.T) {
-	f, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B)}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	f := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B)}, fabric.Callbacks{})
 	a := f.ASIC
 	const p = uint8(2)
 	_, bmcrReg := directPHYReg(p, OCPMIIBMCR)
@@ -229,10 +226,7 @@ func TestSwitchAdminDisabledGating(t *testing.T) {
 	bpduMAC := [6]byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x00}
 	bcastMAC := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 
-	f, err := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B), SwitchMAC: swMAC}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	f := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B), SwitchMAC: swMAC}, fabric.Callbacks{})
 	for p := range uint8(4) {
 		f.SetPortAttached(p, true)
 	}

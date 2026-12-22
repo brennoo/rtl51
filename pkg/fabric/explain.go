@@ -113,3 +113,31 @@ func (e Explain) Emit(t *soc.Tracer) {
 		Fields: e,
 	})
 }
+
+// EmitExplain constructs and emits an Explain trace event when t has TraceSwitch enabled.
+// Safe when t is nil or f is nil (e.g. runt frames).
+func EmitExplain(t *soc.Tracer, family string, srcPort uint8, fromCPU bool, raw []byte, f *Frame, vid, memberMask uint16, action Action, dropReason, trapReason string, out []soc.Egress) {
+	if !t.Enabled(soc.TraceSwitch) {
+		return
+	}
+	exp := Explain{
+		Family:      family,
+		SrcPort:     srcPort,
+		FromCPU:     fromCPU,
+		DA:          FormatMAC(raw),
+		SA:          "00:00:00:00:00:00",
+		Classified:  vid,
+		Action:      action,
+		DropReason:  dropReason,
+		TrapReason:  trapReason,
+		MemberMask:  memberMask,
+		EgressPorts: BuildEgressDecisions(out),
+	}
+	if len(raw) >= 12 {
+		exp.SA = FormatMAC(raw[6:12])
+	}
+	if f != nil && f.Tagged {
+		exp.OuterVID = f.TCI & 0x0FFF
+	}
+	exp.Emit(t)
+}

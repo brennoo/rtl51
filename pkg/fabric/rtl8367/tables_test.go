@@ -132,12 +132,9 @@ func TestSwitchL2ForwardingAndTrapping(t *testing.T) {
 
 			// 11. SwitchResetBit (0x0002) clears learned MAC table and NIC state without triggering soft reset.
 			var softResets int
-			f, err := New(fabric.Config{ChipID: uint32(tc.chipID), SwitchMAC: swMAC}, fabric.Callbacks{
+			f := New(fabric.Config{ChipID: uint32(tc.chipID), SwitchMAC: swMAC}, fabric.Callbacks{
 				OnSoftReset: func() { softResets++ },
 			})
-			if err != nil {
-				t.Fatalf("New: %v", err)
-			}
 			f.SetPortAttached(tc.frontB, true)
 			f.Ingress(tc.frontB, makeEthFrame(macA, macB, 0x0800))
 			f.InjectCPURX(makeEthFrame(bcastMAC, macB, 0x0806), tc.frontB, 0)
@@ -160,14 +157,11 @@ func TestSwitchCPUTXExplainActions(t *testing.T) {
 
 	var buf bytes.Buffer
 	tr := soc.NewTracer(&buf, soc.TraceSwitch, soc.TraceJSONL)
-	f, err := New(fabric.Config{
+	f := New(fabric.Config{
 		ChipID:    uint32(ChipIDRTL8370B),
 		SwitchMAC: swMAC,
 		Tracer:    tr,
 	}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
 	f.SetPortAttached(0, true)
 	f.SetPortAttached(1, true)
 	// Learn macA on port 0 so Allow=true can forward directly to port 0.

@@ -140,13 +140,13 @@ func TestBootEmulatorRearmsFastBootAfterSoftReset(t *testing.T) {
 		0xD8, 0xFE, // DJNZ R0, $
 		0xD9, 0xFA, // DJNZ R1, 0x0004
 		0xDA, 0xF6, // DJNZ R2, 0x0002
-		0x75, rtl837x.SFR_REG_ADDRH, byte(rtl837x.RegReset >> 8),
-		0x75, rtl837x.SFR_REG_ADDRL, byte(rtl837x.RegReset),
-		0x75, rtl837x.SFR_DATA_24, 0,
-		0x75, rtl837x.SFR_DATA_16, 0,
-		0x75, rtl837x.SFR_DATA_8, 0,
-		0x75, rtl837x.SFR_DATA_0, byte(rtl837x.ResetChipBit),
-		0x75, rtl837x.SFR_EXEC_GO, rtl837x.ExecWriteReg,
+		0x75, soc.SFR_REG_ADDRH, byte(rtl837x.RegReset >> 8),
+		0x75, soc.SFR_REG_ADDRL, byte(rtl837x.RegReset),
+		0x75, soc.SFR_DATA_24, 0,
+		0x75, soc.SFR_DATA_16, 0,
+		0x75, soc.SFR_DATA_8, 0,
+		0x75, soc.SFR_DATA_0, byte(rtl837x.ResetChipBit),
+		0x75, soc.SFR_EXEC_GO, soc.ExecWriteReg,
 		0x80, 0xFE, // SJMP $
 	}
 	raw := make([]byte, 0x80000)
@@ -294,6 +294,7 @@ func TestBootEmulatorDynamicPacingSamplesClockPerBatch(t *testing.T) {
 	raw[0], raw[1] = 0x00, 0x40
 
 	m, err := machine.New(raw, firmware.ImageInfo{
+		Profile:        firmware.ProfileTPLinkEasySmart,
 		Kind:           firmware.ImageKindFullManaged,
 		ChipFamily:     chip.FamilyRTL8367,
 		ExpectedChipID: uint32(chip.IDRTL8370B),

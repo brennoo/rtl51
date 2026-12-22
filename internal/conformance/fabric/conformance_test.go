@@ -6,7 +6,6 @@ import (
 
 	fabricconf "github.com/brennoo/rtl51/internal/conformance/fabric"
 	"github.com/brennoo/rtl51/pkg/chip"
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl8367"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
@@ -15,9 +14,9 @@ import (
 
 func enableRTL837xNICAndTrap(a *rtl837x.ASIC) {
 	a.Regs[rtl837x.RegExtCPUCtrl] = rtl837x.CPUPort
-	a.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
-	a.Regs[rtl837x.RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
-	a.Regs[rtl837x.RegCPUTagCtrl] = regmap.RTL837xCPUTagIntEnBit
+	a.Regs[rtl837x.RegNICRXCtrl] |= rtl837x.NICRXCtrlEnBit
+	a.Regs[rtl837x.RegNICTXCtrl] |= rtl837x.NICTXCtrlEnBit
+	a.Regs[rtl837x.RegCPUTagCtrl] = rtl837x.CPUTagIntEnBit
 	a.Regs[rtl837x.RegCPUTagAwareCtrl] = 1 << rtl837x.CPUPort
 	a.Regs[rtl837x.RegVLANPortEgrTag] = 0
 }
@@ -29,7 +28,7 @@ func prepareRTL837xVendorL2(f fabric.Fabric) {
 	topo := rf.Topology()
 	allPorts := uint32(topo.FrontPortMask) | (uint32(1) << topo.CPUPort)
 
-	a.VLANTable[1] = regmap.RTL837xVLANTableIVLBit | allPorts | (allPorts << 10)
+	a.VLANTable[1] = rtl837x.VLANTableIVLBit | allPorts | (allPorts << 10)
 	a.Regs[rtl837x.RegVLANCtrl] = 1 << 2
 	a.Regs[rtl837x.RegVLANPortIgrFltr] = allPorts
 	for p := range uint16(5) {
@@ -125,13 +124,13 @@ func readRTL8367PortLink(f fabric.Fabric, port uint8) fabricconf.PortLinkState {
 
 func configureRTL837xVLAN(f fabric.Fabric, vid, mbr, untag uint16) {
 	a := f.(*rtl837x.Fabric).ASIC
-	a.VLANTable[vid&0x0FFF] = regmap.RTL837xVLANTableIVLBit | uint32(mbr&0x3FF) | (uint32(untag&0x3FF) << 10)
+	a.VLANTable[vid&0x0FFF] = rtl837x.VLANTableIVLBit | uint32(mbr&0x3FF) | (uint32(untag&0x3FF) << 10)
 }
 
 func setRTL837xPortVLAN(f fabric.Fabric, port uint8, pvid uint16, aft fabric.AcceptFrameType, ingressFilter bool) {
 	a := f.(*rtl837x.Fabric).ASIC
 	a.Regs[rtl837x.RegVLANCtrl] |= 1 << 2
-	a.Regs[rtl837x.RegVLANPortEgrTag] &^= regmap.RTL837xVLANPortEgrTagModeMask << (2 * port)
+	a.Regs[rtl837x.RegVLANPortEgrTag] &^= rtl837x.VLANPortEgrTagModeMask << (2 * port)
 	pvidReg := rtl837x.RegVLANPortPVID + 4*uint16(port>>1)
 	shift := 12 * (port & 1)
 	a.Regs[pvidReg] = (a.Regs[pvidReg] &^ (0xFFF << shift)) | (uint32(pvid&0xFFF) << shift)
@@ -233,9 +232,9 @@ func setRTL837xPortLearnLimit(f fabric.Fabric, port uint8, limit uint16, dropOnO
 	a := f.(*rtl837x.Fabric).ASIC
 	a.Regs[rtl837x.RegL2PortLearnLimit+4*uint16(port)] = uint32(limit)
 	if dropOnOver {
-		a.Regs[rtl837x.RegL2PortLimitAct] = regmap.RTL837xL2LimitActDrop
+		a.Regs[rtl837x.RegL2PortLimitAct] = rtl837x.L2LimitActDrop
 	} else {
-		a.Regs[rtl837x.RegL2PortLimitAct] = regmap.RTL837xL2LimitActForward
+		a.Regs[rtl837x.RegL2PortLimitAct] = rtl837x.L2LimitActForward
 	}
 }
 
@@ -325,7 +324,7 @@ func setRTL8367RMAAction(f fabric.Fabric, index uint8, action fabric.RMAAction) 
 	}
 	a := f.(*rtl8367.Fabric).ASIC
 	v := a.ReadReg16(reg)
-	a.WriteReg16(reg, (v&^regmap.RTL8367RMAOpMask)|(uint16(action&3)<<regmap.RTL8367RMAOpShift))
+	a.WriteReg16(reg, (v&^rtl8367.RMAOpMask)|(uint16(action&3)<<rtl8367.RMAOpShift))
 }
 
 func setRTL837xLAGGroup(f fabric.Fabric, group uint8, memberMask uint16, hashSel uint8) {
@@ -495,7 +494,7 @@ func TestFabricConformance(t *testing.T) {
 				a := f.(*rtl837x.Fabric).ASIC
 				enableRTL837xNICAndTrap(a)
 				// Conformance PortAdminDisableAndLinkSpeed verifies dst-admin-disabled without link-down auto-flush.
-				a.Regs[rtl837x.RegL2Ctrl] |= regmap.RTL837xL2CtrlLinkDownAgeoutDisBit
+				a.Regs[rtl837x.RegL2Ctrl] |= rtl837x.L2CtrlLinkDownAgeoutDisBit
 				return f
 			},
 			PrepareL2:           prepareRTL837xVendorL2,
@@ -536,7 +535,7 @@ func TestFabricConformance(t *testing.T) {
 				a := f.(*rtl837x.Fabric).ASIC
 				enableRTL837xNICAndTrap(a)
 				// Conformance PortAdminDisableAndLinkSpeed verifies dst-admin-disabled without link-down auto-flush.
-				a.Regs[rtl837x.RegL2Ctrl] |= regmap.RTL837xL2CtrlLinkDownAgeoutDisBit
+				a.Regs[rtl837x.RegL2Ctrl] |= rtl837x.L2CtrlLinkDownAgeoutDisBit
 				return f
 			},
 			PrepareL2:           prepareRTL837xVendorL2,

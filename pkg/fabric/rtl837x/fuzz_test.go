@@ -16,15 +16,12 @@ func newFuzzFabric(t *testing.T, chipSel byte, switchMAC [6]byte, tracer *soc.Tr
 	if chipSel&1 != 0 {
 		chipID = chip8372
 	}
-	fab, err := New(fabric.Config{
+	fab := New(fabric.Config{
 		ChipID:      chipID,
 		SwitchMAC:   switchMAC,
 		Tracer:      tracer,
 		Unsupported: soc.NewUnsupportedTracker(nil),
 	}, fabric.Callbacks{})
-	if err != nil {
-		t.Fatalf("New failed: %v", err)
-	}
 	return fab
 }
 
@@ -85,7 +82,7 @@ func FuzzSwitchIngressAndCPUTX(f *testing.F) {
 				}
 				frame := ops[i+6 : i+6+flen]
 				i += 6 + flen
-				out := sw.CPUTX(frame, CPUTag{Allow: allow, Flags: flags, PortMask: mask}, hasTag)
+				out := sw.CPUTX(frame, soc.CPUTag{Allow: allow, Flags: flags, PortMask: mask}, hasTag)
 				for _, e := range out {
 					if e.Port >= numChipPorts || len(e.Frame) < 14 {
 						t.Fatalf("invalid CPUTX egress %+v", e)

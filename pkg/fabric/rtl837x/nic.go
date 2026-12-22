@@ -3,25 +3,14 @@ package rtl837x
 import (
 	"bytes"
 
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
+	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
-// NIC SFR addresses (from rtl837x_sfr.h).
 const (
-	SFR_NIC_DATA_L byte = soc.SFR_NIC_DATA_L
-	SFR_NIC_DATA_H byte = soc.SFR_NIC_DATA_H
-	SFR_NIC_RING_L byte = soc.SFR_NIC_RING_L
-	SFR_NIC_RING_H byte = soc.SFR_NIC_RING_H
-	SFR_NIC_CTRL   byte = soc.SFR_NIC_CTRL
-)
-
-const (
-	NICRXRingBytes  = 0x2800 // 0x0000..0x27FF (slots 0x000..0x4FF, 8 bytes/slot)
-	NICTXRingBytes  = 0x17F8 // 0x2800..0x3FF7 (slots 0x500..0x7FE, 767 slots * 8 bytes)
-	RTLTagEtherType = soc.RTLTagEtherType
-	RTLTagVersion   = soc.RTLTagVersion
+	NICRXRingBytes = 0x2800 // 0x0000..0x27FF (slots 0x000..0x4FF, 8 bytes/slot)
+	NICTXRingBytes = 0x17F8 // 0x2800..0x3FF7 (slots 0x500..0x7FE, 767 slots * 8 bytes)
 )
 
 // NIC emulates the RTL8372/RTL8373 CPU port ring buffer DMA engine over soc.NICCore.
@@ -31,7 +20,7 @@ type NIC struct {
 
 	// OnTXFrame is invoked whenever the 8051 transmits an Ethernet frame: eth has its 0x8899 CPU tag
 	// already stripped (when CPU tag aware) and requested checksums offloaded; tag/hasTag are the parsed fields.
-	OnTXFrame func(eth []byte, tag CPUTag, hasTag bool)
+	OnTXFrame func(eth []byte, tag soc.CPUTag, hasTag bool)
 
 	// SwitchMAC returns the switch's own MAC address for RXPPS unicast filtering.
 	SwitchMAC func() [6]byte
@@ -43,7 +32,7 @@ func NewNIC(asic *ASIC) *NIC {
 	n.core = soc.NewNICCore(soc.NICConfig{
 		RXRingBytes:         NICRXRingBytes,
 		TXRingBytes:         NICTXRingBytes,
-		TXBaseSlot:          uint16(regmap.RTL837xNICRXStopDefault + 1),
+		TXBaseSlot:          uint16(NICRXStopDefault + 1),
 		DescLenOffset:       4,
 		DescLenBigEndian:    false,
 		MinRXTaggedLen:      68,
@@ -62,14 +51,14 @@ func (n *NIC) ShouldInsertCPUTag(reason byte) bool {
 		return true
 	}
 	ctrl := n.asic.Regs[RegCPUTagCtrl]
-	if ctrl&regmap.RTL837xCPUTagIntEnBit == 0 {
+	if ctrl&CPUTagIntEnBit == 0 {
 		return false
 	}
-	mode := (ctrl >> regmap.RTL837xCPUTagIntInsertShift) & regmap.RTL837xCPUTagInsertMask
+	mode := (ctrl >> CPUTagIntInsertShift) & CPUTagInsertMask
 	switch mode {
-	case regmap.RTL837xCPUTagInsertAll:
+	case CPUTagInsertAll:
 		return true
-	case regmap.RTL837xCPUTagInsertTrap:
+	case CPUTagInsertTrap:
 		return reason != 0
 	default:
 		return false
@@ -91,8 +80,8 @@ func (n *NIC) applyRingBoundsWithBase(txBaseOverride uint16, useOverride bool) {
 	if n.asic == nil {
 		return
 	}
-	rxStop := n.asic.Regs[RegNICRXBuffCtrl] & regmap.RTL837xNICRingStopMask
-	txStop := n.asic.Regs[RegNICBuffSizeCtrl] & regmap.RTL837xNICRingStopMask
+	rxStop := n.asic.Regs[RegNICRXBuffCtrl] & NICRingStopMask
+	txStop := n.asic.Regs[RegNICBuffSizeCtrl] & NICRingStopMask
 	rxBytes := int(rxStop+1) * 8
 	txBase := uint16(rxStop + 1)
 	var txBytes int
@@ -123,7 +112,7 @@ func (n *NIC) Reset() {
 // active CSR bounds and resetting the TX base/pointer (0x7884/0x7890) to 0x0400 until a subsequent 0x7848 write re-latches rxStop+1.
 func (n *NIC) SoftReset() {
 	n.core.Reset()
-	n.applyRingBoundsWithBase(uint16(regmap.RTL837xNICSoftResetTXSlot), true)
+	n.applyRingBoundsWithBase(uint16(NICSoftResetTXSlot), true)
 }
 
 // AttachSFRs hooks SFR_NIC_CTRL (0xB7) onto cpu for XDATA <-> NIC ring DMA transfers.
@@ -169,11 +158,11 @@ func (n *NIC) HandleASICWrite(reg uint16, val uint32) {
 		if (val & 1) != 0 {
 			n.asic.Regs[RegNICTXCmd] = 0
 			txCtrl := n.asic.Regs[RegNICTXCtrl]
-			if txCtrl&regmap.RTL837xNICTXCtrlEnBit == 0 {
+			if txCtrl&NICTXCtrlEnBit == 0 {
 				return
 			}
 			frames := n.core.DrainTX()
-			if txCtrl&regmap.RTL837xNICTXCtrlLoopbackBit != 0 {
+			if txCtrl&NICTXCtrlLoopbackBit != 0 {
 				for _, f := range frames {
 					n.InjectRXFrameWithReason(f.Eth, CPUPort, 0)
 				}
@@ -191,7 +180,7 @@ func (n *NIC) HandleASICWrite(reg uint16, val uint32) {
 }
 
 func rxMTUBytes(rxCtrl uint32) int {
-	switch (rxCtrl >> regmap.RTL837xNICRXCtrlMTUShift) & regmap.RTL837xNICRXCtrlMTUMask {
+	switch (rxCtrl >> NICRXCtrlMTUShift) & NICRXCtrlMTUMask {
 	case 1:
 		return 2048
 	case 2, 3:
@@ -205,21 +194,22 @@ func rxAccepts(rxCtrl uint32, ethFrame []byte, swMAC [6]byte) bool {
 	if len(ethFrame) < 14 {
 		return false
 	}
-	if rxCtrl&regmap.RTL837xNICRXCtrlAllBit != 0 {
+	if rxCtrl&NICRXCtrlAllBit != 0 {
 		return true
 	}
-	if etype, _, _, _, ok := soc.ParseEthernet(ethFrame); ok && etype == 0x0806 && rxCtrl&regmap.RTL837xNICRXCtrlARPBit != 0 {
+	if etype, _, _, _, ok := soc.ParseEthernet(ethFrame); ok && etype == 0x0806 && rxCtrl&NICRXCtrlARPBit != 0 {
 		return true
 	}
-	if bytes.Equal(ethFrame[:6], bcastDA) {
-		return rxCtrl&regmap.RTL837xNICRXCtrlBCBit != 0
+	da := [6]byte(ethFrame[:6])
+	if fabric.IsBroadcastMAC(da) {
+		return rxCtrl&NICRXCtrlBCBit != 0
 	}
-	if ethFrame[0]&1 != 0 {
-		return rxCtrl&regmap.RTL837xNICRXCtrlMCBit != 0
+	if fabric.IsMulticastMAC(da) {
+		return rxCtrl&NICRXCtrlMCBit != 0
 	}
 	// [SDK rtk_nic_rxpps_t]: 0=DROPALL, 1=RXMATCHED, 2=RXUNMATCHED, 3=RXALL.
 	// [Inferred]: unicast DA matching compares against single SwitchMAC without phyPktHashFltr hashing.
-	switch (rxCtrl >> regmap.RTL837xNICRXCtrlPPSShift) & regmap.RTL837xNICRXCtrlPPSMask {
+	switch (rxCtrl >> NICRXCtrlPPSShift) & NICRXCtrlPPSMask {
 	case 0:
 		return false
 	case 1:
@@ -240,7 +230,7 @@ func (n *NIC) InjectRXFrameWithReason(ethFrame []byte, srcPort, reason byte) boo
 		return n.core.InjectRXFrameWithReason(ethFrame, srcPort, reason)
 	}
 	rxCtrl := n.asic.Regs[RegNICRXCtrl]
-	if rxCtrl&regmap.RTL837xNICRXCtrlEnBit == 0 {
+	if rxCtrl&NICRXCtrlEnBit == 0 {
 		return false
 	}
 	tagLen := 0
@@ -258,8 +248,8 @@ func (n *NIC) InjectRXFrameWithReason(ethFrame []byte, srcPort, reason byte) boo
 		return false
 	}
 	_, _, l3Err, l4Err := soc.ClassifyRXFrame(ethFrame, false, false)
-	if (l3Err && rxCtrl&regmap.RTL837xNICRXCtrlL3ErrBit == 0) ||
-		(l4Err && rxCtrl&regmap.RTL837xNICRXCtrlL4ErrBit == 0) {
+	if (l3Err && rxCtrl&NICRXCtrlL3ErrBit == 0) ||
+		(l4Err && rxCtrl&NICRXCtrlL4ErrBit == 0) {
 		return false
 	}
 	return n.core.InjectRXFrameWithReason(ethFrame, srcPort, reason)

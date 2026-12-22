@@ -1,9 +1,6 @@
 package rtl837x
 
-import (
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
-	"github.com/brennoo/rtl51/pkg/fabric"
-)
+import "github.com/brennoo/rtl51/pkg/fabric"
 
 const (
 	l2NumBuckets = 1024
@@ -33,7 +30,7 @@ func L2HashBucket(keyA, keyB uint32) int {
 
 func l2ScopeBits(vid uint16, fid uint8, ivl bool) uint32 {
 	if ivl {
-		return regmap.RTL837xL2Word1IVLBit | ((uint32(vid) & 0x0FFF) << 16)
+		return L2Word1IVLBit | ((uint32(vid) & 0x0FFF) << 16)
 	}
 	return uint32(fid&0x0F) << 16
 }
@@ -182,47 +179,8 @@ func (a *ASIC) freeL2SlotFor(keyA, keyB uint32) int {
 	return -1
 }
 
-// flushL2DynamicPorts clears all dynamic unicast entries learned on ports in pmask without
-// consulting RegL2FlushMode/RegL2FlushXID.
-func (a *ASIC) flushL2DynamicPorts(pmask uint16) {
-	for i := range a.highestL2Idx + 1 {
-		rec := a.L2Table[i]
-		if !l2RecValid(rec) || l2KindOf(rec) != l2Unicast || (rec[2]>>16)&1 != 0 {
-			continue
-		}
-		if (pmask>>l2EntryPort(rec))&1 != 0 {
-			a.putL2(i, [3]uint32{})
-		}
-	}
-}
-
-// flushLinkDownPort removes dynamic unicast L2 entries on port (or its LAG when the last
-// link-up member goes down) when LINKDOWN_AGEOUT (RegL2Ctrl bit 4, active-low) is enabled.
-func (a *ASIC) flushLinkDownPort(port uint8) {
-	if a.Regs[RegL2Ctrl]&regmap.RTL837xL2CtrlLinkDownAgeoutDisBit != 0 {
-		return
-	}
-	pmask := uint16(1) << port
-	if trunk := a.trunkOf(port); trunk != 0 {
-		if (uint16(a.Regs[RegLinksSts]) & trunk) != 0 {
-			return
-		}
-		pmask = trunk
-	}
-	a.flushL2DynamicPorts(pmask)
-}
-
-// flushL2 runs L2_TBL_FLUSH_CMD on the ports in pmask: dynamic unicast entries, static ones too with
-// FLUSH_TYPE (0x53DC bit 2), narrowed by FLUSH_MODE 1 (VID) or 2 (FID) from 0x53E0 [SDK][RS].
-func (a *ASIC) flushL2(pmask uint32) {
-	mode, xid := a.Regs[RegL2FlushMode], a.Regs[RegL2FlushXID]
-	filter := fabric.FlushFilter{
-		PortMask:      uint16(pmask),
-		Mode:          fabric.FlushMode(mode & 3),
-		IncludeStatic: mode&4 != 0,
-		VID:           uint16(xid & 0x0FFF),
-		FID:           uint8((xid >> 16) & 0x0F),
-	}
+// FlushL2 clears unicast LUT entries matching filter.
+func (a *ASIC) FlushL2(filter fabric.FlushFilter) {
 	for i := range a.highestL2Idx + 1 {
 		rec := a.L2Table[i]
 		if !l2RecValid(rec) || l2KindOf(rec) != l2Unicast {
@@ -230,7 +188,7 @@ func (a *ASIC) flushL2(pmask uint32) {
 		}
 		var vid uint16
 		var fid uint8
-		if rec[1]&regmap.RTL837xL2Word1IVLBit != 0 {
+		if rec[1]&L2Word1IVLBit != 0 {
 			vid = uint16((rec[1] >> 16) & 0x0FFF)
 			fid = uint8((a.VLANTable[vid] >> 20) & 0x0F)
 		} else {
@@ -245,12 +203,41 @@ func (a *ASIC) flushL2(pmask uint32) {
 	}
 }
 
+// flushLinkDownPort removes dynamic unicast L2 entries on port (or its LAG when the last
+// link-up member goes down) when LINKDOWN_AGEOUT (RegL2Ctrl bit 4, active-low) is enabled.
+func (a *ASIC) flushLinkDownPort(port uint8) {
+	if a.Regs[RegL2Ctrl]&L2CtrlLinkDownAgeoutDisBit != 0 {
+		return
+	}
+	pmask := uint16(1) << port
+	if trunk := a.trunkOf(port); trunk != 0 {
+		if (uint16(a.Regs[RegLinksSts]) & trunk) != 0 {
+			return
+		}
+		pmask = trunk
+	}
+	a.FlushL2(fabric.FlushFilter{PortMask: pmask, Mode: fabric.FlushByPort})
+}
+
+// flushL2 runs L2_TBL_FLUSH_CMD on the ports in pmask: dynamic unicast entries, static ones too with
+// FLUSH_TYPE (0x53DC bit 2), narrowed by FLUSH_MODE 1 (VID) or 2 (FID) from 0x53E0 [SDK][RS].
+func (a *ASIC) flushL2(pmask uint32) {
+	mode, xid := a.Regs[RegL2FlushMode], a.Regs[RegL2FlushXID]
+	a.FlushL2(fabric.FlushFilter{
+		PortMask:      uint16(pmask),
+		Mode:          fabric.FlushMode(mode & 3),
+		IncludeStatic: mode&4 != 0,
+		VID:           uint16(xid & 0x0FFF),
+		FID:           uint8((xid >> 16) & 0x0F),
+	})
+}
+
 func (a *ASIC) handleL2TableAccess(entry int, isWrite bool) {
 	// Physical RTL8372 keeps ENTRY_CLR (bit 18), READ_MTHD, and PORT_NUM sticky across operations
 	// (Horaco probe: 0x4140C -> next write 0x41000; SDK dal_rtl8373_lut.c clears bit 18 in software).
 	ctrlBits := a.Regs[RegTblData0] & 0x007FC000
 	if isWrite {
-		if a.Regs[RegTblData0]&regmap.RTL837xTblData0EntryClrBit != 0 {
+		if a.Regs[RegTblData0]&TblData0EntryClrBit != 0 {
 			if entry >= 0 && entry < len(a.L2Table) {
 				a.putL2(entry, [3]uint32{})
 				a.Regs[RegTblData0] = ctrlBits | (1 << 12) | l2TblAddrBits(entry)
@@ -300,7 +287,7 @@ func (a *ASIC) handleL2TableAccess(entry int, isWrite bool) {
 
 	case 2, 3, 4, 5, 6, 7:
 		// Wraps like HW: end-of-table is an index below start (SDK dal_rtl8373_l2_addr_next_get, vendor mac.cgi).
-		spa := uint8((ctrlBits >> regmap.RTL837xTblData0PortNumShift) & regmap.RTL837xTblData0PortNumMask)
+		spa := uint8((ctrlBits >> TblData0PortNumShift) & TblData0PortNumMask)
 		limit := a.highestL2Idx + 1
 		start := entry
 		if start >= limit {

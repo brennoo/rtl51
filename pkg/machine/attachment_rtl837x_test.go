@@ -9,7 +9,6 @@ import (
 
 	"github.com/brennoo/rtl51/pkg/board"
 	"github.com/brennoo/rtl51/pkg/chip"
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl837x"
 	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/soc"
@@ -42,9 +41,9 @@ func programRTL837xVendorRegs(a *rtl837x.ASIC) {
 	a.Regs[rtl837x.RegL2PortLimitAct] = 1
 	a.Regs[rtl837x.RegACLActCtrl+4*58] = 0x24
 	a.Regs[rtl837x.RegExtCPUCtrl] = rtl837x.CPUPort
-	a.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
-	a.Regs[rtl837x.RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
-	a.Regs[rtl837x.RegCPUTagCtrl] = regmap.RTL837xCPUTagIntEnBit
+	a.Regs[rtl837x.RegNICRXCtrl] |= rtl837x.NICRXCtrlEnBit
+	a.Regs[rtl837x.RegNICTXCtrl] |= rtl837x.NICTXCtrlEnBit
+	a.Regs[rtl837x.RegCPUTagCtrl] = rtl837x.CPUTagIntEnBit
 	a.Regs[rtl837x.RegCPUTagAwareCtrl] = uint32(cpuMask)
 	a.Regs[rtl837x.RegVLANPortEgrTag] = 0
 }
@@ -233,7 +232,7 @@ func TestBoardProfilesAndParsePortMap(t *testing.T) {
 	if got, ok := board.DefaultForChip(chip.FamilyRTL837x, chip.IDRTL8372); !ok || !slices.Equal(got.FrontToChip, board.HRUI4GT2SFP.FrontToChip) {
 		t.Fatalf("RTL8372 default = (%+v, %v), want %v", got, ok, board.HRUI4GT2SFP.FrontToChip)
 	}
-	if got, ok := firmware.ResolveBoard(firmware.ImageInfo{Header: &firmware.RuntimeHeader{PayloadSum: 0x04889A82}}); !ok || !slices.Equal(got.FrontToChip, board.HRUI4GT2XGT.FrontToChip) {
+	if got, ok := firmware.ResolveBoard(firmware.ImageInfo{Profile: firmware.ProfileRealtekOEM, Header: &firmware.RuntimeHeader{PayloadSum: 0x04889A82}}); !ok || !slices.Equal(got.FrontToChip, board.HRUI4GT2XGT.FrontToChip) {
 		t.Fatalf("HRRF board = (%+v, %v), want %v", got, ok, board.HRUI4GT2XGT.FrontToChip)
 	}
 
@@ -406,9 +405,9 @@ func TestPcapSinkHonorsCPUTagControlOnCPURX(t *testing.T) {
 	if et := binary.BigEndian.Uint16(untagged[12:14]); et != 0x8100 || binary.BigEndian.Uint16(untagged[16:18]) != 0x0806 {
 		t.Fatalf("INT_CPUTAG_EN=0 pcap ethertype = 0x%04X / inner 0x%04X, want 0x8100 / 0x0806", et, binary.BigEndian.Uint16(untagged[16:18]))
 	}
-	tagged := recordCPURX(regmap.RTL837xCPUTagIntEnBit)
-	if et := binary.BigEndian.Uint16(tagged[12:14]); et != rtl837x.RTLTagEtherType || binary.BigEndian.Uint16(tagged[20:22]) != 0x8100 {
-		t.Fatalf("INT_CPUTAG_EN=1 pcap ethertype = 0x%04X / inner 0x%04X, want 0x%04X / 0x8100", et, binary.BigEndian.Uint16(tagged[20:22]), rtl837x.RTLTagEtherType)
+	tagged := recordCPURX(rtl837x.CPUTagIntEnBit)
+	if et := binary.BigEndian.Uint16(tagged[12:14]); et != soc.RTLTagEtherType || binary.BigEndian.Uint16(tagged[20:22]) != 0x8100 {
+		t.Fatalf("INT_CPUTAG_EN=1 pcap ethertype = 0x%04X / inner 0x%04X, want 0x%04X / 0x8100", et, binary.BigEndian.Uint16(tagged[20:22]), soc.RTLTagEtherType)
 	}
 }
 

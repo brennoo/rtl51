@@ -240,9 +240,9 @@ func hasFullSignCheckSlot(data []byte, container ContainerKind) bool {
 // inspectSignCheck summarizes RSA-1024 SignCheck presence, verification status, and whether
 // booting the image via machine.New will rewrite SignCheck in memory.
 // ProvisionFlash rewrites SignCheck only on full-flash images (hasFullSignCheckSlot); on boot,
-// machine.New triggers ExpandUpdateToFull whenever Container == ContainerUpdate || Kind == ImageKindUpdate
+// machine.New triggers ExpandUpdateToFull whenever Container == ContainerUpdate
 // before calling ProvisionFlash, so update images are patched on boot iff validateUpdateLayout succeeds.
-func inspectSignCheck(data []byte, container ContainerKind, kind ImageKind) *SignCheckInfo {
+func inspectSignCheck(data []byte, container ContainerKind) *SignCheckInfo {
 	blobs := findPublicKeyBlobs(data)
 	var blobOffsets []int
 	if len(blobs) > 0 {
@@ -258,10 +258,10 @@ func inspectSignCheck(data []byte, container ContainerKind, kind ImageKind) *Sig
 		sig := data[tplinkSignOffset : tplinkSignOffset+tplinkSignLength]
 		sigPresent = slices.ContainsFunc(sig, func(b byte) bool { return b != 0xFF && b != 0x00 })
 		if len(blobs) > 0 {
-			sigVerified = verifyAnyPublicKeyBlob(blobs, defaultFlashImage(nil).UID, sig)
+			sigVerified = verifyAnyPublicKeyBlob(blobs, DefaultUIDV1, sig)
 		}
 	}
-	isUpdate := container == ContainerUpdate || kind == ImageKindUpdate
+	isUpdate := container == ContainerUpdate
 	var updateErr error
 	if isUpdate {
 		updateErr = validateUpdateLayout(data)
@@ -339,14 +339,10 @@ func (tplinkProfile) ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, err
 	}
 
 	if hdr != nil {
-		payloadSum, err := CalcPayloadSum(img.Data, ContainerFull, hdr.Length)
+		updatedHdr, encHdr, err := sealRuntimeHeader(img.Data, ContainerFull, *hdr)
 		if err != nil {
 			return FlashImage{}, err
 		}
-		updatedHdr := *hdr
-		updatedHdr.PayloadSum = payloadSum
-		updatedHdr.HeaderSum = updatedHdr.CalcHeaderSum()
-		encHdr := updatedHdr.Encode()
 		if err := img.applyPatch(FullPayloadBlock3Offset, encHdr[:], FlashPatchRuntimeChecksum,
 			fmt.Sprintf("recalculated runtime header checksum (HeaderSum=0x%08X, PayloadSum=0x%08X)",
 				updatedHdr.HeaderSum, updatedHdr.PayloadSum)); err != nil {

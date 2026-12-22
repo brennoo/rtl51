@@ -4,16 +4,15 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 func newEnabledNIC(chipID uint32) (*NIC, *ASIC) {
 	a := NewASIC(chipID)
-	a.Regs[RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
-	a.Regs[RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
-	a.Regs[RegCPUTagCtrl] = regmap.RTL837xCPUTagIntEnBit
+	a.Regs[RegNICRXCtrl] |= NICRXCtrlEnBit
+	a.Regs[RegNICTXCtrl] |= NICTXCtrlEnBit
+	a.Regs[RegCPUTagCtrl] = CPUTagIntEnBit
 	a.Regs[RegCPUTagAwareCtrl] = uint32(cpuMask)
 	n := NewNIC(a)
 	a.OnRegRead = n.HandleASICRead
@@ -42,9 +41,9 @@ func txDMA(n *NIC, xdata []byte, off int, pkt []byte) int {
 
 func TestNICTXDrainsAllQueuedPackets(t *testing.T) {
 	n, _ := newEnabledNIC(chip8373)
-	const txBase = int(regmap.RTL837xNICRXStopDefault + 1)
+	const txBase = int(NICRXStopDefault + 1)
 	var got [][]byte
-	n.OnTXFrame = func(eth []byte, _ CPUTag, _ bool) { got = append(got, eth) }
+	n.OnTXFrame = func(eth []byte, _ soc.CPUTag, _ bool) { got = append(got, eth) }
 
 	xdata := make([]byte, 0x10000)
 	off := txBase * 8
@@ -78,9 +77,9 @@ func TestNICTXDrainsAllQueuedPackets(t *testing.T) {
 
 func TestNICTXResyncs(t *testing.T) {
 	n, _ := newEnabledNIC(chip8373)
-	const txBase = uint32(regmap.RTL837xNICRXStopDefault + 1)
+	const txBase = uint32(NICRXStopDefault + 1)
 	var sent int
-	n.OnTXFrame = func([]byte, CPUTag, bool) { sent++ }
+	n.OnTXFrame = func([]byte, soc.CPUTag, bool) { sent++ }
 	xdata := make([]byte, 0x10000)
 	dma := func(off int, pkt []byte) { txDMA(n, xdata, off, pkt) }
 	slot := func() uint32 { v, _ := n.HandleASICRead(RegCPUTXCurrPkt); return v }
@@ -233,21 +232,21 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 		t.Fatal("InjectRXFrameWithReason accepted packet while RX_EN=0")
 	}
 	var sent int
-	n.OnTXFrame = func([]byte, CPUTag, bool) { sent++ }
+	n.OnTXFrame = func([]byte, soc.CPUTag, bool) { sent++ }
 	xdata := make([]byte, 0x10000)
 	txDMA(n, xdata, int(n.Core().TXSlot())*8, txPacket(60, 0xAA))
 	a.WriteReg(RegNICTXCmd, 1)
 	if sent != 0 {
 		t.Fatal("RegNICTXCmd drained while TX_EN=0")
 	}
-	a.WriteReg(RegNICTXCtrl, regmap.RTL837xNICTXCtrlEnBit)
+	a.WriteReg(RegNICTXCtrl, NICTXCtrlEnBit)
 	a.WriteReg(RegNICTXCmd, 1)
 	if sent != 1 {
 		t.Fatalf("sent = %d after TX_EN=1, want 1", sent)
 	}
 
 	// Selective RX filters with RXAPE=0.
-	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlARPBit)
+	a.WriteReg(RegNICRXCtrl, NICRXCtrlEnBit|NICRXCtrlARPBit)
 	if !n.InjectRXFrameWithReason(arp, 1, 0) || n.InjectRXFrameWithReason(ucSw, 1, 0) || n.InjectRXFrameWithReason(mc, 1, 0) {
 		t.Fatal("ARPPE-only filter mismatch")
 	}
@@ -264,7 +263,7 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 		{2, false, true},
 		{3, true, true},
 	} {
-		a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|(tc.pps<<regmap.RTL837xNICRXCtrlPPSShift))
+		a.WriteReg(RegNICRXCtrl, NICRXCtrlEnBit|(tc.pps<<NICRXCtrlPPSShift))
 		if got := n.InjectRXFrameWithReason(ucSw, 1, 0); got != tc.wantSw {
 			t.Fatalf("PPS=%d ucSw=%v, want %v", tc.pps, got, tc.wantSw)
 		}
@@ -275,12 +274,12 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 	}
 
 	// Multicast / Broadcast filters.
-	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlMCBit)
+	a.WriteReg(RegNICRXCtrl, NICRXCtrlEnBit|NICRXCtrlMCBit)
 	if !n.InjectRXFrameWithReason(mc, 1, 0) || n.InjectRXFrameWithReason(arp, 1, 0) {
 		t.Fatal("RXMPE filter mismatch")
 	}
 	n.Reset()
-	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlBCBit)
+	a.WriteReg(RegNICRXCtrl, NICRXCtrlEnBit|NICRXCtrlBCBit)
 	if !n.InjectRXFrameWithReason(arp, 1, 0) || n.InjectRXFrameWithReason(mc, 1, 0) {
 		t.Fatal("RXBPE filter mismatch")
 	}
@@ -293,11 +292,11 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 	copy(truncL3[0:6], macSw[:])
 	copy(truncL3[6:12], macA[:])
 	truncL3[12], truncL3[13], truncL3[14] = 0x08, 0x00, 0x45
-	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlAllBit)
+	a.WriteReg(RegNICRXCtrl, NICRXCtrlEnBit|NICRXCtrlAllBit)
 	if n.InjectRXFrameWithReason(badL3, 1, 0) || n.InjectRXFrameWithReason(badL4, 1, 0) || n.InjectRXFrameWithReason(truncL3, 1, 0) {
 		t.Fatal("bad L3/L4 checksum or truncated IPv4 accepted with RL3CEPE=0/RL4CEPE=0")
 	}
-	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlAllBit|regmap.RTL837xNICRXCtrlL3ErrBit|regmap.RTL837xNICRXCtrlL4ErrBit)
+	a.WriteReg(RegNICRXCtrl, NICRXCtrlEnBit|NICRXCtrlAllBit|NICRXCtrlL3ErrBit|NICRXCtrlL4ErrBit)
 	if !n.InjectRXFrameWithReason(badL3, 1, 0) || !n.InjectRXFrameWithReason(badL4, 1, 0) {
 		t.Fatal("bad L3/L4 checksum rejected despite RL3CEPE=1/RL4CEPE=1")
 	}
@@ -307,11 +306,11 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 	jumbo := make([]byte, 1600)
 	copy(jumbo[:12], append(macSw[:], macA[:]...))
 	jumbo[12], jumbo[13] = 0x88, 0xB5
-	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlAllBit)
+	a.WriteReg(RegNICRXCtrl, NICRXCtrlEnBit|NICRXCtrlAllBit)
 	if n.InjectRXFrameWithReason(jumbo, 1, 0) {
 		t.Fatal("1600B frame accepted under RXMTU=0 (1534)")
 	}
-	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlAllBit|(1<<regmap.RTL837xNICRXCtrlMTUShift))
+	a.WriteReg(RegNICRXCtrl, NICRXCtrlEnBit|NICRXCtrlAllBit|(1<<NICRXCtrlMTUShift))
 	if !n.InjectRXFrameWithReason(jumbo, 1, 0) {
 		t.Fatal("1600B frame rejected under RXMTU=1 (2048)")
 	}
@@ -319,8 +318,8 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 
 	// TX loopback (0x7860 bit 1) feeds TX back into RX instead of OnTXFrame.
 	a.WriteReg(RegCPUTagAwareCtrl, uint32(cpuMask))
-	a.WriteReg(RegCPUTagCtrl, regmap.RTL837xCPUTagIntEnBit)
-	a.WriteReg(RegNICTXCtrl, regmap.RTL837xNICTXCtrlEnBit|regmap.RTL837xNICTXCtrlLoopbackBit)
+	a.WriteReg(RegCPUTagCtrl, CPUTagIntEnBit)
+	a.WriteReg(RegNICTXCtrl, NICTXCtrlEnBit|NICTXCtrlLoopbackBit)
 	sent = 0
 	txDMA(n, xdata, int(n.Core().TXSlot())*8, txPacket(60, 0x5A))
 	a.WriteReg(RegNICTXCmd, 1)
@@ -344,7 +343,7 @@ func TestNICCPUTagControlAndAwareMask(t *testing.T) {
 	n.Reset()
 
 	// INSERTMOD=1 (TRAPPING): inserts tag for reason != 0, omits for reason == 0.
-	a.WriteReg(RegCPUTagCtrl, regmap.RTL837xCPUTagIntEnBit|(regmap.RTL837xCPUTagInsertTrap<<regmap.RTL837xCPUTagIntInsertShift))
+	a.WriteReg(RegCPUTagCtrl, CPUTagIntEnBit|(CPUTagInsertTrap<<CPUTagIntInsertShift))
 	n.InjectRXFrameWithReason(frame, 2, 0)
 	n.Core().ReadRXDMA(0, ring[:], 0, len(ring))
 	if ring[2]&soc.RXDescCPUTag != 0 || ring[20] != 0x08 || ring[21] != 0x06 {
@@ -362,7 +361,7 @@ func TestNICCPUTagControlAndAwareMask(t *testing.T) {
 	a.WriteReg(RegCPUTagAwareCtrl, 0)
 	var gotHasTag bool
 	var gotEth []byte
-	n.OnTXFrame = func(e []byte, _ CPUTag, hasTag bool) { gotEth, gotHasTag = e, hasTag }
+	n.OnTXFrame = func(e []byte, _ soc.CPUTag, hasTag bool) { gotEth, gotHasTag = e, hasTag }
 	tagged := soc.FormatCPUTaggedFrame(frame, 0, 0x0004)
 	pkt := make([]byte, 8+len(tagged))
 	pkt[4], pkt[5] = byte(len(tagged)), byte(len(tagged)>>8)
@@ -391,7 +390,7 @@ func TestNICDynamicRingBoundsAndReset(t *testing.T) {
 	}
 
 	var sent int
-	n.OnTXFrame = func([]byte, CPUTag, bool) { sent++ }
+	n.OnTXFrame = func([]byte, soc.CPUTag, bool) { sent++ }
 	xdata := make([]byte, 0x10000)
 	for range 35 {
 		slot := a.ReadReg(RegCPUTXCurrPkt)
@@ -413,14 +412,14 @@ func TestNICDynamicRingBoundsAndReset(t *testing.T) {
 		t.Fatalf("SW_NIC_RST altered NIC CSRs: RXB=0x%X TXB=0x%X RXC=0x%X TXC=0x%X",
 			a.Regs[RegNICRXBuffCtrl], a.Regs[RegNICBuffSizeCtrl], a.Regs[RegNICRXCtrl], a.Regs[RegNICTXCtrl])
 	}
-	if v := a.ReadReg(RegNICTXCurrPkt); v != regmap.RTL837xNICSoftResetTXSlot {
-		t.Fatalf("RegNICTXCurrPkt after SW_NIC_RST = 0x%X, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
+	if v := a.ReadReg(RegNICTXCurrPkt); v != NICSoftResetTXSlot {
+		t.Fatalf("RegNICTXCurrPkt after SW_NIC_RST = 0x%X, want 0x%X", v, NICSoftResetTXSlot)
 	}
-	if v := a.ReadReg(RegCPUTXCurrPkt); v != regmap.RTL837xNICSoftResetTXSlot {
-		t.Fatalf("RegCPUTXCurrPkt after SW_NIC_RST = 0x%X, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
+	if v := a.ReadReg(RegCPUTXCurrPkt); v != NICSoftResetTXSlot {
+		t.Fatalf("RegCPUTXCurrPkt after SW_NIC_RST = 0x%X, want 0x%X", v, NICSoftResetTXSlot)
 	}
-	if v := uint32(n.Core().TXSlot()); v != regmap.RTL837xNICSoftResetTXSlot {
-		t.Fatalf("NICCore.TXSlot after SW_NIC_RST = 0x%X, want 0x%X", v, regmap.RTL837xNICSoftResetTXSlot)
+	if v := uint32(n.Core().TXSlot()); v != NICSoftResetTXSlot {
+		t.Fatalf("NICCore.TXSlot after SW_NIC_RST = 0x%X, want 0x%X", v, NICSoftResetTXSlot)
 	}
 	if v := a.ReadReg(RegNICTXBuffAvail); v != 0xFF {
 		t.Fatalf("RegNICTXBuffAvail after SW_NIC_RST = 0x%X, want 0xFF", v)
@@ -428,12 +427,12 @@ func TestNICDynamicRingBoundsAndReset(t *testing.T) {
 
 	// TX DMA/kick before rewriting 0x7848 stays synchronized with NICCore at base 0x400.
 	prevSent := sent
-	txDMA(n, xdata, int(regmap.RTL837xNICSoftResetTXSlot)*8, txPacket(60, 0x88))
+	txDMA(n, xdata, int(NICSoftResetTXSlot)*8, txPacket(60, 0x88))
 	a.WriteReg(RegNICTXCmd, 1)
 	if sent != prevSent+1 || n.TXResyncs() != 0 {
 		t.Fatalf("post-SW_NIC_RST TX sent=%d (want %d) resyncs=%d (want 0)", sent, prevSent+1, n.TXResyncs())
 	}
-	const wantPostTX = regmap.RTL837xNICSoftResetTXSlot + 9 // 8B desc + 60B frame = 9 slots
+	const wantPostTX = NICSoftResetTXSlot + 9 // 8B desc + 60B frame = 9 slots
 	if v := a.ReadReg(RegNICTXCurrPkt); v != wantPostTX {
 		t.Fatalf("RegNICTXCurrPkt after post-SW_NIC_RST TX = 0x%X, want 0x%X", v, wantPostTX)
 	}
@@ -458,9 +457,9 @@ func TestNICDynamicRingBoundsAndReset(t *testing.T) {
 
 	// Full switchcore reset restores defaults (0x4FF / 0x7FE -> base 0x500, avail 0x2FF).
 	a.WriteReg(RegReset, ResetSwitchBit)
-	if a.Regs[RegNICRXBuffCtrl] != regmap.RTL837xNICRXStopDefault ||
-		a.Regs[RegNICBuffSizeCtrl] != regmap.RTL837xNICTXStopDefault ||
-		a.Regs[RegNICRXCtrl] != regmap.RTL837xNICRXCtrlDefault ||
+	if a.Regs[RegNICRXBuffCtrl] != NICRXStopDefault ||
+		a.Regs[RegNICBuffSizeCtrl] != NICTXStopDefault ||
+		a.Regs[RegNICRXCtrl] != NICRXCtrlDefault ||
 		a.Regs[RegNICTXCtrl] != 0 {
 		t.Fatalf("switch reset did not restore NIC defaults: RXB=0x%X TXB=0x%X RXC=0x%X TXC=0x%X",
 			a.Regs[RegNICRXBuffCtrl], a.Regs[RegNICBuffSizeCtrl], a.Regs[RegNICRXCtrl], a.Regs[RegNICTXCtrl])

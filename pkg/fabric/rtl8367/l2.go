@@ -10,25 +10,25 @@ const (
 	l3Multicast
 )
 
-func encodeMACWords(mac [6]byte) (w0, w1, w2 uint16) {
-	w0 = (uint16(mac[4]) << 8) | uint16(mac[5])
-	w1 = (uint16(mac[2]) << 8) | uint16(mac[3])
-	w2 = (uint16(mac[0]) << 8) | uint16(mac[1])
+func encodeWords6(b [6]byte) (w0, w1, w2 uint16) {
+	w0 = (uint16(b[4]) << 8) | uint16(b[5])
+	w1 = (uint16(b[2]) << 8) | uint16(b[3])
+	w2 = (uint16(b[0]) << 8) | uint16(b[1])
 	return w0, w1, w2
 }
 
-func decodeMACWords(rec [6]uint16) [6]byte {
+func decodeWords6(w0, w1, w2 uint16) [6]byte {
 	return [6]byte{
-		byte(rec[2] >> 8), byte(rec[2]),
-		byte(rec[1] >> 8), byte(rec[1]),
-		byte(rec[0] >> 8), byte(rec[0]),
+		byte(w2 >> 8), byte(w2),
+		byte(w1 >> 8), byte(w1),
+		byte(w0 >> 8), byte(w0),
 	}
 }
 
 // EncodeL2Unicast packs an RTL8367C/RTL8370B 6-word L2 unicast LUT entry for TABLE_WRITE_DATA0..5.
 func EncodeL2Unicast(mac [6]byte, vid uint16, fid uint8, ivl bool, port uint8, isStatic bool, age uint8) [6]uint16 {
 	var rec [6]uint16
-	rec[0], rec[1], rec[2] = encodeMACWords(mac)
+	rec[0], rec[1], rec[2] = encodeWords6(mac)
 	rec[3] = vid & 0x0FFF
 	if ivl {
 		rec[3] |= L2Word3IVLBit
@@ -48,7 +48,7 @@ func EncodeL2Unicast(mac [6]byte, vid uint16, fid uint8, ivl bool, port uint8, i
 // EncodeL2Multicast packs an RTL8367C/RTL8370B 6-word L2 multicast LUT entry.
 func EncodeL2Multicast(mac [6]byte, vid uint16, fid uint8, ivl bool, mbr uint16) [6]uint16 {
 	var rec [6]uint16
-	rec[0], rec[1], rec[2] = encodeMACWords(mac)
+	rec[0], rec[1], rec[2] = encodeWords6(mac)
 	scope := uint16(fid & 0x0F)
 	if ivl {
 		scope = (vid & 0x0FFF) | L2Word3IVLBit
@@ -73,7 +73,7 @@ func EncodeIPMCv4(sip, dip [4]byte, mbr uint16) [6]uint16 {
 
 // DecodeL2Unicast unpacks a 6-word L2 unicast LUT entry.
 func DecodeL2Unicast(rec [6]uint16) (mac [6]byte, vid uint16, fid uint8, ivl bool, port uint8, isStatic bool, age uint8) {
-	mac = decodeMACWords(rec)
+	mac = decodeWords6(rec[0], rec[1], rec[2])
 	vid = rec[3] & 0x0FFF
 	ivl = rec[3]&L2Word3IVLBit != 0
 	fid = uint8((rec[4] & L2Word4FIDMask) >> L2Word4FIDShift)

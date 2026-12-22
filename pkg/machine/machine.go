@@ -53,7 +53,7 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 			return nil, fmt.Errorf("apply MAC override: %w", err)
 		}
 	}
-	if info.Container == firmware.ContainerUpdate || info.Kind == firmware.ImageKindUpdate {
+	if info.Container == firmware.ContainerUpdate {
 		expanded, expandedInfo, err := firmware.ExpandUpdateToFull(rawImage)
 		if err != nil {
 			return nil, err

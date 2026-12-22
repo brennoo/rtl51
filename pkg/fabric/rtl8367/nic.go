@@ -1,26 +1,16 @@
 package rtl8367
 
 import (
-	"github.com/brennoo/rtl51/pkg/chip/regmap"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
-)
-
-// NIC DMA SFR addresses shared with the DW8051 NIC ring controller.
-const (
-	SFR_NIC_DATA_L byte = soc.SFR_NIC_DATA_L
-	SFR_NIC_DATA_H byte = soc.SFR_NIC_DATA_H
-	SFR_NIC_RING_L byte = soc.SFR_NIC_RING_L
-	SFR_NIC_RING_H byte = soc.SFR_NIC_RING_H
-	SFR_NIC_CTRL   byte = soc.SFR_NIC_CTRL
 )
 
 const (
 	// Cold-reset shared-SRAM defaults verified on physical RTL8367S silicon:
 	// rxStop = 0x01FF (512 slots = 4 KB), txStop = 0x03FF (512 TX slots = 4 KB).
 	// Stock firmware expands RX to 0x1800 via 0x1A46:47 = 0x02FF and sets TX via 0x1A44:45 = 0x03FE.
-	NICRXRingBytes = int(regmap.RTL8367NICRXStopDefault+1) * 8
-	NICTXRingBytes = int(regmap.RTL8367NICTXStopDefault-regmap.RTL8367NICRXStopDefault) * 8
+	NICRXRingBytes = int(NICRXStopDefault+1) * 8
+	NICTXRingBytes = int(NICTXStopDefault-NICRXStopDefault) * 8
 )
 
 // NIC emulates the RTL8367C / RTL8370B 16-bit CPU port DMA rings over soc.NICCore.
@@ -40,7 +30,7 @@ func NewNIC(asic *ASIC) *NIC {
 		core: soc.NewNICCore(soc.NICConfig{
 			RXRingBytes:      NICRXRingBytes,
 			TXRingBytes:      NICTXRingBytes,
-			TXBaseSlot:       regmap.RTL8367NICRXStopDefault + 1,
+			TXBaseSlot:       NICRXStopDefault + 1,
 			DescLenOffset:    6,
 			DescLenBigEndian: true,
 			MinRXTaggedLen:   72,
@@ -61,8 +51,8 @@ func (n *NIC) applyRingBounds() {
 	if n.asic == nil {
 		return
 	}
-	rxStop := (((n.asic.Regs[RegNICRXBuffCtrlH] & 0xFF) << 8) | (n.asic.Regs[RegNICRXBuffCtrlL] & 0xFF)) & regmap.RTL8367NICRXStopMask
-	txStop := (((n.asic.Regs[RegNICTXBuffCtrlH] & 0xFF) << 8) | (n.asic.Regs[RegNICTXBuffCtrlL] & 0xFF)) & regmap.RTL8367NICTXStopMask
+	rxStop := (((n.asic.Regs[RegNICRXBuffCtrlH] & 0xFF) << 8) | (n.asic.Regs[RegNICRXBuffCtrlL] & 0xFF)) & NICRXStopMask
+	txStop := (((n.asic.Regs[RegNICTXBuffCtrlH] & 0xFF) << 8) | (n.asic.Regs[RegNICTXBuffCtrlL] & 0xFF)) & NICTXStopMask
 	rxBytes := int(rxStop+1) * 8
 	txBase := rxStop + 1
 	var txBytes int

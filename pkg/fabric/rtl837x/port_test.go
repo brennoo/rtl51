@@ -253,18 +253,18 @@ func TestSFPSerDesConfigReflection(t *testing.T) {
 
 func TestSFRSMIDevDecoding(t *testing.T) {
 	a := NewASIC(chip8373)
-	code := []byte{0x75, SFR_EXEC_GO, ExecWriteSMI, 0x75, SFR_EXEC_GO, ExecReadSMI} // MOV 0xA0, #cmd
+	code := []byte{0x75, soc.SFR_EXEC_GO, soc.ExecWriteSMI, 0x75, soc.SFR_EXEC_GO, soc.ExecReadSMI} // MOV 0xA0, #cmd
 	cpu := mcs51.NewCPU(func(pc uint16) byte { return code[pc] })
 	a.AttachSFRs(cpu)
 	a.SetPortAttached(2, true)
 
-	// Firmware encodes Clause 45 MMD in SFR_SMI_DEV bits 7:3 (e.g. 0xFA -> MMD 31, 0x3A -> MMD 7).
-	cpu.SetRawSFR(SFR_SMI_DEV, 0xFA) // MMD 31
-	cpu.SetRawSFR(SFR_SMI_REG_H, 0xA6)
-	cpu.SetRawSFR(SFR_SMI_REG_L, 0x10)
-	cpu.SetRawSFR(SFR_SMI_PHYMASK, 1<<2)
-	cpu.SetRawSFR(SFR_DATA_8, 0x28)
-	cpu.SetRawSFR(SFR_DATA_0, 0x58)
+	// Firmware encodes Clause 45 MMD in soc.SFR_SMI_DEV bits 7:3 (e.g. 0xFA -> MMD 31, 0x3A -> MMD 7).
+	cpu.SetRawSFR(soc.SFR_SMI_DEV, 0xFA) // MMD 31
+	cpu.SetRawSFR(soc.SFR_SMI_REG_H, 0xA6)
+	cpu.SetRawSFR(soc.SFR_SMI_REG_L, 0x10)
+	cpu.SetRawSFR(soc.SFR_SMI_PHYMASK, 1<<2)
+	cpu.SetRawSFR(soc.SFR_DATA_8, 0x28)
+	cpu.SetRawSFR(soc.SFR_DATA_0, 0x58)
 	cpu.Step()
 
 	if got := a.PHYRegs[(2<<24)|(31<<16)|0xA610]; got != 0x2858 {
@@ -276,41 +276,41 @@ func TestSFRSMIDevDecoding(t *testing.T) {
 
 	// Reading MMD 7 reg 0x0010 must not collide with MMD 31.
 	a.PHYRegs[(2<<24)|(7<<16)|0x0010] = 0x0DE0
-	cpu.SetRawSFR(SFR_SMI_DEV, 0x3A) // MMD 7
-	cpu.SetRawSFR(SFR_SMI_REG_H, 0x00)
-	cpu.SetRawSFR(SFR_SMI_REG_L, 0x10)
-	cpu.SetRawSFR(SFR_DATA_16, 2)
+	cpu.SetRawSFR(soc.SFR_SMI_DEV, 0x3A) // MMD 7
+	cpu.SetRawSFR(soc.SFR_SMI_REG_H, 0x00)
+	cpu.SetRawSFR(soc.SFR_SMI_REG_L, 0x10)
+	cpu.SetRawSFR(soc.SFR_DATA_16, 2)
 	cpu.Step()
-	got := uint16(cpu.RawSFR(SFR_DATA_8))<<8 | uint16(cpu.RawSFR(SFR_DATA_0))
+	got := uint16(cpu.RawSFR(soc.SFR_DATA_8))<<8 | uint16(cpu.RawSFR(soc.SFR_DATA_0))
 	if got != 0x0DE0 {
 		t.Fatalf("MMD 7 read = 0x%04X, want 0x0DE0", got)
 	}
 
-	// Port 8 is selected via SFR_SMI_DEV bit 0 (not stale SFR_DATA_24 bit 0) [SDK/RP].
-	codePort8 := []byte{0x75, SFR_EXEC_GO, ExecWriteSMI, 0x75, SFR_EXEC_GO, ExecWriteSMI}
+	// Port 8 is selected via soc.SFR_SMI_DEV bit 0 (not stale soc.SFR_DATA_24 bit 0) [SDK/RP].
+	codePort8 := []byte{0x75, soc.SFR_EXEC_GO, soc.ExecWriteSMI, 0x75, soc.SFR_EXEC_GO, soc.ExecWriteSMI}
 	cpu8 := mcs51.NewCPU(func(pc uint16) byte { return codePort8[pc] })
 	a.AttachSFRs(cpu8)
-	cpu8.SetRawSFR(SFR_SMI_REG_H, 0x00)
-	cpu8.SetRawSFR(SFR_SMI_REG_L, 0x20)
-	// Stale SFR_DATA_24=0x01 with SFR_SMI_DEV bit 0 clear must NOT write to port 8.
-	cpu8.SetRawSFR(SFR_DATA_24, 0x01)
-	cpu8.SetRawSFR(SFR_SMI_DEV, 0x3A) // MMD 7, port 8 bit clear
-	cpu8.SetRawSFR(SFR_SMI_PHYMASK, 1<<3)
-	cpu8.SetRawSFR(SFR_DATA_8, 0x12)
-	cpu8.SetRawSFR(SFR_DATA_0, 0x34)
+	cpu8.SetRawSFR(soc.SFR_SMI_REG_H, 0x00)
+	cpu8.SetRawSFR(soc.SFR_SMI_REG_L, 0x20)
+	// Stale soc.SFR_DATA_24=0x01 with soc.SFR_SMI_DEV bit 0 clear must NOT write to port 8.
+	cpu8.SetRawSFR(soc.SFR_DATA_24, 0x01)
+	cpu8.SetRawSFR(soc.SFR_SMI_DEV, 0x3A) // MMD 7, port 8 bit clear
+	cpu8.SetRawSFR(soc.SFR_SMI_PHYMASK, 1<<3)
+	cpu8.SetRawSFR(soc.SFR_DATA_8, 0x12)
+	cpu8.SetRawSFR(soc.SFR_DATA_0, 0x34)
 	cpu8.Step()
 	if got := a.PHYRegs[(3<<24)|(7<<16)|0x0020]; got != 0x1234 {
 		t.Fatalf("port 3 MMD 7 reg 0x0020 = 0x%04X, want 0x1234", got)
 	}
 	if got := a.PHYRegs[(8<<24)|(7<<16)|0x0020]; got != 0 {
-		t.Fatalf("stale SFR_DATA_24 leaked into port 8: reg 0x0020 = 0x%04X, want 0", got)
+		t.Fatalf("stale soc.SFR_DATA_24 leaked into port 8: reg 0x0020 = 0x%04X, want 0", got)
 	}
-	// Setting SFR_SMI_DEV bit 0 targets port 8.
-	cpu8.SetRawSFR(SFR_DATA_24, 0x00)
-	cpu8.SetRawSFR(SFR_SMI_DEV, 0x3B) // MMD 7, port 8 bit set
-	cpu8.SetRawSFR(SFR_SMI_PHYMASK, 0x00)
-	cpu8.SetRawSFR(SFR_DATA_8, 0x56)
-	cpu8.SetRawSFR(SFR_DATA_0, 0x78)
+	// Setting soc.SFR_SMI_DEV bit 0 targets port 8.
+	cpu8.SetRawSFR(soc.SFR_DATA_24, 0x00)
+	cpu8.SetRawSFR(soc.SFR_SMI_DEV, 0x3B) // MMD 7, port 8 bit set
+	cpu8.SetRawSFR(soc.SFR_SMI_PHYMASK, 0x00)
+	cpu8.SetRawSFR(soc.SFR_DATA_8, 0x56)
+	cpu8.SetRawSFR(soc.SFR_DATA_0, 0x78)
 	cpu8.Step()
 	if got := a.PHYRegs[(8<<24)|(7<<16)|0x0020]; got != 0x5678 {
 		t.Fatalf("port 8 MMD 7 reg 0x0020 = 0x%04X, want 0x5678", got)
@@ -320,18 +320,18 @@ func TestSFRSMIDevDecoding(t *testing.T) {
 func TestSimulatedPeerSpeedAndParsePortSpeed(t *testing.T) {
 	valid := []struct {
 		in   string
-		want PortSpeed
+		want soc.PortSpeed
 	}{
-		{"auto", SpeedAuto},
-		{"10M", Speed10M},
-		{"100", Speed100M},
-		{"1g", Speed1000M},
-		{"1000M", Speed1000M},
-		{"2.5G", Speed2500M},
-		{"2500m", Speed2500M},
-		{"5G", Speed5G},
-		{"10G", Speed10G},
-		{"10000", Speed10G},
+		{"auto", soc.SpeedAuto},
+		{"10M", soc.Speed10M},
+		{"100", soc.Speed100M},
+		{"1g", soc.Speed1000M},
+		{"1000M", soc.Speed1000M},
+		{"2.5G", soc.Speed2500M},
+		{"2500m", soc.Speed2500M},
+		{"5G", soc.Speed5G},
+		{"10G", soc.Speed10G},
+		{"10000", soc.Speed10G},
 	}
 	for _, tc := range valid {
 		got, err := soc.ParsePortSpeed(tc.in)
@@ -354,7 +354,7 @@ func TestSimulatedPeerSpeedAndParsePortSpeed(t *testing.T) {
 	a.writePHY(1, 7, 0x0010, 0x01E0)
 
 	// Auto port with 1000M peer negotiates 1000M Full.
-	a.SetPortPeerSpeed(1, Speed1000M)
+	a.SetPortPeerSpeed(1, soc.Speed1000M)
 	if got := (a.Regs[RegLinks] >> 4) & 0xF; got != linkSpeed1000M {
 		t.Fatalf("Auto + 1G peer speed = 0x%X, want 1000M", got)
 	}
@@ -367,7 +367,7 @@ func TestSimulatedPeerSpeedAndParsePortSpeed(t *testing.T) {
 	}
 
 	// Raising peer speed back to auto brings 2.5G link up.
-	a.SetPortPeerSpeed(1, SpeedAuto)
+	a.SetPortPeerSpeed(1, soc.SpeedAuto)
 	if got := (a.Regs[RegLinks] >> 4) & 0xF; got != linkSpeed2500M {
 		t.Fatalf("2.5G + auto peer speed = 0x%X, want 2.5G", got)
 	}
@@ -375,7 +375,7 @@ func TestSimulatedPeerSpeedAndParsePortSpeed(t *testing.T) {
 	// SFP port in 10G/Auto mode reflects simulated peer speed.
 	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR<<5)
 	a.SetPortAttached(8, true)
-	a.SetPortPeerSpeed(8, Speed2500M)
+	a.SetPortPeerSpeed(8, soc.Speed2500M)
 	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed2500M {
 		t.Fatalf("SFP port 8 with 2.5G peer = 0x%X, want 2.5G", got)
 	}
@@ -423,13 +423,13 @@ func TestSwitchAdminDisabledDropsTraffic(t *testing.T) {
 	}
 
 	// CPU TX (ALLOW=0, ALLOW=1, untagged) never egresses disabled port 1.
-	if out := sw.CPUTX(eth(rma(0x02), macSw, -1, 0x8809), CPUTag{PortMask: 1 << 1}, true); out != nil {
+	if out := sw.CPUTX(eth(rma(0x02), macSw, -1, 0x8809), soc.CPUTag{PortMask: 1 << 1}, true); out != nil {
 		t.Fatalf("CPU TX ALLOW=0 egressed disabled port 1: %v", out)
 	}
-	if got := egressMask(sw.CPUTX(eth(bcast, macSw, -1, 0x0806), CPUTag{Allow: true, PortMask: 1<<1 | 1<<2}, true)); got != 1<<2 {
+	if got := egressMask(sw.CPUTX(eth(bcast, macSw, -1, 0x0806), soc.CPUTag{Allow: true, PortMask: 1<<1 | 1<<2}, true)); got != 1<<2 {
 		t.Fatalf("CPU TX ALLOW=1 = 0x%03X, want port 2 only", got)
 	}
-	if got := egressMask(sw.CPUTX(eth(bcast, macSw, -1, 0x0806), CPUTag{}, false)); got&(1<<1) != 0 {
+	if got := egressMask(sw.CPUTX(eth(bcast, macSw, -1, 0x0806), soc.CPUTag{}, false)); got&(1<<1) != 0 {
 		t.Fatalf("untagged CPU TX egressed disabled port 1: 0x%03X", got)
 	}
 
@@ -588,13 +588,13 @@ func TestSerDesSGMIIHSGMIIQXGMIIModes(t *testing.T) {
 		t.Fatalf("SGMII flow control not set: TX=0x%08X RX=0x%08X", a.Regs[RegLinksPause], a.Regs[RegLinksRXPause])
 	}
 	for _, tc := range []struct {
-		peer PortSpeed
+		peer soc.PortSpeed
 		want uint32
 	}{
-		{Speed10M, linkSpeed10M},
-		{Speed100M, linkSpeed100M},
-		{Speed1000M, linkSpeed1000M},
-		{Speed2500M, linkSpeed1000M},
+		{soc.Speed10M, linkSpeed10M},
+		{soc.Speed100M, linkSpeed100M},
+		{soc.Speed1000M, linkSpeed1000M},
+		{soc.Speed2500M, linkSpeed1000M},
 	} {
 		a.SetPortPeerSpeed(8, tc.peer)
 		if got := a.Regs[RegLinks89] & 0xF; got != tc.want {
@@ -603,7 +603,7 @@ func TestSerDesSGMIIHSGMIIQXGMIIModes(t *testing.T) {
 	}
 
 	// HSGMII (0x12): resolves to 2500M and uses 0x02:0x04 flow control.
-	a.SetPortPeerSpeed(8, SpeedAuto)
+	a.SetPortPeerSpeed(8, soc.SpeedAuto)
 	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|(sdsModeHSGMII<<5))
 	writeSDSIndacs(a, 1, 0x02, 0x04, 0x0000)
 	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed2500M {
@@ -626,22 +626,22 @@ func TestSerDesSGMIIHSGMIIQXGMIIModes(t *testing.T) {
 	if a.Regs[RegLinksPause]&(1<<8) == 0 || a.Regs[RegLinksRXPause]&(1<<8) == 0 {
 		t.Fatalf("QXGMII flow control not set: TX=0x%08X RX=0x%08X", a.Regs[RegLinksPause], a.Regs[RegLinksRXPause])
 	}
-	a.SetPortPeerSpeed(8, Speed1000M)
+	a.SetPortPeerSpeed(8, soc.Speed1000M)
 	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed1000M {
 		t.Fatalf("QXGMII 1G peer speed = 0x%X, want 1000M", got)
 	}
-	a.SetPortPeerSpeed(8, Speed10G)
+	a.SetPortPeerSpeed(8, soc.Speed10G)
 	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed2500M {
 		t.Fatalf("QXGMII 10G peer speed = 0x%X, want 2500M cap", got)
 	}
 
 	// USXGMII (mode 0x0D + submode 0x00): auto -> 10G, 5G peer -> 5G.
-	a.SetPortPeerSpeed(8, SpeedAuto)
+	a.SetPortPeerSpeed(8, soc.SpeedAuto)
 	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|(sdsModeUSXGMII<<5)|(sdsSubModeUSXGMII<<sds1SubModeShift))
 	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed10G {
 		t.Fatalf("USXGMII auto speed = 0x%X, want 10G", got)
 	}
-	a.SetPortPeerSpeed(8, Speed5G)
+	a.SetPortPeerSpeed(8, soc.Speed5G)
 	if got := a.Regs[RegLinks89] & 0xF; got != linkSpeed5G {
 		t.Fatalf("USXGMII 5G peer speed = 0x%X, want 5G", got)
 	}
@@ -660,11 +660,11 @@ func TestSerDesSGMIIHSGMIIQXGMIIModes(t *testing.T) {
 	if a.Regs[RegLinksPause]&(1<<3) == 0 || a.Regs[RegLinksRXPause]&(1<<3) == 0 {
 		t.Fatalf("lane 0 QXGMII flow control not set: TX=0x%08X RX=0x%08X", a.Regs[RegLinksPause], a.Regs[RegLinksRXPause])
 	}
-	a.SetPortPeerSpeed(3, Speed1000M)
+	a.SetPortPeerSpeed(3, soc.Speed1000M)
 	if got := (a.Regs[RegLinks] >> (4 * 3)) & 0xF; got != linkSpeed1000M {
 		t.Fatalf("lane 0 QXGMII 1G peer speed = 0x%X, want 1000M", got)
 	}
-	a.SetPortPeerSpeed(3, Speed10G)
+	a.SetPortPeerSpeed(3, soc.Speed10G)
 	if got := (a.Regs[RegLinks] >> (4 * 3)) & 0xF; got != linkSpeed2500M {
 		t.Fatalf("lane 0 QXGMII 10G peer speed = 0x%X, want 2500M cap", got)
 	}
@@ -914,26 +914,26 @@ func TestPHYStatusRegister0xA434(t *testing.T) {
 	}
 	a.writePHY(4, 31, 0xA610, 0x2058)
 	a.writePHY(4, 31, 0xA412, 0x0000)
-	a.SetPortPeerSpeed(4, Speed1000M)
+	a.SetPortPeerSpeed(4, soc.Speed1000M)
 	if got := a.ReadSMI(4, 31, 0xA434); got != 0 {
 		t.Fatalf("AN-mismatch PHYSR = 0x%04X, want 0", got)
 	}
-	a.SetPortPeerSpeed(4, SpeedAuto)
+	a.SetPortPeerSpeed(4, soc.SpeedAuto)
 	if got := a.ReadSMI(4, 31, 0xA434); got != 0x021C {
 		t.Fatalf("restored 2.5G PHYSR = 0x%04X, want 0x021C", got)
 	}
 
-	// Verify SFR ExecReadSMI reads 0xA434 accurately.
-	code := []byte{0x75, SFR_EXEC_GO, ExecReadSMI}
+	// Verify SFR soc.ExecReadSMI reads 0xA434 accurately.
+	code := []byte{0x75, soc.SFR_EXEC_GO, soc.ExecReadSMI}
 	cpu := mcs51.NewCPU(func(pc uint16) byte { return code[pc] })
 	a.AttachSFRs(cpu)
-	cpu.SetRawSFR(SFR_SMI_DEV, 0xFA) // MMD 31
-	cpu.SetRawSFR(SFR_SMI_REG_H, 0xA4)
-	cpu.SetRawSFR(SFR_SMI_REG_L, 0x34)
-	cpu.SetRawSFR(SFR_DATA_16, 4)
+	cpu.SetRawSFR(soc.SFR_SMI_DEV, 0xFA) // MMD 31
+	cpu.SetRawSFR(soc.SFR_SMI_REG_H, 0xA4)
+	cpu.SetRawSFR(soc.SFR_SMI_REG_L, 0x34)
+	cpu.SetRawSFR(soc.SFR_DATA_16, 4)
 	cpu.Step()
-	gotSFR := uint16(cpu.RawSFR(SFR_DATA_8))<<8 | uint16(cpu.RawSFR(SFR_DATA_0))
+	gotSFR := uint16(cpu.RawSFR(soc.SFR_DATA_8))<<8 | uint16(cpu.RawSFR(soc.SFR_DATA_0))
 	if gotSFR != 0x021C {
-		t.Fatalf("SFR ExecReadSMI 0xA434 = 0x%04X, want 0x021C", gotSFR)
+		t.Fatalf("SFR soc.ExecReadSMI 0xA434 = 0x%04X, want 0x021C", gotSFR)
 	}
 }
