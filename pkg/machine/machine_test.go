@@ -833,6 +833,7 @@ func TestPcapEmulatedTimeDynamicClockAndSoftReset(t *testing.T) {
 		Fabric:  fake,
 		secRate: fake.CyclesPerSecond(),
 	}
+	m.Ports.SetPcapClock(m.emulatedMicrosLocked)
 
 	var pcapBuf bytes.Buffer
 	b := board.Profile{Name: "test", FrontToChip: []uint8{0, 1, 2}}
@@ -889,7 +890,10 @@ func TestPcapEmulatedTimeDynamicClockAndSoftReset(t *testing.T) {
 	if !slices.Equal(gotTS, wantTS) {
 		t.Fatalf("EPB timestamps = %v, want %v", gotTS, wantTS)
 	}
-	if got := m.EmulatedMicros(); got < 1_515_000 {
-		t.Fatalf("EmulatedMicros() = %d, want >= 1_515_000", got)
+	m.stateMu.Lock()
+	got := m.emulatedMicrosLocked()
+	m.stateMu.Unlock()
+	if got < 1_515_000 {
+		t.Fatalf("emulatedMicrosLocked() = %d, want >= 1_515_000", got)
 	}
 }

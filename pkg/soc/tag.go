@@ -16,7 +16,6 @@ const (
 
 	// RX descriptor byte 1 status bits (bits [15:8] of the little-endian RX descriptor).
 	RXDescOversize   byte = 1 << 0 // bit 8
-	RXDescCRCErr     byte = 1 << 1 // bit 9
 	RXDescL3CsumErr  byte = 1 << 2 // bit 10
 	RXDescL4CsumErr  byte = 1 << 3 // bit 11
 	RXDescL2FmtShift      = 4      // bits 13:12

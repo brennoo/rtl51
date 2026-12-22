@@ -18,10 +18,9 @@ import (
 
 // Entry describes a reference firmware image with a pinned SHA-256 digest.
 type Entry struct {
-	Name       string
-	URL        string
-	SHA256     string
-	CIRequired bool
+	Name   string
+	URL    string
+	SHA256 string
 }
 
 func repoRoot() (string, error) {
@@ -78,10 +77,9 @@ var loadManifest = sync.OnceValues(func() (map[string]Entry, error) {
 			return nil, fmt.Errorf("%s:%d: duplicate entry %q", manifestPath, lineNo, name)
 		}
 		out[name] = Entry{
-			Name:       name,
-			URL:        url,
-			SHA256:     sha,
-			CIRequired: true,
+			Name:   name,
+			URL:    url,
+			SHA256: sha,
 		}
 	}
 
@@ -135,7 +133,7 @@ func fileSHA256(path string, fi os.FileInfo) (string, error) {
 }
 
 // Require verifies that path is a pinned reference image and that its SHA-256 matches.
-// Missing images skip locally, fail in CI when CIRequired is true, and unpinned or mismatched images always fail.
+// Missing images skip locally and fail in CI, and unpinned or mismatched images always fail.
 func Require(t testing.TB, path string) {
 	t.Helper()
 	requireWithEnv(t, path, os.Getenv("CI") == "true")
@@ -156,7 +154,7 @@ func requireWithEnv(t testing.TB, path string, ci bool) {
 
 	fi, err := os.Stat(path)
 	if err != nil {
-		if ci && entry.CIRequired {
+		if ci {
 			t.Fatalf("required CI firmware image %s not available: %v", path, err)
 		}
 		t.Skipf("firmware image %s not available (see firmwares/firmwares.txt): %v", path, err)

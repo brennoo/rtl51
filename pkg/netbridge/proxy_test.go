@@ -59,6 +59,18 @@ type errReader struct{ err error }
 
 func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
+func readAndNormalizeTestRequest(r io.Reader, switchIP netip.Addr) ([]byte, error) {
+	hbr := &headerBoundReader{r: r, remaining: maxHTTPHeaderBytes}
+	hdr, body, hasHeaders, err := readHTTPRequestFromBuf(bufio.NewReaderSize(hbr, 4096), nil, 0, hbr.endHeader)
+	if err != nil {
+		return nil, err
+	}
+	if !hasHeaders {
+		return hdr, nil
+	}
+	return normalizeHTTPHeadersForCookie(hdr, body, switchIP, nil), nil
+}
+
 func TestReadAndNormalizeHTTPRequestSizeLimit(t *testing.T) {
 	swIP := netip.MustParseAddr("10.10.1.34")
 
@@ -71,7 +83,7 @@ func TestReadAndNormalizeHTTPRequestSizeLimit(t *testing.T) {
 			t.Fatalf("len(raw) = %d, want %d", len(raw), maxHTTPHeaderBytes)
 		}
 
-		got, err := readAndNormalizeHTTPRequest(strings.NewReader(raw), swIP)
+		got, err := readAndNormalizeTestRequest(strings.NewReader(raw), swIP)
 		if err != nil {
 			t.Fatalf("unexpected error at exact limit: %v", err)
 		}
@@ -84,7 +96,7 @@ func TestReadAndNormalizeHTTPRequestSizeLimit(t *testing.T) {
 		const uploadSize = 950 << 10
 		hdr := fmt.Sprintf("POST /httpupg.cgi?cmd=fw_upgrade HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n", uploadSize)
 		body := strings.Repeat("f", uploadSize)
-		got, err := readAndNormalizeHTTPRequest(strings.NewReader(hdr+body), swIP)
+		got, err := readAndNormalizeTestRequest(strings.NewReader(hdr+body), swIP)
 		if err != nil {
 			t.Fatalf("unexpected error on 950 KB upload: %v", err)
 		}
@@ -107,7 +119,7 @@ func TestReadAndNormalizeHTTPRequestSizeLimit(t *testing.T) {
 			t.Fatalf("len(raw) = %d, want %d", len(raw), maxHTTPRequestBytes)
 		}
 
-		got, err := readAndNormalizeHTTPRequest(strings.NewReader(raw), swIP)
+		got, err := readAndNormalizeTestRequest(strings.NewReader(raw), swIP)
 		if err != nil {
 			t.Fatalf("unexpected error at exact header+body limit: %v", err)
 		}
@@ -124,7 +136,7 @@ func TestReadAndNormalizeHTTPRequestSizeLimit(t *testing.T) {
 				repeatByteReader('x'),
 			),
 		}
-		_, err := readAndNormalizeHTTPRequest(cr, swIP)
+		_, err := readAndNormalizeTestRequest(cr, swIP)
 		if !errors.Is(err, errRequestTooLarge) {
 			t.Fatalf("err = %v, want %v", err, errRequestTooLarge)
 		}
@@ -135,9 +147,9 @@ func TestReadAndNormalizeHTTPRequestSizeLimit(t *testing.T) {
 
 	t.Run("content_length_exceeds_limit_immediately", func(t *testing.T) {
 		hdr := fmt.Sprintf("POST /upload.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n", maxHTTPRequestBytes)
-		// Body reader would fail with unexpected error if readAndNormalizeHTTPRequest tried to read it.
+		// Body reader would fail with unexpected error if readAndNormalizeTestRequest tried to read it.
 		r := io.MultiReader(strings.NewReader(hdr), errReader{err: errors.New("should not read body")})
-		_, err := readAndNormalizeHTTPRequest(r, swIP)
+		_, err := readAndNormalizeTestRequest(r, swIP)
 		if !errors.Is(err, errRequestTooLarge) {
 			t.Fatalf("err = %v, want %v", err, errRequestTooLarge)
 		}
@@ -145,7 +157,7 @@ func TestReadAndNormalizeHTTPRequestSizeLimit(t *testing.T) {
 
 	t.Run("content_length_overflow", func(t *testing.T) {
 		hdr := "POST /upload.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999999999999999999999999\r\n\r\n"
-		_, err := readAndNormalizeHTTPRequest(strings.NewReader(hdr), swIP)
+		_, err := readAndNormalizeTestRequest(strings.NewReader(hdr), swIP)
 		if !errors.Is(err, errRequestTooLarge) {
 			t.Fatalf("err = %v, want %v", err, errRequestTooLarge)
 		}
@@ -162,7 +174,7 @@ func TestReadAndNormalizeHTTPRequestSizeLimit(t *testing.T) {
 			t.Fatalf("len(raw) = %d, want %d", len(raw), maxHTTPRequestBytes+1)
 		}
 
-		_, err := readAndNormalizeHTTPRequest(strings.NewReader(raw), swIP)
+		_, err := readAndNormalizeTestRequest(strings.NewReader(raw), swIP)
 		if !errors.Is(err, errRequestTooLarge) {
 			t.Fatalf("err = %v, want %v", err, errRequestTooLarge)
 		}
@@ -237,7 +249,7 @@ func TestNormalizeHTTPHeadersDynamicReferer(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := string(normalizeHTTPHeaders([]byte(tc.hdr), nil, tc.switchIP))
+			got := string(normalizeHTTPHeadersForCookie([]byte(tc.hdr), nil, tc.switchIP, nil))
 			if !strings.Contains(got, tc.wantRef) {
 				t.Fatalf("normalized request missing %q:\n%s", tc.wantRef, got)
 			}
@@ -649,9 +661,9 @@ func TestProxyDynamicDefaultReferer(t *testing.T) {
 func TestNormalizeHTTPHeadersPreservesSessionCookie(t *testing.T) {
 	swIP := netip.MustParseAddr("192.168.10.247")
 	raw := "GET /information.json HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nCookie: session=0123456789abcdef\r\nUser-Agent: test\r\n\r\n"
-	got, err := readAndNormalizeHTTPRequest(strings.NewReader(raw), swIP)
+	got, err := readAndNormalizeTestRequest(strings.NewReader(raw), swIP)
 	if err != nil {
-		t.Fatalf("readAndNormalizeHTTPRequest: %v", err)
+		t.Fatalf("readAndNormalizeTestRequest: %v", err)
 	}
 	if !bytes.Contains(got, []byte("Cookie: session=0123456789abcdef\r\n")) {
 		t.Fatalf("RTLPlayground session cookie was not preserved:\n%s", got)
@@ -963,7 +975,7 @@ func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
 			errReader{err: errors.New("i/o timeout")},
 		)
 		var out bytes.Buffer
-		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		canReuse := streamSwitchResponseWithCookie(swConn, &out, false, false, true, true, nil, nil)
 		if canReuse {
 			t.Fatal("canReuse = true after mid-stream read error, want false")
 		}
@@ -983,7 +995,7 @@ func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
 	t.Run("truncated_content_length_returns_non_reusable", func(t *testing.T) {
 		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
 		var out bytes.Buffer
-		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		canReuse := streamSwitchResponseWithCookie(swConn, &out, false, false, true, true, nil, nil)
 		if canReuse {
 			t.Fatal("canReuse = true on short Content-Length body, want false")
 		}
@@ -1000,7 +1012,7 @@ func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
 	t.Run("valid_content_length_preserves_framing_and_keep_alive", func(t *testing.T) {
 		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
 		var out bytes.Buffer
-		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		canReuse := streamSwitchResponseWithCookie(swConn, &out, false, false, true, true, nil, nil)
 		if !canReuse {
 			t.Fatal("canReuse = false on valid Content-Length response, want true")
 		}
@@ -1026,7 +1038,7 @@ func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
 		reuseCh := make(chan bool, 1)
 		go func() {
 			defer clientWrite.Close()
-			reuseCh <- streamSwitchResponse(swRead, clientWrite, false, false, true, true, nil)
+			reuseCh <- streamSwitchResponseWithCookie(swRead, clientWrite, false, false, true, true, nil, nil)
 		}()
 
 		go func() {
@@ -1068,7 +1080,7 @@ func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
 	t.Run("duplicate_conflicting_content_length_strips_cl_and_closes", func(t *testing.T) {
 		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello")
 		var out bytes.Buffer
-		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		canReuse := streamSwitchResponseWithCookie(swConn, &out, false, false, true, true, nil, nil)
 		if canReuse {
 			t.Fatal("canReuse = true on conflicting Content-Length headers, want false")
 		}
@@ -1089,7 +1101,7 @@ func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
 	t.Run("duplicate_identical_content_length_deduplicates", func(t *testing.T) {
 		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello")
 		var out bytes.Buffer
-		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		canReuse := streamSwitchResponseWithCookie(swConn, &out, false, false, true, true, nil, nil)
 		if !canReuse {
 			t.Fatal("canReuse = false on identical Content-Length headers, want true")
 		}
@@ -1110,7 +1122,7 @@ func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
 	t.Run("chunked_with_extension_and_trailer_reuses_connection", func(t *testing.T) {
 		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Trailer\r\n\r\n5;ext=1\r\nhello\r\n0;last=yes\r\nX-Trailer: ok\r\n\r\n")
 		var out bytes.Buffer
-		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		canReuse := streamSwitchResponseWithCookie(swConn, &out, false, false, true, true, nil, nil)
 		if !canReuse {
 			t.Fatal("canReuse = false on valid chunked response with extension and trailer, want true")
 		}
@@ -1131,7 +1143,7 @@ func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
 	t.Run("chunked_truncated_before_terminator_closes", func(t *testing.T) {
 		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
 		var out bytes.Buffer
-		canReuse := streamSwitchResponse(swConn, &out, false, false, true, true, nil)
+		canReuse := streamSwitchResponseWithCookie(swConn, &out, false, false, true, true, nil, nil)
 		if canReuse {
 			t.Fatal("canReuse = true on truncated chunked stream, want false")
 		}
@@ -1141,19 +1153,19 @@ func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
 		var combined bytes.Buffer
 
 		// 204 No Content carrying a stale Transfer-Encoding: chunked (and Content-Length).
-		canReuse204 := streamSwitchResponse(
+		canReuse204 := streamSwitchResponseWithCookie(
 			strings.NewReader("HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"),
-			&combined, false, false, true, true, nil,
+			&combined, false, false, true, true, nil, nil,
 		)
 		// HEAD response carrying a stale Transfer-Encoding: chunked alongside Content-Length: 12.
-		canReuseHEAD := streamSwitchResponse(
+		canReuseHEAD := streamSwitchResponseWithCookie(
 			strings.NewReader("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 12\r\n\r\n"),
-			&combined, false, true, true, true, nil,
+			&combined, false, true, true, true, nil, nil,
 		)
 		// Followed on the same connection by a normal 200 OK body to prove framing stayed in sync.
-		canReuse200 := streamSwitchResponse(
+		canReuse200 := streamSwitchResponseWithCookie(
 			strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
-			&combined, false, false, true, true, nil,
+			&combined, false, false, true, true, nil, nil,
 		)
 		if !canReuse204 || !canReuseHEAD || !canReuse200 {
 			t.Fatalf("expected all responses reusable, got 204=%v HEAD=%v 200=%v", canReuse204, canReuseHEAD, canReuse200)
@@ -1201,7 +1213,7 @@ func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
 		}
 		sb.WriteString("\r\n")
 		var out bytes.Buffer
-		if streamSwitchResponse(strings.NewReader(sb.String()), &out, false, false, true, true, nil) {
+		if streamSwitchResponseWithCookie(strings.NewReader(sb.String()), &out, false, false, true, true, nil, nil) {
 			t.Fatal("expected canReuse = false when cumulative trailers exceed maxHTTPHeaderBytes")
 		}
 	})
@@ -1209,7 +1221,7 @@ func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
 	t.Run("chunked_upstream_dechunked_for_http10_client", func(t *testing.T) {
 		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Trailer\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n")
 		var out bytes.Buffer
-		canReuse := streamSwitchResponse(swConn, &out, false, false, true, false, nil)
+		canReuse := streamSwitchResponseWithCookie(swConn, &out, false, false, true, false, nil, nil)
 		if canReuse {
 			t.Fatal("canReuse = true for HTTP/1.0 client receiving chunked upstream, want false")
 		}
@@ -1265,7 +1277,7 @@ func TestReadAndNormalizeDuplicateAndInvalidContentLength(t *testing.T) {
 
 	t.Run("conflicting_duplicate_content_length", func(t *testing.T) {
 		raw := "POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello"
-		if _, err := readAndNormalizeHTTPRequest(strings.NewReader(raw), swIP); !errors.Is(err, errInvalidRequest) {
+		if _, err := readAndNormalizeTestRequest(strings.NewReader(raw), swIP); !errors.Is(err, errInvalidRequest) {
 			t.Fatalf("err = %v, want %v", err, errInvalidRequest)
 		}
 	})
@@ -1273,7 +1285,7 @@ func TestReadAndNormalizeDuplicateAndInvalidContentLength(t *testing.T) {
 	t.Run("negative_and_non_numeric_content_length", func(t *testing.T) {
 		for _, cl := range []string{"-1", "abc", "5, 5"} {
 			raw := fmt.Sprintf("POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %s\r\n\r\n", cl)
-			if _, err := readAndNormalizeHTTPRequest(strings.NewReader(raw), swIP); !errors.Is(err, errInvalidRequest) {
+			if _, err := readAndNormalizeTestRequest(strings.NewReader(raw), swIP); !errors.Is(err, errInvalidRequest) {
 				t.Fatalf("Content-Length %q: err = %v, want %v", cl, err, errInvalidRequest)
 			}
 		}
@@ -1281,7 +1293,7 @@ func TestReadAndNormalizeDuplicateAndInvalidContentLength(t *testing.T) {
 
 	t.Run("identical_duplicate_content_length_deduplicated", func(t *testing.T) {
 		raw := "POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
-		got, err := readAndNormalizeHTTPRequest(strings.NewReader(raw), swIP)
+		got, err := readAndNormalizeTestRequest(strings.NewReader(raw), swIP)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1340,7 +1352,7 @@ func TestProxyRejectsRequestTransferEncodingWith501(t *testing.T) {
 		"POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
 		"POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello",
 	} {
-		if _, err := readAndNormalizeHTTPRequest(strings.NewReader(raw), swIP); !errors.Is(err, errUnsupportedTransferEncoding) {
+		if _, err := readAndNormalizeTestRequest(strings.NewReader(raw), swIP); !errors.Is(err, errUnsupportedTransferEncoding) {
 			t.Fatalf("err = %v, want %v", err, errUnsupportedTransferEncoding)
 		}
 	}

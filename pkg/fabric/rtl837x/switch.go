@@ -70,7 +70,7 @@ var bcastDA = []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 type CPUTag = soc.CPUTag
 
 // Egress is one frame leaving the switch on chip port Port. CPUPort frames go to
-// NIC.InjectRXFrame(Frame, SrcPort), which adds the RX descriptor and 0x8899 tag.
+// NIC.InjectRXFrameWithReason(Frame, SrcPort, Reason), which adds the RX descriptor and 0x8899 tag.
 type Egress = soc.Egress
 
 // Switch is the RTL837x forwarding engine; all forwarding state lives in the ASIC's registers and tables.

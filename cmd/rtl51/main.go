@@ -149,13 +149,14 @@ func cmdBoot(args []string) {
 	fs := flag.NewFlagSet("boot", flag.ExitOnError)
 	var opts bootOptions
 	var macStr string
+	var portMap string
 	fs.StringVar(&opts.httpAddr, "http", "127.0.0.1:8080", "Host address to forward HTTP traffic into the emulated switch")
 	fs.StringVar(&macStr, "mac", "", "Optional hardware MAC address override in memory (e.g. 02:00:00:00:00:02)")
 	fs.StringVar(&opts.writeFlashPath, "write-flash", "", "Optional output file path to persist in-memory flash modifications on exit")
 	fs.Uint64Var(&opts.maxCycles, "max-cycles", 0, "Optional maximum CPU cycles to execute (0 = run until interrupted)")
 	fs.BoolVar(&opts.turbo, "turbo", false, "Run at full speed instead of pacing the idle emulation loop to real time")
 	fs.StringVar(&opts.pcapPath, "pcap", "", "Optional output file path to write per-port pcapng capture")
-	fs.StringVar(&opts.portMap, "portmap", "", "Optional comma-separated front-to-chip port map (e.g. 4,5,6,7,8,3)")
+	fs.StringVar(&portMap, "portmap", "", "Optional comma-separated front-to-chip port map (e.g. 4,5,6,7,8,3)")
 	fs.IntVar(&opts.mgmtFrontPort, "mgmt-port", 1, "1-based front-panel port for the gVisor management host")
 	fs.BoolVar(&opts.obs.explainL2, "explain-l2", false, "Emit L2 switch forwarding decision traces (shorthand for -trace switch)")
 	fs.StringVar(&opts.obs.trace, "trace", "", "Comma-separated trace categories (switch,reg,phy,flash,nic,irq,reset,all,none)")
@@ -200,18 +201,10 @@ func cmdBoot(args []string) {
 		fmt.Fprintf(os.Stderr, "Error loading firmware: %v\n", err)
 		os.Exit(1)
 	}
-	if len(overrideMAC) > 0 {
-		raw, info, err = firmware.OverrideMAC(raw, info, overrideMAC)
-		if err != nil {
-			closeTrace()
-			fmt.Fprintf(os.Stderr, "Error applying -mac: %v\n", err)
-			os.Exit(1)
-		}
-	}
-
 	emuSoc, err := machine.New(raw, info, machine.Options{
 		SerialOut:         os.Stdout,
-		PortMap:           opts.portMap,
+		MAC:               overrideMAC,
+		PortMap:           portMap,
 		Tracer:            tracer,
 		Unsupported:       unsupported,
 		StrictUnsupported: opts.obs.strictUnsupported,
@@ -222,7 +215,6 @@ func cmdBoot(args []string) {
 		os.Exit(1)
 	}
 
-	opts.portMap = ""
 	opts.info = emuSoc.Info
 	opts.unsupported = unsupported
 	opts.errOut = os.Stderr

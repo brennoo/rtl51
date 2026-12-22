@@ -55,7 +55,6 @@ const (
 	RegVLANCtrl               = regmap.RTL8367RegVLANCtrl
 	RegVLANIngress            = regmap.RTL8367RegVLANIngress
 	RegVLANAcceptFrameType0   = regmap.RTL8367RegVLANAcceptFrameType0
-	RegVLANAcceptFrameType1   = regmap.RTL8367RegVLANAcceptFrameType1
 	RegRMACtrl00              = regmap.RTL8367RegRMACtrl00
 	RegRMACtrlCDP             = regmap.RTL8367RegRMACtrlCDP
 	RegRMACtrlCSSTP           = regmap.RTL8367RegRMACtrlCSSTP
@@ -67,9 +66,7 @@ const (
 	RegPortIsolationBase      = regmap.RTL8367RegPortIsolationBase
 	RegPortSecurityCtrl       = regmap.RTL8367RegPortSecurityCtrl
 	RegUnknIP4MCBehavior0     = regmap.RTL8367RegUnknIP4MCBehavior0
-	RegUnknIP4MCBehavior1     = regmap.RTL8367RegUnknIP4MCBehavior1
 	RegUnknIP6MCBehavior0     = regmap.RTL8367RegUnknIP6MCBehavior0
-	RegUnknIP6MCBehavior1     = regmap.RTL8367RegUnknIP6MCBehavior1
 	RegUnknL2MCBehavior0      = regmap.RTL8367RegUnknL2MCBehavior0
 	RegPortTrunkCtrl          = regmap.RTL8367RegPortTrunkCtrl
 	RegPortTrunkGroupMask     = regmap.RTL8367RegPortTrunkGroupMask
@@ -84,12 +81,8 @@ const (
 	RegL2FlushCtrl0           = regmap.RTL8367RegL2FlushCtrl0
 	RegL2FlushCtrl1           = regmap.RTL8367RegL2FlushCtrl1
 	RegMIBCounter0            = regmap.RTL8367RegMIBCounter0
-	RegMIBCounter1            = regmap.RTL8367RegMIBCounter1
-	RegMIBCounter2            = regmap.RTL8367RegMIBCounter2
-	RegMIBCounter3            = regmap.RTL8367RegMIBCounter3
 	RegMIBAddress             = regmap.RTL8367RegMIBAddress
 	RegMIBCtrl0               = regmap.RTL8367RegMIBCtrl0
-	RegIntrPolarity           = regmap.RTL8367RegIntrPolarity
 	RegIntrCtrl               = regmap.RTL8367RegIntrCtrl
 	RegIntrStatus             = regmap.RTL8367RegIntrStatus
 	RegPortLinkDownInd        = regmap.RTL8367RegPortLinkDownInd
@@ -167,10 +160,8 @@ const (
 	TableCmdWrite    = regmap.RTL8367TableCmdWrite
 	TableTypeMask    = regmap.RTL8367TableTypeMask
 	TableTypeACLRule = regmap.RTL8367TableTypeACLRule
-	TableTypeACLAct  = regmap.RTL8367TableTypeACLAct
 	TableTypeCVLAN   = regmap.RTL8367TableTypeCVLAN
 	TableTypeL2      = regmap.RTL8367TableTypeL2
-	TableTypeIGMP    = regmap.RTL8367TableTypeIGMP
 
 	TableAccessMethodShift = regmap.RTL8367TableAccessMethodShift
 	TableAccessMethodMask  = regmap.RTL8367TableAccessMethodMask
@@ -243,8 +234,6 @@ const (
 	ethFCSLen     = 4
 
 	MIBOffIfInOctets              = 0  // 4 words (64-bit)
-	MIBOffFCSErrors               = 4  // 2 words (32-bit)
-	MIBOffSymbolErrors            = 6  // 2 words (32-bit)
 	MIBOffIfInUcastPkts           = 16 // 2 words (32-bit)
 	MIBOffEtherStatsDropEvents    = 18 // 2 words (32-bit)
 	MIBOffIfInMulticastPkts       = 20 // 2 words (32-bit)
@@ -360,7 +349,6 @@ type ASIC struct {
 	MIB         [mibMaxPorts][MIBPortStride]uint16
 
 	highestL2Idx       int
-	l2LearnCnt         uint16
 	l2PortLearnCnt     [mibMaxPorts]uint16
 	portPeerSpeed      [mibMaxPorts]soc.PortSpeed
 	attachedMask       uint16

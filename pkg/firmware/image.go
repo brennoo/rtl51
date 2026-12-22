@@ -14,7 +14,6 @@ const (
 	ConfigMACOffset     = 0x1fc000
 	ConfigWebDumbOffset = 0x1fc026
 	ConfigHSPSEOffset   = 0x1fc028 // 9-byte Hasivo factory PSE config: 1B valid + 4B bt_no + 4B power_bank (W)
-	ConfigFactoryOffset = 0x1fd000
 	ConfigUserOffset    = 0x1fe000
 	ConfigUserIPOffset  = 0x1fe005 // User config IPv4 address offset (after 4-byte ConfigMagic + 1-byte DHCP flag)
 
@@ -162,13 +161,8 @@ func Inspect(data []byte, path string) (ImageInfo, error) {
 	return info, nil
 }
 
-// PatchMAC overwrites the 6-byte switch MAC address at ConfigMACOffset in a full flash image.
-func PatchMAC(data []byte, mac net.HardwareAddr) error {
-	return PatchMACAt(data, ConfigMACOffset, mac)
-}
-
-// PatchMACAt overwrites the 6-byte switch MAC address at offset in a flash image.
-func PatchMACAt(data []byte, offset int, mac net.HardwareAddr) error {
+// patchMACAt overwrites the 6-byte switch MAC address at offset in a flash image.
+func patchMACAt(data []byte, offset int, mac net.HardwareAddr) error {
 	if len(mac) != 6 {
 		return fmt.Errorf("invalid MAC %q: must be 6 bytes", mac)
 	}
@@ -282,7 +276,7 @@ func OverrideMAC(rawImage []byte, info ImageInfo, mac net.HardwareAddr) ([]byte,
 	if macOffset == 0 {
 		macOffset = ConfigMACOffset
 	}
-	if err := PatchMACAt(img, macOffset, mac); err != nil {
+	if err := patchMACAt(img, macOffset, mac); err != nil {
 		return nil, info, err
 	}
 	newInfo, err := Inspect(img, info.Path)

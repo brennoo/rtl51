@@ -111,12 +111,12 @@ func TestNICRXPrioritizesControlFramesUnderFlood(t *testing.T) {
 	n, _ := newEnabledNIC(chip8373)
 	flood := eth(bcast, macA, -1, 0x0806)
 	for range soc.MaxNICRXQueueDepth - soc.NICRXControlHeadroom {
-		if !n.InjectRXFrame(flood, 1) {
-			t.Fatal("InjectRXFrame dropped before reaching flood limit")
+		if !n.InjectRXFrameWithReason(flood, 1, 0) {
+			t.Fatal("InjectRXFrameWithReason dropped before reaching flood limit")
 		}
 	}
-	if n.InjectRXFrame(flood, 1) {
-		t.Fatal("InjectRXFrame accepted data past flood limit")
+	if n.InjectRXFrameWithReason(flood, 1, 0) {
+		t.Fatal("InjectRXFrameWithReason accepted data past flood limit")
 	}
 	if got := n.core.RXQueueLen(); got != soc.MaxNICRXQueueDepth-soc.NICRXControlHeadroom {
 		t.Fatalf("data flood rxQueue len = %d, want %d", got, soc.MaxNICRXQueueDepth-soc.NICRXControlHeadroom)
@@ -124,7 +124,7 @@ func TestNICRXPrioritizesControlFramesUnderFlood(t *testing.T) {
 
 	bpduDA := [6]byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x00}
 	bpdu := eth(bpduDA, macSw, -1, 0x0026)
-	if !n.InjectRXFrame(bpdu, 2) {
+	if !n.InjectRXFrameWithReason(bpdu, 2, 0) {
 		t.Fatal("control frame should use reserved headroom")
 	}
 	var staged [16]byte
@@ -145,8 +145,8 @@ func TestNICRXInterruptFlow(t *testing.T) {
 	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
 
 	// Queue two frames before the CPU services the first interrupt.
-	n.InjectRXFrame(eth(bcast, macA, -1, 0x0806), 1)
-	n.InjectRXFrame(eth(bcast, macB, -1, 0x0806), 2)
+	n.InjectRXFrameWithReason(eth(bcast, macA, -1, 0x0806), 1, 0)
+	n.InjectRXFrameWithReason(eth(bcast, macB, -1, 0x0806), 2, 0)
 	if got := a.ReadReg(RegNICIntSts); got&NICIntRXIS == 0 {
 		t.Fatalf("RegNICIntSts = 0x%08X, want NICIntRXIS set", got)
 	}
@@ -229,8 +229,8 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 	mc := eth([6]byte{0x01, 0x00, 0x5E, 0x01, 0x02, 0x03}, macA, -1, 0x88B5)
 
 	// Power-on defaults: RX_EN=0 and TX_EN=0 gate both directions.
-	if n.InjectRXFrame(arp, 1) {
-		t.Fatal("InjectRXFrame accepted packet while RX_EN=0")
+	if n.InjectRXFrameWithReason(arp, 1, 0) {
+		t.Fatal("InjectRXFrameWithReason accepted packet while RX_EN=0")
 	}
 	var sent int
 	n.OnTXFrame = func([]byte, CPUTag, bool) { sent++ }
@@ -248,7 +248,7 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 
 	// Selective RX filters with RXAPE=0.
 	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlARPBit)
-	if !n.InjectRXFrame(arp, 1) || n.InjectRXFrame(ucSw, 1) || n.InjectRXFrame(mc, 1) {
+	if !n.InjectRXFrameWithReason(arp, 1, 0) || n.InjectRXFrameWithReason(ucSw, 1, 0) || n.InjectRXFrameWithReason(mc, 1, 0) {
 		t.Fatal("ARPPE-only filter mismatch")
 	}
 	n.Reset()
@@ -265,10 +265,10 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 		{3, true, true},
 	} {
 		a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|(tc.pps<<regmap.RTL837xNICRXCtrlPPSShift))
-		if got := n.InjectRXFrame(ucSw, 1); got != tc.wantSw {
+		if got := n.InjectRXFrameWithReason(ucSw, 1, 0); got != tc.wantSw {
 			t.Fatalf("PPS=%d ucSw=%v, want %v", tc.pps, got, tc.wantSw)
 		}
-		if got := n.InjectRXFrame(ucOther, 1); got != tc.wantOth {
+		if got := n.InjectRXFrameWithReason(ucOther, 1, 0); got != tc.wantOth {
 			t.Fatalf("PPS=%d ucOther=%v, want %v", tc.pps, got, tc.wantOth)
 		}
 		n.Reset()
@@ -276,12 +276,12 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 
 	// Multicast / Broadcast filters.
 	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlMCBit)
-	if !n.InjectRXFrame(mc, 1) || n.InjectRXFrame(arp, 1) {
+	if !n.InjectRXFrameWithReason(mc, 1, 0) || n.InjectRXFrameWithReason(arp, 1, 0) {
 		t.Fatal("RXMPE filter mismatch")
 	}
 	n.Reset()
 	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlBCBit)
-	if !n.InjectRXFrame(arp, 1) || n.InjectRXFrame(mc, 1) {
+	if !n.InjectRXFrameWithReason(arp, 1, 0) || n.InjectRXFrameWithReason(mc, 1, 0) {
 		t.Fatal("RXBPE filter mismatch")
 	}
 	n.Reset()
@@ -294,11 +294,11 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 	copy(truncL3[6:12], macA[:])
 	truncL3[12], truncL3[13], truncL3[14] = 0x08, 0x00, 0x45
 	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlAllBit)
-	if n.InjectRXFrame(badL3, 1) || n.InjectRXFrame(badL4, 1) || n.InjectRXFrame(truncL3, 1) {
+	if n.InjectRXFrameWithReason(badL3, 1, 0) || n.InjectRXFrameWithReason(badL4, 1, 0) || n.InjectRXFrameWithReason(truncL3, 1, 0) {
 		t.Fatal("bad L3/L4 checksum or truncated IPv4 accepted with RL3CEPE=0/RL4CEPE=0")
 	}
 	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlAllBit|regmap.RTL837xNICRXCtrlL3ErrBit|regmap.RTL837xNICRXCtrlL4ErrBit)
-	if !n.InjectRXFrame(badL3, 1) || !n.InjectRXFrame(badL4, 1) {
+	if !n.InjectRXFrameWithReason(badL3, 1, 0) || !n.InjectRXFrameWithReason(badL4, 1, 0) {
 		t.Fatal("bad L3/L4 checksum rejected despite RL3CEPE=1/RL4CEPE=1")
 	}
 	n.Reset()
@@ -308,11 +308,11 @@ func TestNICEnablesAndRXFilters(t *testing.T) {
 	copy(jumbo[:12], append(macSw[:], macA[:]...))
 	jumbo[12], jumbo[13] = 0x88, 0xB5
 	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlAllBit)
-	if n.InjectRXFrame(jumbo, 1) {
+	if n.InjectRXFrameWithReason(jumbo, 1, 0) {
 		t.Fatal("1600B frame accepted under RXMTU=0 (1534)")
 	}
 	a.WriteReg(RegNICRXCtrl, regmap.RTL837xNICRXCtrlEnBit|regmap.RTL837xNICRXCtrlAllBit|(1<<regmap.RTL837xNICRXCtrlMTUShift))
-	if !n.InjectRXFrame(jumbo, 1) {
+	if !n.InjectRXFrameWithReason(jumbo, 1, 0) {
 		t.Fatal("1600B frame rejected under RXMTU=1 (2048)")
 	}
 	n.Reset()

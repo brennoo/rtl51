@@ -17,18 +17,6 @@ func TestManifestAndReadmeConsistency(t *testing.T) {
 		t.Fatalf("Manifest(): %v", err)
 	}
 
-	var ciNames, localNames []string
-	for name, entry := range manifest {
-		if entry.CIRequired {
-			ciNames = append(ciNames, name)
-		} else {
-			localNames = append(localNames, name)
-		}
-	}
-	if len(localNames) != 0 {
-		t.Fatalf("local-only fixture count = %d (%v), want 0 (all fixtures must be in firmwares.txt)", len(localNames), localNames)
-	}
-
 	root, err := repoRoot()
 	if err != nil {
 		t.Fatalf("repoRoot(): %v", err)
@@ -37,16 +25,16 @@ func TestManifestAndReadmeConsistency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read firmwares/firmwares.txt: %v", err)
 	}
-	wantCI := 0
+	wantCount := 0
 	for line := range strings.SplitSeq(string(manifestTxtRaw), "\n") {
 		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		wantCI++
+		wantCount++
 	}
-	if len(ciNames) != wantCI {
-		t.Fatalf("CIRequired manifest count = %d, want %d (non-comment lines in firmwares.txt)", len(ciNames), wantCI)
+	if len(manifest) != wantCount {
+		t.Fatalf("manifest count = %d, want %d (non-comment lines in firmwares.txt)", len(manifest), wantCount)
 	}
 
 	readmeRaw, err := os.ReadFile(filepath.Join(root, "firmwares", "README.md"))
@@ -63,12 +51,12 @@ func TestManifestAndReadmeConsistency(t *testing.T) {
 		}
 	}
 
-	ciSet := make(map[string]bool, len(ciNames))
-	for _, name := range ciNames {
-		ciSet[name] = true
+	manifestSet := make(map[string]bool, len(manifest))
+	for name := range manifest {
+		manifestSet[name] = true
 	}
-	if !maps.Equal(readmeBins, ciSet) {
-		t.Fatalf("firmwares/README.md table entries %v != firmwares.txt CIRequired entries %v", readmeBins, ciSet)
+	if !maps.Equal(readmeBins, manifestSet) {
+		t.Fatalf("firmwares/README.md table entries %v != firmwares.txt entries %v", readmeBins, manifestSet)
 	}
 }
 
@@ -148,7 +136,7 @@ func TestRequireEnforcement(t *testing.T) {
 		}
 	})
 
-	t.Run("missing CIRequired image skips locally and fails in CI", func(t *testing.T) {
+	t.Run("missing image skips locally and fails in CI", func(t *testing.T) {
 		p := filepath.Join(tmp, "SWTG118AS-v2.0.bin")
 		fatalLocal, skippedLocal, _ := runRequireProbe(t, p, false)
 		if fatalLocal || !skippedLocal {

@@ -1715,7 +1715,7 @@ func TestNaturalAndEqualPriorityInterruptArbitration(t *testing.T) {
 	for i, step := range order {
 		cpu.irqActiveMask = 0
 		cpu.irqInhibit = false
-		cpu.checkInterrupts()
+		cpu.checkInterruptsMask(cpu.pendingIRQMaskFor(0x1FFF))
 		if cpu.PC != step.vec {
 			t.Fatalf("natural priority #%d: PC = 0x%04X, want 0x%04X", i, cpu.PC, step.vec)
 		}

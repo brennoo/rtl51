@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/brennoo/rtl51/pkg/board"
 	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/netbridge"
 	"github.com/brennoo/rtl51/pkg/soc"
@@ -80,7 +79,6 @@ type bootOptions struct {
 	writeFlashPath string
 	maxCycles      uint64
 	pcapPath       string
-	portMap        string
 	mgmtFrontPort  int
 	portSpecs      []string
 	turbo          bool
@@ -104,14 +102,6 @@ func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) e
 		errOut = os.Stderr
 	}
 	patches := s.PreBootPatches()
-
-	if opts.portMap != "" {
-		b, err := board.ParsePortMap(opts.portMap, s.ValidFrontPortMask())
-		if err != nil {
-			return fmt.Errorf("invalid -portmap: %w", err)
-		}
-		s.SetBoard(b)
-	}
 
 	b := s.BoardProfile()
 	mgmtFront := opts.mgmtFrontPort

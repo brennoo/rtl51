@@ -621,8 +621,8 @@ func TestPatchMAC(t *testing.T) {
 	img := bytes.Clone(raw)
 
 	wantMAC, _ := net.ParseMAC("02:00:00:00:00:02")
-	if err := PatchMAC(img, wantMAC); err != nil {
-		t.Fatalf("PatchMAC: %v", err)
+	if err := patchMACAt(img, ConfigMACOffset, wantMAC); err != nil {
+		t.Fatalf("patchMACAt: %v", err)
 	}
 
 	got, err := Inspect(img, info.Path)
@@ -639,8 +639,8 @@ func TestPatchMAC(t *testing.T) {
 	// Reject multicast and zero MACs.
 	for _, bad := range []string{"01:00:5e:00:00:01", "ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"} {
 		m, _ := net.ParseMAC(bad)
-		if err := PatchMAC(img, m); err == nil {
-			t.Errorf("PatchMAC(%s) succeeded, want error", bad)
+		if err := patchMACAt(img, ConfigMACOffset, m); err == nil {
+			t.Errorf("patchMACAt(%s) succeeded, want error", bad)
 		}
 	}
 }

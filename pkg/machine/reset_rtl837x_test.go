@@ -73,7 +73,7 @@ func TestNICResetBitResetsOnlyNIC(t *testing.T) {
 	copy(bcast[6:12], []byte{0x02, 0, 0, 0, 0, 0x0A})
 	bcast[12], bcast[13] = 0x08, 0x06
 	f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
-	f.NIC.InjectRXFrame(bcast, 1)
+	f.NIC.InjectRXFrameWithReason(bcast, 1, 0)
 
 	xdata := make([]byte, 0x10000)
 	pkt := txPacket32(64, 0xBB)
@@ -172,7 +172,7 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			bcast[12], bcast[13] = 0x08, 0x06
 			f.ASIC.Regs[rtl837x.RegNICRXCtrl] |= regmap.RTL837xNICRXCtrlEnBit
 			f.ASIC.Regs[rtl837x.RegNICTXCtrl] |= regmap.RTL837xNICTXCtrlEnBit
-			f.NIC.InjectRXFrame(bcast, tc.port)
+			f.NIC.InjectRXFrameWithReason(bcast, tc.port, 0)
 			xdata := make([]byte, 0x10000)
 			pkt := txPacket32(64, 0xCC)
 			copy(xdata[0x1000:], pkt)
@@ -366,7 +366,7 @@ func TestRegResetBit4HaltsCPUAndBit5Reboots(t *testing.T) {
 	bcast := bytes.Repeat([]byte{0xFF}, 60)
 	copy(bcast[6:12], []byte{0x02, 0, 0, 0, 0, 0x0A})
 	bcast[12], bcast[13] = 0x08, 0x06
-	f.NIC.InjectRXFrame(bcast, 4)
+	f.NIC.InjectRXFrameWithReason(bcast, 4, 0)
 
 	m.StepBatch(7) // executes the 7 instructions of assembleRegWrite32; bit 4 halts before INC IRAM[0x40]
 	pcAtHalt := m.CPU.PC
@@ -409,7 +409,7 @@ func TestRegResetBit4HaltsCPUAndBit5Reboots(t *testing.T) {
 	f.ASIC.WriteReg(rtl837x.RegTblCtrl, (0x04<<8)|0x03)
 	f.ASIC.MIB[4][rtl837x.MIBRxGoodCnt] = 29
 	f.ASIC.Regs[rtl837x.RegSecCounter] = 44
-	f.NIC.InjectRXFrame(bcast, 4)
+	f.NIC.InjectRXFrameWithReason(bcast, 4, 0)
 
 	rebootProg := append(assembleRegWrite32(rtl837x.RegReset, rtl837x.ResetSwitchBit), 0x05, 0x40, 0x80, 0xFE)
 	copy(m.Flash.Data[2+0x10:], rebootProg)

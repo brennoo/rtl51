@@ -151,13 +151,6 @@ func TestReportUnsupportedHelpers(t *testing.T) {
 	ReportUnsupported(nil, "sub", "k", "detail", nil)
 	rules := []UnsupportedRegRule{
 		{
-			Subsystem:    "test-mirror",
-			KeyExact:     "mirror-ctrl",
-			Start:        0x09DA,
-			End:          0x09DA,
-			IgnoreValues: []uint32{0},
-		},
-		{
 			Subsystem:    "test-acl",
 			KeyPrefix:    "acl-rule-",
 			KeyByIndex:   true,
@@ -165,7 +158,7 @@ func TestReportUnsupportedHelpers(t *testing.T) {
 			End:          0x4848 + 4*63,
 			Stride:       4,
 			IgnoreValues: []uint32{0, 0xFF},
-			SkipReg:      0x4848 + 4*58,
+			SkipRegs:     []uint16{0x4848 + 4*58},
 		},
 		{
 			Subsystem:    "test-rate",
@@ -177,7 +170,7 @@ func TestReportUnsupportedHelpers(t *testing.T) {
 		},
 	}
 	allocs := testing.AllocsPerRun(50, func() {
-		if ReportUnsupportedRegWrite(nil, rules, 0x09DA, 1, 4, nil) {
+		if ReportUnsupportedRegWrite(nil, rules, 0x4848+4*3, 1, 8, nil) {
 			t.Fatal("nil reporter reported true")
 		}
 	})
@@ -189,14 +182,11 @@ func TestReportUnsupportedHelpers(t *testing.T) {
 	ReportUnsupported(tracker, "direct", "k1", "d1", nil)
 
 	// Negative cases: ignored values, skipped reg, unaligned stride, out of range.
-	if ReportUnsupportedRegWrite(tracker, rules, 0x09DA, 0, 4, nil) {
-		t.Fatal("IgnoreValues 0 reported")
-	}
 	if ReportUnsupportedRegWrite(tracker, rules, 0x4848+4*7, 0xFF, 8, nil) {
 		t.Fatal("IgnoreValues 0xFF reported")
 	}
 	if ReportUnsupportedRegWrite(tracker, rules, 0x4848+4*58, 0x24, 8, nil) {
-		t.Fatal("SkipReg rule 58 reported")
+		t.Fatal("SkipRegs rule 58 reported")
 	}
 	if ReportUnsupportedRegWrite(tracker, rules, 0x4848+2, 0x24, 8, nil) {
 		t.Fatal("unaligned stride reported")
@@ -208,10 +198,7 @@ func TestReportUnsupportedHelpers(t *testing.T) {
 		t.Fatal("out-of-range reg reported")
 	}
 
-	// Positive cases: exact key, indexed key, hex-address key.
-	if !ReportUnsupportedRegWrite(tracker, rules, 0x09DA, 0x0004, 4, nil) {
-		t.Fatal("expected exact rule hit")
-	}
+	// Positive cases: indexed key, hex-address key.
 	if !ReportUnsupportedRegWrite(tracker, rules, 0x4848+4*3, 0x20, 8, nil) {
 		t.Fatal("expected indexed rule hit")
 	}
@@ -225,10 +212,9 @@ func TestReportUnsupportedHelpers(t *testing.T) {
 		got[ev.Subsystem+":"+ev.Key] = ev.Detail
 	}
 	want := map[string]string{
-		"direct:k1":               "d1",
-		"test-mirror:mirror-ctrl": "reg=0x09DA val=0x0004",
-		"test-acl:acl-rule-3":     "val=0x00000020",
-		"test-rate:rate-0x000F":   "val=0x0100",
+		"direct:k1":             "d1",
+		"test-acl:acl-rule-3":   "val=0x00000020",
+		"test-rate:rate-0x000F": "val=0x0100",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)

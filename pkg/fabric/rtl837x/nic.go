@@ -231,12 +231,6 @@ func rxAccepts(rxCtrl uint32, ethFrame []byte, swMAC [6]byte) bool {
 	}
 }
 
-// InjectRXFrame wraps a standard Ethernet frame with the 8-byte Realtek 0x8899 v4 CPU tag
-// and 8-byte RX ring header, and queues it for the 8051 NIC driver. It returns false when dropped.
-func (n *NIC) InjectRXFrame(ethFrame []byte, srcPort byte) bool {
-	return n.InjectRXFrameWithReason(ethFrame, srcPort, 0)
-}
-
 // InjectRXFrameWithReason gates and filters ethFrame using RegNICRXCtrl (0x785C), optionally
 // inserts the 0x8899 v4 CPU tag carrying reason per RegCPUTagCtrl (0x6720), and queues it.
 // RMCRC (bit 1), RCRCEPE (bit 2), and RXPAD (bit 18, 0 on Horaco silicon) are intentional no-ops

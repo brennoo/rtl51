@@ -185,7 +185,6 @@ func encodeTableStatus(addr int, hit bool) uint16 {
 func (a *ASIC) ResetL2Table() {
 	clear(a.L2Table[:])
 	a.highestL2Idx = 0
-	a.l2LearnCnt = 0
 	clear(a.l2PortLearnCnt[:])
 }
 
@@ -198,7 +197,6 @@ func (a *ASIC) countL2(rec [6]uint16, delta int) {
 	if !ok {
 		return
 	}
-	a.l2LearnCnt += uint16(delta)
 	if p < mibMaxPorts {
 		a.l2PortLearnCnt[p] += uint16(delta)
 	}
@@ -266,11 +264,6 @@ func (a *ASIC) LookupIPMCv4(sip, dip [4]byte) ([6]uint16, bool) {
 		return a.L2Table[wildIdx], true
 	}
 	return [6]uint16{}, false
-}
-
-// L2LearnCount returns the current number of dynamically learned unicast LUT entries.
-func (a *ASIC) L2LearnCount() uint16 {
-	return a.l2LearnCnt
 }
 
 // PortLearnCount returns the number of dynamically learned unicast LUT entries currently on port.

@@ -56,7 +56,7 @@ Once booted:
 ```bash
 # Inspect image layout, chip ID, checksums, OTP/SignCheck status, default IP/MAC, and serial password
 ./rtl51 inspect ./firmwares/SWTG118AS-v2.0.bin
-./rtl51 inspect -json ./firmwares/tplink.save.bin
+./rtl51 inspect -json './firmwares/TL-SG108Ev4.0_en_1.0.0_[20211021-rel.58928]_up.bin'
 
 # Verify or recalculate 0x12345678 runtime header & payload checksums
 ./rtl51 checksum ./firmwares/HRRF_V200.2.5_ZX310S-4T2XH_0422.bin
@@ -107,7 +107,7 @@ Cable emulated switches together over localhost UDP and capture traffic across a
 
 **Compatibility Matrix:** See [`docs/compatibility.md`](docs/compatibility.md) (generated from `pkg/chip`, `pkg/board`, and `pkg/firmware`) for per-family silicon models, hardware/L2 feature support, board profiles, and firmware formats.
 
-**Not emulated:** sub-instruction bus/baud delays, RMON size-bucket & physical error counters, general hardware ACLs (only RTL837x rule 58 LACP trap), L2 CAM overflow slots, autonomous ASIC IGMP snooping, and QoS scheduling/storm control.
+**Not emulated:** sub-instruction bus/baud delays, RMON size-bucket counters (RTL837x only) & physical error counters, general hardware ACLs (only RTL837x rule 58 LACP and rule 60 BPDU traps), autonomous ASIC IGMP snooping, and QoS scheduling/storm control.
 
 Hardware behavior, RTL837x and RTL8367C/RTL8370B core configurations, custom SFR mappings, and checked timer/baud formulas for the DW8051 core are documented in [`docs/reference/`](docs/reference/README.md).
 

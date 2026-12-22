@@ -19,10 +19,9 @@ func TestSpecCompletenessAndModels(t *testing.T) {
 		if spec.Family != f || spec.DisplayName == "" || spec.ReferenceDoc == "" {
 			t.Fatalf("invalid Spec metadata for %q: %+v", f, spec)
 		}
-		if spec.ModelCount() == 0 {
-			t.Fatalf("Spec %q has no models", f)
-		}
+		modelCount := 0
 		for m := range spec.Models() {
+			modelCount++
 			if m.Name == "" || m.FrontPorts == 0 || m.FrontPortMask == 0 || m.NumChipPorts <= m.CPUPort {
 				t.Fatalf("invalid ModelSpec in %q: %+v", f, m)
 			}
@@ -30,6 +29,9 @@ func TestSpecCompletenessAndModels(t *testing.T) {
 			if !ok || got.ID != m.ID {
 				t.Fatalf("ModelByID(%q, 0x%X) = (%+v, %v)", f, m.ID, got, ok)
 			}
+		}
+		if modelCount == 0 {
+			t.Fatalf("Spec %q has no models", f)
 		}
 		for feat := range AllFeatures() {
 			capSpec, exists := spec.Caps.Get(feat.ID)

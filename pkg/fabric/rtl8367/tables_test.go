@@ -141,13 +141,13 @@ func TestSwitchL2ForwardingAndTrapping(t *testing.T) {
 			f.SetPortAttached(tc.frontB, true)
 			f.Ingress(tc.frontB, makeEthFrame(macA, macB, 0x0800))
 			f.InjectCPURX(makeEthFrame(bcastMAC, macB, 0x0806), tc.frontB, 0)
-			if f.ASIC.L2LearnCount() == 0 || f.NIC.Core().RXQueueLen() == 0 {
+			if f.ASIC.PortLearnCount(tc.frontB) == 0 || f.NIC.Core().RXQueueLen() == 0 {
 				t.Fatal("expected non-empty L2 LUT and rxQueue before SwitchResetBit")
 			}
 			f.ASIC.WriteReg16(RegChipReset, SwitchResetBit)
-			if f.ASIC.L2LearnCount() != 0 || f.NIC.Core().RXQueueLen() != 0 || softResets != 0 {
+			if f.ASIC.PortLearnCount(tc.frontB) != 0 || f.NIC.Core().RXQueueLen() != 0 || softResets != 0 {
 				t.Fatalf("SwitchResetBit state: macs=%d rxQueue=%d softResets=%d",
-					f.ASIC.L2LearnCount(), f.NIC.Core().RXQueueLen(), softResets)
+					f.ASIC.PortLearnCount(tc.frontB), f.NIC.Core().RXQueueLen(), softResets)
 			}
 		})
 	}

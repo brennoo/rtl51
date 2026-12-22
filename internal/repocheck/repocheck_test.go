@@ -258,7 +258,6 @@ func TestPackageImportDAG(t *testing.T) {
 		"internal/testfw": {},
 		"cmd/rtl51": {
 			"pkg/chip":      true,
-			"pkg/board":     true,
 			"pkg/firmware":  true,
 			"pkg/soc":       true,
 			"pkg/netbridge": true,
@@ -501,7 +500,6 @@ var forbiddenFirmwareSelectors = map[string]bool{
 	"ConfigMagic":         true,
 	"ConfigMACOffset":     true,
 	"ConfigWebDumbOffset": true,
-	"ConfigFactoryOffset": true,
 	"ConfigUserOffset":    true,
 	"ConfigUserIPOffset":  true,
 	"ConfigHSPSEOffset":   true,

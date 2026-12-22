@@ -63,7 +63,6 @@ const (
 	sds10GStatusPage  uint32 = 0x05
 	sds10GStatusReg   uint32 = 0x00
 	sds10GSyncOK      uint16 = 1 << 0
-	sds10GHiBER       uint16 = 1 << 1
 	sds10GLinkOK      uint16 = 1 << 12
 	sds10GLinkUpVal   uint16 = sds10GSyncOK | sds10GLinkOK
 	sdsSigStatusPage  uint32 = 0x1F

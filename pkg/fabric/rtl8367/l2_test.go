@@ -95,8 +95,8 @@ func TestL2TableAccessMethods(t *testing.T) {
 			t.Fatalf("writeL2ViaTableCtrl failed status=0x%04X", st)
 		}
 	}
-	if a.L2LearnCount() != 1 {
-		t.Fatalf("L2LearnCount = %d, want 1 (only dynamic recUC1 counts)", a.L2LearnCount())
+	if a.PortLearnCount(3) != 1 || a.PortLearnCount(1) != 0 {
+		t.Fatalf("PortLearnCount(3,1) = (%d,%d), want (1,0) (only dynamic recUC1 counts)", a.PortLearnCount(3), a.PortLearnCount(1))
 	}
 
 	// Read by MAC.
@@ -150,8 +150,8 @@ func TestL2TableAccessMethods(t *testing.T) {
 	if st := writeL2ViaTableCtrl(a, del); st&TableStatusHitBit == 0 || statusAddr(st) != 2 {
 		t.Fatalf("delete status = 0x%04X, want hit at slot 2", st)
 	}
-	if _, _, ok := readL2ViaTableCtrl(a, LUTReadMethodMAC, 0, 0, del); ok || a.L2LearnCount() != 0 {
-		t.Fatalf("deleted entry still found; learnCount=%d", a.L2LearnCount())
+	if _, _, ok := readL2ViaTableCtrl(a, LUTReadMethodMAC, 0, 0, del); ok || a.PortLearnCount(3) != 0 {
+		t.Fatalf("deleted entry still found; portLearnCount(3)=%d", a.PortLearnCount(3))
 	}
 
 	// Deleting a non-existent entry must return HIT=0 (not falsely report slot 0 hit).

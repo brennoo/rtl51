@@ -203,13 +203,11 @@ func ReportUnsupported(r UnsupportedReporter, subsystem, key, detail string, cpu
 type UnsupportedRegRule struct {
 	Subsystem    string
 	KeyPrefix    string
-	KeyExact     string
 	KeyByIndex   bool
 	Start        uint16
 	End          uint16
 	Stride       uint16
 	IgnoreValues []uint32
-	SkipReg      uint16
 	SkipRegs     []uint16
 }
 
@@ -222,7 +220,7 @@ func ReportUnsupportedRegWrite(r UnsupportedReporter, rules []UnsupportedRegRule
 		if reg < rule.Start || reg > rule.End {
 			continue
 		}
-		if (rule.SkipReg != 0 && reg == rule.SkipReg) || slices.Contains(rule.SkipRegs, reg) {
+		if slices.Contains(rule.SkipRegs, reg) {
 			continue
 		}
 		stride := max(rule.Stride, uint16(1))
@@ -232,18 +230,13 @@ func ReportUnsupportedRegWrite(r UnsupportedReporter, rules []UnsupportedRegRule
 		if slices.Contains(rule.IgnoreValues, val) {
 			return false
 		}
-		var key, detail string
-		if rule.KeyExact != "" {
-			key = rule.KeyExact
-			detail = fmt.Sprintf("reg=0x%04X val=0x%0*X", reg, valHexWidth, val)
+		var key string
+		if rule.KeyByIndex {
+			key = fmt.Sprintf("%s%d", rule.KeyPrefix, (reg-rule.Start)/stride)
 		} else {
-			if rule.KeyByIndex {
-				key = fmt.Sprintf("%s%d", rule.KeyPrefix, (reg-rule.Start)/stride)
-			} else {
-				key = fmt.Sprintf("%s0x%04X", rule.KeyPrefix, reg)
-			}
-			detail = fmt.Sprintf("val=0x%0*X", valHexWidth, val)
+			key = fmt.Sprintf("%s0x%04X", rule.KeyPrefix, reg)
 		}
+		detail := fmt.Sprintf("val=0x%0*X", valHexWidth, val)
 		r.ReportUnsupported(rule.Subsystem, key, detail, cpu)
 		return true
 	}

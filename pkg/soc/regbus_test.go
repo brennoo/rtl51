@@ -159,13 +159,16 @@ func TestRegBusTracing32And16(t *testing.T) {
 	t.Run("regbus32", func(t *testing.T) {
 		var buf bytes.Buffer
 		tr := NewTracer(&buf, TraceReg|TracePHY, TraceText)
-		b := &fakeBackend32{
-			regs: map[uint16]uint32{0x0024: 0x12345678},
-			sds:  make(map[uint16]uint16),
-			smi:  make(map[uint32]uint16),
+		b := &fakeLiveTracerBackend32{
+			fakeBackend32: fakeBackend32{
+				regs: map[uint16]uint32{0x0024: 0x12345678},
+				sds:  make(map[uint16]uint16),
+				smi:  make(map[uint32]uint16),
+			},
+			tracer: tr,
 		}
 		cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
-		AttachRegBus32WithTracer(cpu, b, tr)
+		AttachRegBus32(cpu, b)
 
 		cpu.SetRawSFR(SFR_REG_ADDRH, 0x00)
 		cpu.SetRawSFR(SFR_REG_ADDRL, 0x24)
@@ -188,11 +191,14 @@ func TestRegBusTracing32And16(t *testing.T) {
 	t.Run("split_regbus16", func(t *testing.T) {
 		var buf bytes.Buffer
 		tr := NewTracer(&buf, TraceReg, TraceText)
-		b := &fakeBackend16{
-			regs: map[uint16]uint16{0x1300: 0x6367},
+		b := &fakeLiveTracerBackend16{
+			fakeBackend16: fakeBackend16{
+				regs: map[uint16]uint16{0x1300: 0x6367},
+			},
+			tracer: tr,
 		}
 		cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
-		AttachSplitRegBus16WithTracer(cpu, b, tr)
+		AttachSplitRegBus16(cpu, b)
 
 		cpu.SetRawSFR(SFR_REG_ADDRH, 0x13)
 		cpu.SetRawSFR(SFR_REG_ADDRL, 0x00)
