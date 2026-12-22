@@ -61,14 +61,11 @@ func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
 func readAndNormalizeTestRequest(r io.Reader, switchIP netip.Addr) ([]byte, error) {
 	hbr := &headerBoundReader{r: r, remaining: maxHTTPHeaderBytes}
-	hdr, body, hasHeaders, err := readHTTPRequestFromBuf(bufio.NewReaderSize(hbr, 4096), nil, 0, hbr.endHeader)
+	req, err := readHTTPRequestFromBuf(bufio.NewReaderSize(hbr, 4096), nil, 0, hbr.endHeader)
 	if err != nil {
 		return nil, err
 	}
-	if !hasHeaders {
-		return hdr, nil
-	}
-	return normalizeHTTPHeadersForCookie(hdr, body, switchIP, nil), nil
+	return req.format(switchIP, nil), nil
 }
 
 func TestReadAndNormalizeHTTPRequestSizeLimit(t *testing.T) {
@@ -249,7 +246,11 @@ func TestNormalizeHTTPHeadersDynamicReferer(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := string(normalizeHTTPHeadersForCookie([]byte(tc.hdr), nil, tc.switchIP, nil))
+			req, err := parseHTTPRequestHeaders([]byte(tc.hdr))
+			if err != nil {
+				t.Fatalf("parseHTTPRequestHeaders: %v", err)
+			}
+			got := string(req.format(tc.switchIP, nil))
 			if !strings.Contains(got, tc.wantRef) {
 				t.Fatalf("normalized request missing %q:\n%s", tc.wantRef, got)
 			}
@@ -512,9 +513,9 @@ func startFakeSwitchHTTP(t *testing.T, soc *machine.Machine, chipPort uint8, ini
 				defer stopConn()
 				_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 				br := bufio.NewReader(conn)
-				hdr, body, _, err := readHTTPRequestFromBuf(br, conn, 10*time.Second, nil)
-				if err == nil && len(hdr) > 0 {
-					full := append(bytes.Clone(hdr), body...)
+				req, err := readHTTPRequestFromBuf(br, conn, 10*time.Second, nil)
+				if err == nil && len(req.raw) > 0 {
+					full := append(bytes.Clone(req.raw), req.body...)
 					select {
 					case f.reqs <- string(full):
 					case <-ctx.Done():
@@ -725,7 +726,11 @@ func TestNormalizeHTTPHeadersCookieIsolation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := "GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nCookie: " + tc.cookieHdr + "\r\n\r\n"
-			got := string(normalizeHTTPHeadersForCookie([]byte(raw), nil, swIP, tc.allowed))
+			req, err := parseHTTPRequestHeaders([]byte(raw))
+			if err != nil {
+				t.Fatalf("parseHTTPRequestHeaders: %v", err)
+			}
+			got := string(req.format(swIP, tc.allowed))
 			if tc.want == "" {
 				if strings.Contains(got, "Cookie:") {
 					t.Fatalf("expected Cookie header to be omitted, got:\n%s", got)

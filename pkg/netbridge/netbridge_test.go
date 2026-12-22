@@ -103,7 +103,7 @@ func TestSirivisionWebUI(t *testing.T) {
 	}
 	soc, _, bridge := bootBridge(t, "../../firmwares/S25G2109F-240710EN-U.bin")
 	runCPUs(t, soc)
-	// Through the proxy, so the Authorization header is checked to survive normalizeHTTPHeadersForCookie.
+	// Through the proxy, so the Authorization header is checked to survive parsedHTTPRequest.format.
 	// Sirivision has no /login.cgi and authenticates every request by basic auth.
 	w := newProxyWebClient(t, bridge)
 	for _, ep := range []string{"/", "/info.cgi", "/port.cgi", "/vlan.cgi?page=static", "/eee.cgi", "/mac_constraint.cgi", "/trunk.cgi?page=lacp", "/dhcp.cgi"} {
