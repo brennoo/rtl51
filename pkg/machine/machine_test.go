@@ -931,10 +931,10 @@ func TestPcapEmulatedTimeDynamicClockAndSoftReset(t *testing.T) {
 
 func TestMachineRaceConcurrency(t *testing.T) {
 	cases := []struct {
-		name   string
-		info   firmware.ImageInfo
-		portA  uint8
-		portB  uint8
+		name  string
+		info  firmware.ImageInfo
+		portA uint8
+		portB uint8
 	}{
 		{
 			name: "RTL8373",
