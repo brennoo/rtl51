@@ -2,6 +2,7 @@ package firmware
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/hex"
 	"net"
@@ -11,8 +12,73 @@ import (
 	"testing"
 
 	"github.com/brennoo/rtl51/internal/testfw"
+	"github.com/brennoo/rtl51/pkg/board"
 	"github.com/brennoo/rtl51/pkg/chip"
 )
+
+type syntheticUpdateOpts struct {
+	magic     uint32
+	reserved  uint32
+	b3BodyLen int
+	totalSize int // overrides b3BodyLen when > 0
+	b1Fill    *byte
+	b2Fill    *byte
+	b3Fill    *byte
+	mutate    func(raw []byte)
+	skipSeal  bool
+}
+
+func makeSyntheticUpdate(t testing.TB, opts syntheticUpdateOpts) []byte {
+	t.Helper()
+	magic := cmp.Or(opts.magic, HeaderMagic)
+	reserved := cmp.Or(opts.reserved, HeaderReserved)
+	total := opts.totalSize
+	if total == 0 {
+		total = UpdatePayloadBlock3Offset + HeaderLength + cmp.Or(opts.b3BodyLen, 0x400)
+	}
+	fillOrFF := func(dst []byte, b *byte) {
+		fill := byte(0xFF)
+		if b != nil {
+			fill = *b
+		}
+		for i := range dst {
+			dst[i] = fill
+		}
+	}
+
+	raw := make([]byte, total)
+	fillOrFF(raw, nil)
+	if len(raw) >= UpdatePayloadBlock1Offset+PayloadBlock1Length {
+		fillOrFF(raw[UpdatePayloadBlock1Offset:UpdatePayloadBlock1Offset+PayloadBlock1Length], opts.b1Fill)
+	}
+	if len(raw) >= UpdatePayloadBlock2Offset+PayloadBlock2Length {
+		fillOrFF(raw[UpdatePayloadBlock2Offset:UpdatePayloadBlock2Offset+PayloadBlock2Length], opts.b2Fill)
+	}
+	if len(raw) > UpdatePayloadBlock3Offset+HeaderLength {
+		fillOrFF(raw[UpdatePayloadBlock3Offset+HeaderLength:], opts.b3Fill)
+	}
+	if opts.mutate != nil {
+		opts.mutate(raw)
+	}
+
+	hdr := RuntimeHeader{
+		Magic:    magic,
+		Length:   uint32(total - HeaderLength),
+		Reserved: reserved,
+	}.Encode()
+	copy(raw[:HeaderLength], hdr[:])
+	if len(raw) >= UpdatePayloadBlock3Offset+HeaderLength {
+		copy(raw[UpdatePayloadBlock3Offset:UpdatePayloadBlock3Offset+HeaderLength], hdr[:])
+	}
+	if opts.skipSeal {
+		return raw
+	}
+	sealed, _, err := UpdateChecksum(raw)
+	if err != nil {
+		t.Fatalf("UpdateChecksum: %v", err)
+	}
+	return sealed
+}
 
 func TestGenerateOTPVectors(t *testing.T) {
 	// Test vector 1: encuid.py default UID "10093f30"
@@ -298,20 +364,13 @@ func TestDetectOTPAlgoV2Variants(t *testing.T) {
 
 	// End-to-end Inspect + ProvisionFlash on an OEM v2-algo2 update image must select OTPAlgoV2_2
 	// and populate the 64-byte ASCII-hex Security Register payload with the v2-algo2 key.
-	raw := make([]byte, UpdatePayloadBlock3Offset+HeaderLength+0x200)
-	copy(raw[UpdatePayloadBlock1Offset+0x40:], modifiedAES)
-	copy(raw[UpdatePayloadBlock1Offset+0x80:], v2Key2MOVX)
-	hdr := RuntimeHeader{
-		Magic:    HeaderMagic,
-		Length:   uint32(len(raw) - HeaderLength),
-		Reserved: HeaderReserved,
-	}.Encode()
-	copy(raw[:HeaderLength], hdr[:])
-	copy(raw[UpdatePayloadBlock3Offset:UpdatePayloadBlock3Offset+HeaderLength], hdr[:])
-	upd, _, err := UpdateChecksum(raw)
-	if err != nil {
-		t.Fatalf("UpdateChecksum: %v", err)
-	}
+	upd := makeSyntheticUpdate(t, syntheticUpdateOpts{
+		b3BodyLen: 0x200,
+		mutate: func(raw []byte) {
+			copy(raw[UpdatePayloadBlock1Offset+0x40:], modifiedAES)
+			copy(raw[UpdatePayloadBlock1Offset+0x80:], v2Key2MOVX)
+		},
+	})
 
 	info, err := Inspect(upd, "synthetic-v2-2.bin")
 	if err != nil {
@@ -359,6 +418,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 		wantBaud      int
 		wantPassword  string
 		wantIP        string
+		wantBoard     board.Profile
 	}{
 		{
 			relPath:       "SWTG118AS-v1.0-unmanaged.bin",
@@ -371,6 +431,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantChipID:    0x83730000,
 			wantBaud:      9600,
 			wantIP:        "192.168.2.1",
+			wantBoard:     board.HRUI8GT1SFP,
 		},
 		{
 			relPath:       "SWTG118AS-v2.0.bin",
@@ -385,6 +446,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantBaud:      57600,
 			wantPassword:  "Switch321",
 			wantIP:        "10.10.1.34",
+			wantBoard:     board.HRUI8GT1SFP,
 		},
 		{
 			relPath:       "SWTG115AS-v2.0.bin",
@@ -399,6 +461,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantBaud:      57600,
 			wantPassword:  "Switch321",
 			wantIP:        "192.168.2.1",
+			wantBoard:     board.HRUI5GT,
 		},
 		{
 			relPath:       "SWTG018AS-A-v2.0.1.bin",
@@ -413,6 +476,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantBaud:      57600,
 			wantPassword:  "Lx+2035&asp",
 			wantIP:        "192.168.2.1",
+			wantBoard:     board.HRUI8GT1SFP,
 		},
 		{
 			relPath:       "HRRF_V200.2.5_ZX310S-4T2XH_0422.bin",
@@ -427,6 +491,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantBaud:      57600,
 			wantPassword:  "Lx+2035&asp",
 			wantIP:        "192.168.2.1",
+			wantBoard:     board.HRUI4GT2XGT,
 		},
 		{
 			relPath:       "S25G2109F-240710EN-U.bin",
@@ -440,6 +505,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantChipID:    0x83730000,
 			wantBaud:      57600,
 			wantIP:        "192.168.2.1",
+			wantBoard:     board.HRUI8GT1SFP,
 		},
 		{
 			relPath:       "SWTG024AS-v2-RTL8372N.bin",
@@ -452,6 +518,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantChipID:    0x83720000,
 			wantBaud:      9600,
 			wantIP:        "192.168.2.1",
+			wantBoard:     board.HRUI4GT2SFP,
 		},
 		{
 			relPath:       "Hasivo-PoE-e59d1282.bin",
@@ -466,6 +533,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantBaud:      57600,
 			wantPassword:  "Hs2021cfgmg",
 			wantIP:        "192.168.2.1",
+			wantBoard:     board.HRUI4GT2SFP,
 		},
 		{
 			relPath:       "SWTG124AS-v1.9.bin",
@@ -480,6 +548,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantBaud:      57600,
 			wantPassword:  "Switch321",
 			wantIP:        "192.168.2.1",
+			wantBoard:     board.HRUI4GT2SFP,
 		},
 		{
 			relPath:       "HRRF_V1.9.1_ZX-SWTGW218AS_0425.bin",
@@ -494,6 +563,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantBaud:      57600,
 			wantPassword:  "Switch321",
 			wantIP:        "192.168.2.1",
+			wantBoard:     board.HRUI8GT1SFP,
 		},
 		{
 			relPath:       "C6_RF_V1.9.1_ZX-SWTG124AS_0318.bin",
@@ -508,6 +578,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantBaud:      57600,
 			wantPassword:  "Switch321",
 			wantIP:        "192.168.2.1",
+			wantBoard:     board.HRUI4GT2SFP,
 		},
 		{
 			relPath:       "RF_V1.9_HR-SWTGW124AS_0104.bin",
@@ -522,6 +593,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantBaud:      57600,
 			wantPassword:  "Switch321",
 			wantIP:        "192.168.2.1",
+			wantBoard:     board.HRUI4GT2SFP,
 		},
 		{
 			relPath:       "HRRF_V200.1.31_ZX310S-4T2XT_0202_en.bin",
@@ -536,6 +608,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantBaud:      57600,
 			wantPassword:  "Lx+2035&asp",
 			wantIP:        "192.168.2.1",
+			wantBoard:     board.HRUI4GT2SFP,
 		},
 		{
 			relPath:       "rtlplayground_v0_1_alpha_4c_2s.bin",
@@ -548,6 +621,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantChipID:    0x83720000,
 			wantBaud:      115200,
 			wantIP:        "192.168.10.247",
+			wantBoard:     board.HRUI4GT2SFP,
 		},
 		{
 			relPath:       "rtlplayground_v0_1_alpha_5_8c_1s.bin",
@@ -560,6 +634,7 @@ func TestInspectAllFirmwares(t *testing.T) {
 			wantChipID:    0x83730000,
 			wantBaud:      115200,
 			wantIP:        "192.168.10.247",
+			wantBoard:     board.HRUI8GT1SFP,
 		},
 	}
 
@@ -607,6 +682,13 @@ func TestInspectAllFirmwares(t *testing.T) {
 			if gotIP := info.IP.String(); gotIP != tc.wantIP {
 				t.Errorf("IP = %q, want %q", gotIP, tc.wantIP)
 			}
+			gotBoard, ok := ResolveBoard(info)
+			if !ok {
+				gotBoard, ok = board.DefaultForChip(info.ChipFamily, info.ExpectedChipID)
+			}
+			if !ok || gotBoard.Name != tc.wantBoard.Name || !slices.Equal(gotBoard.FrontToChip, tc.wantBoard.FrontToChip) {
+				t.Errorf("board = (%+v, %v), want %+v", gotBoard, ok, tc.wantBoard)
+			}
 		})
 	}
 }
@@ -646,24 +728,13 @@ func TestPatchMAC(t *testing.T) {
 }
 
 func TestExpandUpdateToFullBounds(t *testing.T) {
-	makeSyntheticUpdate := func(size int) []byte {
-		data := bytes.Repeat([]byte{0xFF}, size)
-		hdr := RuntimeHeader{
-			Magic:    HeaderMagic,
-			Length:   uint32(size - HeaderLength),
-			Reserved: HeaderReserved,
-		}.Encode()
-		copy(data[:HeaderLength], hdr[:])
-		if size >= UpdatePayloadBlock3Offset+HeaderLength {
-			copy(data[UpdatePayloadBlock3Offset:UpdatePayloadBlock3Offset+HeaderLength], hdr[:])
-		}
-		return data
-	}
-
 	maxB3Len := ConfigMACOffset - FullPayloadBlock3Offset
 
 	t.Run("largest fitting block 3", func(t *testing.T) {
-		raw := makeSyntheticUpdate(UpdatePayloadBlock3Offset + maxB3Len)
+		raw := makeSyntheticUpdate(t, syntheticUpdateOpts{
+			totalSize: UpdatePayloadBlock3Offset + maxB3Len,
+			skipSeal:  true,
+		})
 		raw[len(raw)-1] = 0x5A
 		update, _, err := UpdateChecksum(raw)
 		if err != nil {
@@ -690,6 +761,10 @@ func TestExpandUpdateToFullBounds(t *testing.T) {
 		if !bytes.Equal(full[ConfigMACOffset:ConfigMACOffset+6], wantMAC) {
 			t.Fatalf("MAC region = %x, want %x", full[ConfigMACOffset:ConfigMACOffset+6], wantMAC)
 		}
+		wantPSE := []byte{0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x64}
+		if !bytes.Equal(full[ConfigHSPSEOffset:ConfigHSPSEOffset+len(wantPSE)], wantPSE) {
+			t.Fatalf("Hasivo PSE config = %x, want %x", full[ConfigHSPSEOffset:ConfigHSPSEOffset+len(wantPSE)], wantPSE)
+		}
 	})
 
 	tests := []struct {
@@ -700,14 +775,20 @@ func TestExpandUpdateToFullBounds(t *testing.T) {
 		{
 			name: "too short for block 3 header",
 			build: func() []byte {
-				return makeSyntheticUpdate(UpdatePayloadBlock3Offset + HeaderLength - 1)
+				return makeSyntheticUpdate(t, syntheticUpdateOpts{
+					totalSize: UpdatePayloadBlock3Offset + HeaderLength - 1,
+					skipSeal:  true,
+				})
 			},
 			wantErrContains: "payload block 3 out of bounds",
 		},
 		{
 			name: "missing block 3 runtime header",
 			build: func() []byte {
-				u := makeSyntheticUpdate(UpdatePayloadBlock3Offset + HeaderLength + 16)
+				u := makeSyntheticUpdate(t, syntheticUpdateOpts{
+					totalSize: UpdatePayloadBlock3Offset + HeaderLength + 16,
+					skipSeal:  true,
+				})
 				clear(u[UpdatePayloadBlock3Offset : UpdatePayloadBlock3Offset+HeaderLength])
 				return u
 			},
@@ -716,7 +797,10 @@ func TestExpandUpdateToFullBounds(t *testing.T) {
 		{
 			name: "mismatched block 3 header length",
 			build: func() []byte {
-				u := makeSyntheticUpdate(UpdatePayloadBlock3Offset + HeaderLength + 16)
+				u := makeSyntheticUpdate(t, syntheticUpdateOpts{
+					totalSize: UpdatePayloadBlock3Offset + HeaderLength + 16,
+					skipSeal:  true,
+				})
 				badHdr := RuntimeHeader{
 					Magic:    HeaderMagic,
 					Length:   uint32(len(u) - HeaderLength + 4),
@@ -730,14 +814,20 @@ func TestExpandUpdateToFullBounds(t *testing.T) {
 		{
 			name: "one byte into config region",
 			build: func() []byte {
-				return makeSyntheticUpdate(UpdatePayloadBlock3Offset + maxB3Len + 1)
+				return makeSyntheticUpdate(t, syntheticUpdateOpts{
+					totalSize: UpdatePayloadBlock3Offset + maxB3Len + 1,
+					skipSeal:  true,
+				})
 			},
 			wantErrContains: "before the config region",
 		},
 		{
 			name: "past 2 MB",
 			build: func() []byte {
-				return makeSyntheticUpdate(0x200000 + 1)
+				return makeSyntheticUpdate(t, syntheticUpdateOpts{
+					totalSize: 0x200000 + 1,
+					skipSeal:  true,
+				})
 			},
 			wantErrContains: "before the config region",
 		},
@@ -884,6 +974,18 @@ func TestInspectRTLPlaygroundMachineAndConfig(t *testing.T) {
 		if info.MACOffset != customMACOff || !bytes.Equal(info.MAC, wantMAC) {
 			t.Fatalf("MACOffset=0x%X MAC=%v, want 0x%X / %v", info.MACOffset, info.MAC, customMACOff, wantMAC)
 		}
+		overrideMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x42}
+		origSnap := bytes.Clone(img)
+		patched, patchedInfo, err := OverrideMAC(img, info, overrideMAC)
+		if err != nil {
+			t.Fatalf("OverrideMAC(with-mac): %v", err)
+		}
+		if !bytes.Equal(img, origSnap) {
+			t.Fatal("OverrideMAC mutated input slice")
+		}
+		if !bytes.Equal(patched[customMACOff:customMACOff+6], overrideMAC) || !bytes.Equal(patchedInfo.MAC, overrideMAC) {
+			t.Fatalf("OverrideMAC patched MAC = %x (info.MAC=%v), want %v", patched[customMACOff:customMACOff+6], patchedInfo.MAC, overrideMAC)
+		}
 
 		// mac_flash_offset == 0 must NOT silently fall back to vendor ConfigMACOffset, even on a 2MB dump.
 		dump2M := bytes.Repeat([]byte{0xFF}, 0x200000)
@@ -896,6 +998,9 @@ func TestInspectRTLPlaygroundMachineAndConfig(t *testing.T) {
 		}
 		if infoZero.MACOffset != 0 || infoZero.MAC != nil {
 			t.Fatalf("mac_flash_offset=0 should leave MAC unset, got offset=0x%X MAC=%v", infoZero.MACOffset, infoZero.MAC)
+		}
+		if _, _, err := OverrideMAC(dump2M, infoZero, overrideMAC); err == nil {
+			t.Fatal("OverrideMAC succeeded on RTLPlayground image with mac_flash_offset=0, want error")
 		}
 
 		// Explicit mac_flash_offset == ConfigMACOffset on a 2MB dump extracts the MAC.

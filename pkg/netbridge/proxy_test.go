@@ -264,62 +264,111 @@ func TestNormalizeHTTPHeadersDynamicReferer(t *testing.T) {
 	}
 }
 
-func TestProxyRejectsOversizeRequestsWith413(t *testing.T) {
+func startSimpleProxy(t *testing.T) (*Bridge, net.Listener) {
+	t.Helper()
 	soc := newSyntheticSoC(t)
 	b, err := NewBridge(soc, frontChip(t, soc, 1))
 	if err != nil {
 		t.Fatalf("NewBridge: %v", err)
 	}
 	t.Cleanup(b.Close)
-
 	ln, err := b.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
 	if err != nil {
 		t.Fatalf("StartTCPProxy: %v", err)
 	}
+	return b, ln
+}
 
-	check413 := func(t *testing.T, writeReq func(conn net.Conn)) {
+func startTestProxy(t *testing.T, ip [4]byte) (*machine.Machine, *fakeSwitchHTTP, *Bridge, net.Listener) {
+	t.Helper()
+	soc := newSyntheticSoC(t)
+	soc.Info.IP = net.IPv4(ip[0], ip[1], ip[2], ip[3])
+	fakeSw := startFakeSwitchHTTP(t, soc, 0, ip)
+	b, err := NewBridge(soc, 1)
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	t.Cleanup(b.Close)
+	runCPUs(t, soc)
+	ln, err := b.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
+	if err != nil {
+		t.Fatalf("StartTCPProxy: %v", err)
+	}
+	return soc, fakeSw, b, ln
+}
+
+func assertProxyError(t *testing.T, addr string, wantStatus int, wantStatusText string, writeReq func(conn net.Conn), allowReset bool) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		writeReq(conn)
+	}()
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != wantStatus {
+		t.Fatalf("status code = %d, want %d", resp.StatusCode, wantStatus)
+	}
+	if wantStatusText != "" && resp.Status != wantStatusText {
+		t.Fatalf("status = %q, want %q", resp.Status, wantStatusText)
+	}
+	if !resp.Close {
+		t.Fatalf("expected Connection: close, headers = %v", resp.Header)
+	}
+	if _, err := br.ReadByte(); !errors.Is(err, io.EOF) && (!allowReset || !errors.Is(err, syscall.ECONNRESET)) {
+		t.Fatalf("expected EOF after %d response, got err=%v", wantStatus, err)
+	}
+	<-writeDone
+}
+
+func TestCloseStopsProxyWithoutCallerCancel(t *testing.T) {
+	b, ln := startSimpleProxy(t)
+
+	// Leave a client connected so a handleProxyConn goroutine is blocked mid-request.
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	done := make(chan struct{})
+	go func() {
+		b.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return while the caller's ctx was still live")
+	}
+}
+
+func TestProxyRejectsOversizeRequestsWith413(t *testing.T) {
+	_, ln := startSimpleProxy(t)
+	check413 := func(t *testing.T, writeReq func(conn net.Conn), allowReset bool) {
 		t.Helper()
-		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
-		if err != nil {
-			t.Fatalf("Dial: %v", err)
-		}
-		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-
-		writeDone := make(chan struct{})
-		go func() {
-			defer close(writeDone)
-			writeReq(conn)
-		}()
-
-		br := bufio.NewReader(conn)
-		resp, err := http.ReadResponse(br, nil)
-		if err != nil {
-			t.Fatalf("ReadResponse: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusRequestEntityTooLarge {
-			t.Fatalf("status code = %d, want %d", resp.StatusCode, http.StatusRequestEntityTooLarge)
-		}
-		if resp.Status != "413 Content Too Large" {
-			t.Fatalf("status = %q, want %q", resp.Status, "413 Content Too Large")
-		}
-		if !resp.Close {
-			t.Fatalf("expected Connection: close, headers = %v", resp.Header)
-		}
-		// Ensure the proxy cleanly closes the write side (FIN -> EOF) after sending 413.
-		if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
-			t.Fatalf("expected EOF after 413 response, got err=%v", err)
-		}
-		<-writeDone
+		assertProxyError(t, ln.Addr().String(), http.StatusRequestEntityTooLarge, "413 Content Too Large", writeReq, allowReset)
 	}
 
 	t.Run("oversize_headers", func(t *testing.T) {
 		payload := "GET /info.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Huge: " + strings.Repeat("A", maxHTTPHeaderBytes) + "\r\n\r\n"
 		check413(t, func(conn net.Conn) {
 			_, _ = io.WriteString(conn, payload)
-		})
+		}, false)
 	})
 
 	t.Run("oversize_content_length_without_body", func(t *testing.T) {
@@ -328,7 +377,7 @@ func TestProxyRejectsOversizeRequestsWith413(t *testing.T) {
 		hdr := "POST /upload.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10485760\r\n\r\n"
 		check413(t, func(conn net.Conn) {
 			_, _ = io.WriteString(conn, hdr)
-		})
+		}, false)
 	})
 
 	t.Run("oversize_body", func(t *testing.T) {
@@ -336,36 +385,15 @@ func TestProxyRejectsOversizeRequestsWith413(t *testing.T) {
 		// Write enough body bytes (< max413DrainBytes) so the proxy drains cleanly and sends FIN -> EOF.
 		check413(t, func(conn net.Conn) {
 			_, _ = io.WriteString(conn, hdr+strings.Repeat("B", 128<<10))
-		})
+		}, false)
 	})
 
 	t.Run("oversize_5mb_body_returns_413", func(t *testing.T) {
-		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
-		if err != nil {
-			t.Fatalf("Dial: %v", err)
-		}
-		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-
 		body := strings.Repeat("B", maxHTTPRequestBytes+1024)
 		payload := fmt.Sprintf("POST /upload.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
-		go func() {
+		check413(t, func(conn net.Conn) {
 			_, _ = io.WriteString(conn, payload)
-		}()
-
-		br := bufio.NewReader(conn)
-		resp, err := http.ReadResponse(br, nil)
-		if err != nil {
-			t.Fatalf("ReadResponse: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusRequestEntityTooLarge || !resp.Close {
-			t.Fatalf("got status=%d close=%v, want 413 close=true", resp.StatusCode, resp.Close)
-		}
-		if _, err := br.ReadByte(); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
-			t.Fatalf("unexpected trailing read err=%v", err)
-		}
+		}, true)
 	})
 
 	t.Run("oversize_body_sequential_write_before_read", func(t *testing.T) {
@@ -420,11 +448,8 @@ func TestProxyRejectsOversizeRequestsWith413(t *testing.T) {
 		}
 		defer resp.Body.Close()
 
-		if resp.StatusCode != http.StatusRequestEntityTooLarge {
-			t.Fatalf("status code = %d, want %d", resp.StatusCode, http.StatusRequestEntityTooLarge)
-		}
-		if !resp.Close {
-			t.Fatalf("expected Connection: close, headers = %v", resp.Header)
+		if resp.StatusCode != http.StatusRequestEntityTooLarge || !resp.Close {
+			t.Fatalf("got status=%d close=%v, want 413 close=true", resp.StatusCode, resp.Close)
 		}
 		if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
 			t.Fatalf("expected EOF after 413 response, got err=%v", err)
@@ -552,23 +577,7 @@ func (f *fakeSwitchHTTP) addIP(t *testing.T, ip [4]byte) {
 }
 
 func TestProxyDynamicDefaultReferer(t *testing.T) {
-	soc := newSyntheticSoC(t)
-	soc.Info.IP = net.IPv4(10, 10, 1, 34)
-
-	fakeSw := startFakeSwitchHTTP(t, soc, 0, [4]byte{10, 10, 1, 34})
-	b, err := NewBridge(soc, 1)
-	if err != nil {
-		t.Fatalf("NewBridge: %v", err)
-	}
-	t.Cleanup(b.Close)
-
-	// Pump the synthetic SoC forwarding engine so Ethernet frames flow between port 0 and port 1.
-	runCPUs(t, soc)
-
-	ln, err := b.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
-	if err != nil {
-		t.Fatalf("StartTCPProxy: %v", err)
-	}
+	_, fakeSw, b, ln := startTestProxy(t, [4]byte{10, 10, 1, 34})
 
 	sendReq := func(rawReq string) (string, error) {
 		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
@@ -745,21 +754,8 @@ func TestNormalizeHTTPHeadersCookieIsolation(t *testing.T) {
 }
 
 func TestProxyLearnsSetCookieAndIsolatesSessionCookie(t *testing.T) {
-	soc := newSyntheticSoC(t)
-	soc.Info.IP = net.IPv4(192, 168, 0, 1)
-	fakeSw := startFakeSwitchHTTP(t, soc, 0, [4]byte{192, 168, 0, 1})
+	_, fakeSw, b, ln := startTestProxy(t, [4]byte{192, 168, 0, 1})
 	fakeSw.extraRespHdr = "Set-Cookie: H_P_SSID=tplink_999;Max-Age=600\r\nSet-Cookie: uiLang=en\r\n"
-	b, err := NewBridge(soc, 1)
-	if err != nil {
-		t.Fatalf("NewBridge: %v", err)
-	}
-	t.Cleanup(b.Close)
-	runCPUs(t, soc)
-
-	ln, err := b.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
-	if err != nil {
-		t.Fatalf("StartTCPProxy: %v", err)
-	}
 	client := &http.Client{
 		Timeout:   5 * time.Second,
 		Transport: &http.Transport{DisableKeepAlives: true},
@@ -812,20 +808,7 @@ func TestProxyLearnsSetCookieAndIsolatesSessionCookie(t *testing.T) {
 }
 
 func TestProxyKeepAliveConnectionReuse(t *testing.T) {
-	soc := newSyntheticSoC(t)
-	soc.Info.IP = net.IPv4(10, 10, 1, 34)
-	fakeSw := startFakeSwitchHTTP(t, soc, 0, [4]byte{10, 10, 1, 34})
-	b, err := NewBridge(soc, 1)
-	if err != nil {
-		t.Fatalf("NewBridge: %v", err)
-	}
-	t.Cleanup(b.Close)
-	runCPUs(t, soc)
-
-	ln, err := b.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
-	if err != nil {
-		t.Fatalf("StartTCPProxy: %v", err)
-	}
+	_, fakeSw, b, ln := startTestProxy(t, [4]byte{10, 10, 1, 34})
 
 	t.Run("raw_conn_multiple_requests_and_close", func(t *testing.T) {
 		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
@@ -931,20 +914,7 @@ func TestProxyKeepAliveConnectionReuse(t *testing.T) {
 }
 
 func TestProxyForwards900KBFirmwareUpload(t *testing.T) {
-	soc := newSyntheticSoC(t)
-	soc.Info.IP = net.IPv4(10, 10, 1, 34)
-	fakeSw := startFakeSwitchHTTP(t, soc, 0, [4]byte{10, 10, 1, 34})
-	b, err := NewBridge(soc, 1)
-	if err != nil {
-		t.Fatalf("NewBridge: %v", err)
-	}
-	t.Cleanup(b.Close)
-	runCPUs(t, soc)
-
-	ln, err := b.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
-	if err != nil {
-		t.Fatalf("StartTCPProxy: %v", err)
-	}
+	_, fakeSw, _, ln := startTestProxy(t, [4]byte{10, 10, 1, 34})
 
 	const uploadSize = 950 << 10
 	payload := strings.Repeat("U", uploadSize)
@@ -1311,42 +1281,11 @@ func TestReadAndNormalizeDuplicateAndInvalidContentLength(t *testing.T) {
 	})
 
 	t.Run("proxy_returns_400_on_conflicting_content_length", func(t *testing.T) {
-		soc := newSyntheticSoC(t)
-		b, err := NewBridge(soc, frontChip(t, soc, 1))
-		if err != nil {
-			t.Fatalf("NewBridge: %v", err)
-		}
-		t.Cleanup(b.Close)
-
-		ln, err := b.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
-		if err != nil {
-			t.Fatalf("StartTCPProxy: %v", err)
-		}
-
-		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
-		if err != nil {
-			t.Fatalf("Dial: %v", err)
-		}
-		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-
+		_, ln := startSimpleProxy(t)
 		req := "POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello"
-		if _, err := io.WriteString(conn, req); err != nil {
-			t.Fatalf("Write: %v", err)
-		}
-		br := bufio.NewReader(conn)
-		resp, err := http.ReadResponse(br, nil)
-		if err != nil {
-			t.Fatalf("ReadResponse: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusBadRequest || !resp.Close {
-			t.Fatalf("got status=%d close=%v, want 400 close=true", resp.StatusCode, resp.Close)
-		}
-		if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
-			t.Fatalf("expected EOF after 400 response, got err=%v", err)
-		}
+		assertProxyError(t, ln.Addr().String(), http.StatusBadRequest, "", func(conn net.Conn) {
+			_, _ = io.WriteString(conn, req)
+		}, false)
 	})
 }
 
@@ -1362,40 +1301,9 @@ func TestProxyRejectsRequestTransferEncodingWith501(t *testing.T) {
 		}
 	}
 
-	soc := newSyntheticSoC(t)
-	b, err := NewBridge(soc, frontChip(t, soc, 1))
-	if err != nil {
-		t.Fatalf("NewBridge: %v", err)
-	}
-	t.Cleanup(b.Close)
-
-	ln, err := b.StartTCPProxy(t.Context(), "127.0.0.1:0", 80)
-	if err != nil {
-		t.Fatalf("StartTCPProxy: %v", err)
-	}
-
-	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-
+	_, ln := startSimpleProxy(t)
 	req := "POST /port.cgi HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
-	if _, err := io.WriteString(conn, req); err != nil {
-		t.Fatalf("Write: %v", err)
-	}
-	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, nil)
-	if err != nil {
-		t.Fatalf("ReadResponse: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusNotImplemented || !resp.Close {
-		t.Fatalf("got status=%d close=%v, want 501 close=true", resp.StatusCode, resp.Close)
-	}
-	if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
-		t.Fatalf("expected EOF after 501 response, got err=%v", err)
-	}
+	assertProxyError(t, ln.Addr().String(), http.StatusNotImplemented, "", func(conn net.Conn) {
+		_, _ = io.WriteString(conn, req)
+	}, false)
 }

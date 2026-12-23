@@ -6,6 +6,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/brennoo/rtl51/pkg/board"
@@ -818,6 +819,45 @@ func TestMachineStopModeStepBatchTermination(t *testing.T) {
 	}
 }
 
+type pcapEPB struct {
+	ifID     uint32
+	ts       uint64
+	dir      soc.PcapDirection
+	hasFlags bool
+	pkt      []byte
+}
+
+func parsePcapng(t *testing.T, raw []byte) (idbs int, epbs []pcapEPB) {
+	t.Helper()
+	if len(raw) < 28 || binary.LittleEndian.Uint32(raw[0:4]) != 0x0A0D0D0A {
+		t.Fatal("missing pcapng SHB")
+	}
+	for off := 0; off+8 <= len(raw); {
+		btype := binary.LittleEndian.Uint32(raw[off : off+4])
+		blen := int(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
+		if blen < 12 || off+blen > len(raw) || binary.LittleEndian.Uint32(raw[off+blen-4:off+blen]) != uint32(blen) {
+			t.Fatalf("invalid pcap block len %d at %d", blen, off)
+		}
+		switch btype {
+		case 0x00000001:
+			idbs++
+		case 0x00000006:
+			ifID := binary.LittleEndian.Uint32(raw[off+8 : off+12])
+			ts := uint64(binary.LittleEndian.Uint32(raw[off+12:off+16]))<<32 | uint64(binary.LittleEndian.Uint32(raw[off+16:off+20]))
+			capLen := int(binary.LittleEndian.Uint32(raw[off+20 : off+24]))
+			opt := off + 28 + (capLen+3)&^3
+			var dir soc.PcapDirection
+			hasFlags := opt+8 <= off+blen-4 && binary.LittleEndian.Uint16(raw[opt:]) == 2 && binary.LittleEndian.Uint16(raw[opt+2:]) == 4
+			if hasFlags {
+				dir = soc.PcapDirection(binary.LittleEndian.Uint32(raw[opt+4:]))
+			}
+			epbs = append(epbs, pcapEPB{ifID: ifID, ts: ts, dir: dir, hasFlags: hasFlags, pkt: bytes.Clone(raw[off+28 : off+28+capLen])})
+		}
+		off += blen
+	}
+	return idbs, epbs
+}
+
 func TestPcapEmulatedTimeDynamicClockAndSoftReset(t *testing.T) {
 	raw := bytes.Repeat([]byte{0x00}, 0x80000) // all NOPs so each CPU.Step() takes 1 cycle
 	raw[0], raw[1] = 0x00, 0x40
@@ -871,20 +911,10 @@ func TestPcapEmulatedTimeDynamicClockAndSoftReset(t *testing.T) {
 		t.Fatalf("sink.Close: %v", err)
 	}
 
-	var gotTS []uint64
-	pcapRaw := pcapBuf.Bytes()
-	for off := 0; off+8 <= len(pcapRaw); {
-		btype := binary.LittleEndian.Uint32(pcapRaw[off:])
-		blen := int(binary.LittleEndian.Uint32(pcapRaw[off+4:]))
-		if blen < 12 || off+blen > len(pcapRaw) {
-			t.Fatalf("invalid pcap block len %d at %d", blen, off)
-		}
-		if btype == 6 {
-			hi := binary.LittleEndian.Uint32(pcapRaw[off+12:])
-			lo := binary.LittleEndian.Uint32(pcapRaw[off+16:])
-			gotTS = append(gotTS, uint64(hi)<<32|uint64(lo))
-		}
-		off += blen
+	_, epbs := parsePcapng(t, pcapBuf.Bytes())
+	gotTS := make([]uint64, len(epbs))
+	for i, e := range epbs {
+		gotTS[i] = e.ts
 	}
 
 	wantTS := []uint64{500_000, 1_010_000, 1_515_000}
@@ -896,5 +926,85 @@ func TestPcapEmulatedTimeDynamicClockAndSoftReset(t *testing.T) {
 	m.stateMu.Unlock()
 	if got < 1_515_000 {
 		t.Fatalf("emulatedMicrosLocked() = %d, want >= 1_515_000", got)
+	}
+}
+
+func TestMachineRaceConcurrency(t *testing.T) {
+	cases := []struct {
+		name  string
+		info  firmware.ImageInfo
+		portA uint8
+		portB uint8
+	}{
+		{
+			name: "RTL8373",
+			info: firmware.ImageInfo{
+				Kind:           firmware.ImageKindFullUnmanaged,
+				ChipFamily:     chip.FamilyRTL837x,
+				ExpectedChipID: chip.IDRTL8373,
+				IP:             []byte{192, 168, 0, 1},
+			},
+			portA: 0,
+			portB: 4,
+		},
+		{
+			name: "RTL8370B",
+			info: firmware.ImageInfo{
+				Profile:        firmware.ProfileTPLinkEasySmart,
+				Kind:           firmware.ImageKindFullManaged,
+				ChipFamily:     chip.FamilyRTL8367,
+				ExpectedChipID: uint32(chip.IDRTL8370B),
+				IP:             []byte{192, 168, 0, 1},
+			},
+			portA: 0,
+			portB: 3,
+		},
+	}
+
+	pkt := make([]byte, 60)
+	copy(pkt[0:6], []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF})
+	copy(pkt[6:12], []byte{0x02, 1, 2, 3, 4, 5})
+	binary.BigEndian.PutUint16(pkt[12:14], 0x0806)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := New(minimalLoopImage(), tc.info, Options{})
+			if err != nil {
+				t.Fatalf("New(%s): %v", tc.name, err)
+			}
+			m.Attach(tc.portA)
+			ctx := t.Context()
+
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				for range 40 {
+					m.StepBatch(100)
+				}
+			})
+			wg.Go(func() {
+				for range 40 {
+					m.Attach(tc.portB)
+					m.SetPortSpeed(tc.portB, soc.Speed1000M)
+					m.IngressFrame(tc.portA, pkt)
+					m.SendSerial([]byte{'a'})
+					_ = m.InputPending()
+					_ = m.Cycles()
+					_ = m.CyclesSinceReset()
+					_ = m.CyclesPerSecond()
+					_ = m.SwitchMAC()
+					_, _ = m.CPUMAC()
+					_, _ = m.DefaultIP()
+					_, _, _ = m.ReadConfigIP()
+					_ = m.BoardProfile()
+					_ = len(m.FlashBytes())
+					_ = m.PreBootPatches()
+					m.Detach(tc.portB)
+					if ctx.Err() != nil {
+						return
+					}
+				}
+			})
+			wg.Wait()
+		})
 	}
 }

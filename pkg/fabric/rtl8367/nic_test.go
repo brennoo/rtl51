@@ -27,28 +27,11 @@ func txDMA16(n *NIC, xdata []byte, ringOff int, pkt []byte) int {
 }
 
 func makeIPv4UDPFrame(srcMAC, dstMAC [6]byte, udpPayloadLen int) []byte {
-	totalLen := 20 + 8 + udpPayloadLen
-	eth := make([]byte, 14+totalLen)
-	copy(eth[0:6], dstMAC[:])
-	copy(eth[6:12], srcMAC[:])
-	binary.BigEndian.PutUint16(eth[12:14], 0x0800)
-
-	ip := eth[14:]
-	ip[0] = 0x45
-	binary.BigEndian.PutUint16(ip[2:4], uint16(totalLen))
-	ip[8] = 64
-	ip[9] = 17 // UDP
-	copy(ip[12:16], []byte{192, 168, 0, 1})
-	copy(ip[16:20], []byte{192, 168, 0, 100})
-
-	udp := ip[20:]
-	binary.BigEndian.PutUint16(udp[0:2], 1234)
-	binary.BigEndian.PutUint16(udp[2:4], 80)
-	binary.BigEndian.PutUint16(udp[4:6], uint16(8+udpPayloadLen))
-	for i := range udpPayloadLen {
-		udp[8+i] = byte(i + 1)
+	payload := make([]byte, udpPayloadLen)
+	for i := range payload {
+		payload[i] = byte(i + 1)
 	}
-	return eth
+	return makeIPv4UDP(dstMAC, srcMAC, [4]byte{192, 168, 0, 1}, [4]byte{192, 168, 0, 100}, 1234, 80, payload, 0)
 }
 
 func TestNIC16BitTXAndSlotAdvance(t *testing.T) {

@@ -21,15 +21,42 @@ import (
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
+func makeIdleImage(code ...byte) []byte {
+	raw := bytes.Repeat([]byte{0xFF}, 0x80000)
+	raw[0], raw[1] = 0x00, 0x40
+	if len(code) == 0 {
+		code = []byte{0x80, 0xFE} // SJMP $
+	}
+	copy(raw[2:], code)
+	return raw
+}
+
+func countPcapIDBs(t *testing.T, path string) int {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read pcap: %v", err)
+	}
+	if len(raw) < 28 || binary.LittleEndian.Uint32(raw) != 0x0A0D0D0A {
+		t.Fatal("pcap missing SHB")
+	}
+	var idbs int
+	for off := 0; off+8 <= len(raw); {
+		blen := int(binary.LittleEndian.Uint32(raw[off+4:]))
+		if blen < 12 || off+blen > len(raw) {
+			t.Fatalf("invalid pcap block len %d at %d", blen, off)
+		}
+		if binary.LittleEndian.Uint32(raw[off:]) == 1 {
+			idbs++
+		}
+		off += blen
+	}
+	return idbs
+}
+
 func TestBootEmulatorReturnsAtMaxCycles(t *testing.T) {
 	// Minimal image running "SJMP $".
-	raw := make([]byte, 0x80000)
-	for i := range raw {
-		raw[i] = 0xFF
-	}
-	raw[0], raw[1] = 0x00, 0x40
-	copy(raw[2:], []byte{0x80, 0xFE})
-	m, err := machine.New(raw, firmware.ImageInfo{
+	m, err := machine.New(makeIdleImage(), firmware.ImageInfo{
 		Kind:       firmware.ImageKindFullUnmanaged,
 		ChipFamily: chip.FamilyRTL837x,
 	}, machine.Options{})
@@ -55,36 +82,12 @@ func TestBootEmulatorReturnsAtMaxCycles(t *testing.T) {
 		t.Fatal("bootEmulator did not return after reaching -max-cycles")
 	}
 
-	raw, err = os.ReadFile(pcapPath)
-	if err != nil {
-		t.Fatalf("read pcap: %v", err)
-	}
-	if len(raw) < 28 || binary.LittleEndian.Uint32(raw) != 0x0A0D0D0A {
-		t.Fatal("pcap missing SHB")
-	}
-	var idbs int
-	for off := 0; off+8 <= len(raw); {
-		blen := int(binary.LittleEndian.Uint32(raw[off+4:]))
-		if blen < 12 || off+blen > len(raw) {
-			t.Fatalf("invalid pcap block len %d at %d", blen, off)
-		}
-		if binary.LittleEndian.Uint32(raw[off:]) == 1 {
-			idbs++
-		}
-		off += blen
-	}
-	if idbs != rtl837x.CPUPort+1 {
+	if idbs := countPcapIDBs(t, pcapPath); idbs != rtl837x.CPUPort+1 {
 		t.Fatalf("pcap IDBs = %d, want %d", idbs, rtl837x.CPUPort+1)
 	}
 
 	// Verify -port with simulated link speed applies the configured speed to the attached port.
-	img := make([]byte, 0x80000)
-	for i := range img {
-		img[i] = 0xFF
-	}
-	img[0], img[1] = 0x00, 0x40
-	copy(img[2:], []byte{0x80, 0xFE})
-	m2, err := machine.New(img, firmware.ImageInfo{
+	m2, err := machine.New(makeIdleImage(), firmware.ImageInfo{
 		Kind:       firmware.ImageKindFullUnmanaged,
 		ChipFamily: chip.FamilyRTL837x,
 	}, machine.Options{})
@@ -149,14 +152,7 @@ func TestBootEmulatorRearmsFastBootAfterSoftReset(t *testing.T) {
 		0x75, soc.SFR_EXEC_GO, soc.ExecWriteReg,
 		0x80, 0xFE, // SJMP $
 	}
-	raw := make([]byte, 0x80000)
-	for i := range raw {
-		raw[i] = 0xFF
-	}
-	raw[0], raw[1] = 0x00, 0x40
-	copy(raw[2:], code)
-
-	m, err := machine.New(raw, firmware.ImageInfo{
+	m, err := machine.New(makeIdleImage(code...), firmware.ImageInfo{
 		Kind:       firmware.ImageKindFullUnmanaged,
 		ChipFamily: chip.FamilyRTL837x,
 	}, machine.Options{})
@@ -210,12 +206,7 @@ func TestBootEmulatorRearmsFastBootAfterSoftReset(t *testing.T) {
 }
 
 func TestMachineDispatchAndRTL8367Boot(t *testing.T) {
-	raw := make([]byte, 0x80000)
-	for i := range raw {
-		raw[i] = 0xFF
-	}
-	raw[0], raw[1] = 0x00, 0x40
-	copy(raw[2:], []byte{0x80, 0xFE})
+	raw := makeIdleImage()
 
 	m837x, err := machine.New(raw, firmware.ImageInfo{ChipFamily: chip.FamilyRTL837x}, machine.Options{})
 	if err != nil {
@@ -249,40 +240,8 @@ func TestMachineDispatchAndRTL8367Boot(t *testing.T) {
 		t.Fatalf("bootEmulator(rtl8367): %v", err)
 	}
 
-	pcapRaw, err := os.ReadFile(pcapPath)
-	if err != nil {
-		t.Fatalf("read pcap: %v", err)
-	}
-	var idbs int
-	for off := 0; off+8 <= len(pcapRaw); {
-		blen := int(binary.LittleEndian.Uint32(pcapRaw[off+4:]))
-		if blen < 12 || off+blen > len(pcapRaw) {
-			t.Fatalf("invalid pcap block len %d at %d", blen, off)
-		}
-		if binary.LittleEndian.Uint32(pcapRaw[off:]) == 1 {
-			idbs++
-		}
-		off += blen
-	}
-	if idbs != int(m8367.NumChipPorts()) || idbs != 11 {
+	if idbs := countPcapIDBs(t, pcapPath); idbs != int(m8367.NumChipPorts()) || idbs != 11 {
 		t.Fatalf("rtl8367 pcap IDBs = %d, want 11", idbs)
-	}
-}
-
-func TestAllChipFamiliesHaveMachineDescriptor(t *testing.T) {
-	count := 0
-	for f := range chip.AllFamilies() {
-		count++
-		if desc, ok := machine.DescriptorForFamily(f); !ok || desc.FabricCtor == nil {
-			t.Errorf("machine.DescriptorForFamily missing or nil FabricCtor for chip family %q", f)
-		}
-	}
-	regCount := 0
-	for range machine.FamilyDescriptors() {
-		regCount++
-	}
-	if regCount != count {
-		t.Errorf("len(machine.FamilyDescriptors) = %d, want %d matching chip.AllFamilies()", regCount, count)
 	}
 }
 
@@ -353,15 +312,12 @@ func TestBootEmulatorDynamicPacingSamplesClockPerBatch(t *testing.T) {
 
 func TestBootEmulatorWarnAndStrictUnsupported(t *testing.T) {
 	unhandledProgram := func() []byte {
-		raw := bytes.Repeat([]byte{0xFF}, 0x80000)
-		raw[0], raw[1] = 0x00, 0x40
-		copy(raw[2:], []byte{
+		return makeIdleImage(
 			0x75, soc.SFR_FLASH_TCONF, 0x18,
 			0x75, soc.SFR_FLASH_CMD, 0x99, // unhandled flash command
 			0x75, soc.SFR_FLASH_EXEC, 0x04,
 			0x80, 0xFE, // SJMP $
-		})
-		return raw
+		)
 	}
 
 	t.Run("warn_unsupported_continues_and_summarizes", func(t *testing.T) {
@@ -395,16 +351,14 @@ func TestBootEmulatorWarnAndStrictUnsupported(t *testing.T) {
 	t.Run("strict_unsupported_fails_fast", func(t *testing.T) {
 		// Emit CMD=0x99 first, then CMD=0x11 immediately after (which sorts earlier alphabetically).
 		// Strict mode must halt on the very instruction that triggers CMD=0x99 and never reach 0x11.
-		raw := bytes.Repeat([]byte{0xFF}, 0x80000)
-		raw[0], raw[1] = 0x00, 0x40
-		copy(raw[2:], []byte{
+		raw := makeIdleImage(
 			0x75, soc.SFR_FLASH_TCONF, 0x18,
 			0x75, soc.SFR_FLASH_CMD, 0x99, // first unsupported command in time
 			0x75, soc.SFR_FLASH_EXEC, 0x04,
 			0x75, soc.SFR_FLASH_CMD, 0x11, // second unsupported command (earlier alphabetically)
 			0x75, soc.SFR_FLASH_EXEC, 0x04,
 			0x80, 0xFE, // SJMP $
-		})
+		)
 
 		var errBuf bytes.Buffer
 		_, tracker, _, err := buildObservability(obsOptions{strictUnsupported: true}, &errBuf)

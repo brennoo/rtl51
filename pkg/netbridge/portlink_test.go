@@ -2,16 +2,12 @@ package netbridge
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
-	"io"
 	"net"
-	"net/http"
 	"net/netip"
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -278,26 +274,10 @@ func TestTwoSwitchesTunnelARPAndHTTP(t *testing.T) {
 	if testing.Short() || (os.Getenv("CI") != "true" && !testfw.Available(fwPath)) {
 		return
 	}
-	testfw.Require(t, fwPath)
 
 	// Full firmware HTTP check across two switches: gVisor attaches to peer Switch B port 1,
 	// while Switch B port 2 is cabled to firmware Switch C port 2.
-	raw, info, err := firmware.LoadReadOnly(fwPath)
-	if err != nil {
-		t.Fatalf("LoadReadOnly: %v", err)
-	}
-	var serialLog bytes.Buffer
-	socC, err := machine.New(raw, info, machine.Options{SerialOut: &serialLog})
-	if err != nil {
-		t.Fatalf("machine.New: %v", err)
-	}
-	for range 1500 {
-		socC.StepBatch(100_000)
-		if strings.Contains(serialLog.String(), "Please input uboot password") {
-			break
-		}
-	}
-
+	socC, _ := bootFirmware(t, fwPath)
 	peerSw := newSyntheticSoC(t)
 	peerSw.Info.IP = socC.Info.IP
 	disconnect := ConnectPorts(t.Context(), socC, 2, peerSw, 2)
@@ -309,38 +289,11 @@ func TestTwoSwitchesTunnelARPAndHTTP(t *testing.T) {
 	}
 	defer bridge.Close()
 
-	var stopCPU atomic.Bool
-	doneCh := make(chan struct{})
-	go func() {
-		defer close(doneCh)
-		for !stopCPU.Load() {
-			peerSw.StepBatch(10)
-			socC.StepBatch(25_000)
-			time.Sleep(50 * time.Microsecond)
-		}
-	}()
-	defer func() {
-		stopCPU.Store(true)
-		<-doneCh
-	}()
+	runCPUs(t, peerSw, socC)
 
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return bridge.DialSwitchTCP(ctx, 80)
-			},
-			DisableKeepAlives: true,
-		},
-		Timeout: httpClientTimeout,
-	}
-	resp, err := client.Get("http://10.10.1.34/login.cgi")
-	if err != nil {
-		t.Fatalf("GET /login.cgi across two switches failed: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(strings.ToLower(string(body)), "login") {
-		t.Fatalf("unexpected /login.cgi response: status=%d, len=%d", resp.StatusCode, len(body))
+	w := dialWebClient(t, bridge, socC.Info.IP.String())
+	if body := w.get("/login.cgi"); !strings.Contains(strings.ToLower(body), "login") {
+		t.Fatalf("unexpected /login.cgi response: len=%d", len(body))
 	}
 }
 

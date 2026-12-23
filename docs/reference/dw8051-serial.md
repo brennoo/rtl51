@@ -55,7 +55,7 @@ How `UARTConsole` models `Serial Port 0`:
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestInterruptLatency` (persistent `RI` re-entry after `RETI + 1`), `TestSerialTXInterruptLevelTriggered`, `TestSerialTXGatedByBaudRateGenerator`, `TestSerialPort1AndES1Interrupt`
   - [`pkg/soc/uart_test.go`](../../pkg/soc/uart_test.go): `TestUARTConsolePolledAndIRQDrivenTX`, `TestUARTConsoleTXTimingModes`, `TestUARTConsoleRXCooldownAndReset`, `TestUARTConsoleTXPreservedWhenTimerInitiallyStopped`
-  - [`pkg/machine/machine_rtl837x_test.go`](../../pkg/machine/machine_rtl837x_test.go): `TestSoCInterruptDrivenUARTTX`, plus non-`-short` boot tests `TestBootSWTG118ASV2` and `TestBootRTLPlayground`
+  - [`pkg/machine/machine_rtl837x_test.go`](../../pkg/machine/machine_rtl837x_test.go): non-`-short` boot tests `TestBootSWTG118ASV2` and `TestBootRTLPlayground`
 - Needed: None.
 
 ### References

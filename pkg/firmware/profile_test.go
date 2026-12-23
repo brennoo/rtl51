@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
-	"fmt"
 	"math"
 	"net"
 	"slices"
@@ -13,7 +12,7 @@ import (
 )
 
 func TestAssembleFullFlashPureNoVendorNVRAM(t *testing.T) {
-	update := makeDeterministicSyntheticOEMUpdate(t)
+	update := makeSyntheticUpdate(t, syntheticUpdateOpts{b1Fill: new(byte(0x11)), b2Fill: new(byte(0x22)), b3Fill: new(byte(0x33))})
 	full, err := AssembleFullFlash(update)
 	if err != nil {
 		t.Fatalf("AssembleFullFlash: %v", err)
@@ -163,7 +162,7 @@ func TestProfileOrderIndependenceAndAmbiguity(t *testing.T) {
 
 	unmanagedImg := bytes.Repeat([]byte{0xFF}, 0x80000)
 	unmanagedImg[0], unmanagedImg[1] = 0x00, 0x40
-	oemUpdate := makeDeterministicSyntheticOEMUpdate(t)
+	oemUpdate := makeSyntheticUpdate(t, syntheticUpdateOpts{b1Fill: new(byte(0x11)), b2Fill: new(byte(0x22)), b3Fill: new(byte(0x33))})
 	oemHdr, ok := DecodeRuntimeHeader(oemUpdate[:HeaderLength])
 	if !ok {
 		t.Fatal("DecodeRuntimeHeader failed on synthetic OEM update")
@@ -193,89 +192,6 @@ func TestProfileOrderIndependenceAndAmbiguity(t *testing.T) {
 	if _, err := matchProfileWith(overlapping, fallbackFullProfile, rpImg, ContainerFull, nil); err == nil || !strings.Contains(err.Error(), "ambiguous") {
 		t.Fatalf("overlapping match err = %v, want ambiguous error", err)
 	}
-}
-
-type stubNon0x3412Profile struct{}
-
-func (stubNon0x3412Profile) ID() ProfileID { return ProfileTPLinkEasySmart }
-func (p stubNon0x3412Profile) ValidateHeader(h RuntimeHeader) (bool, error) {
-	if h.Magic&0xFFFFF000 != 0x50451000 {
-		return false, nil
-	}
-	if h.Reserved != 0x332256FF {
-		return true, fmt.Errorf("invalid header reserved: 0x%08x (expected 0x332256ff)", h.Reserved)
-	}
-	return true, nil
-}
-func (p stubNon0x3412Profile) Match(_ []byte, _ ContainerKind, hdr *RuntimeHeader) bool {
-	if hdr == nil {
-		return false
-	}
-	matched, err := p.ValidateHeader(*hdr)
-	return matched && err == nil
-}
-func (stubNon0x3412Profile) PopulateInfo(_ []byte, _ *ImageInfo) {}
-
-func TestNon0x3412HeaderPrefixDiagnostics(t *testing.T) {
-	profiles := []Profile{oemProfile{}, stubNon0x3412Profile{}}
-
-	t.Run("valid_0x5045_update", func(t *testing.T) {
-		raw := bytes.Repeat([]byte{0xFF}, HeaderLength+32)
-		enc := RuntimeHeader{
-			Magic:    0x50451085,
-			Length:   32,
-			Reserved: 0x332256FF,
-		}.Encode()
-		copy(raw[:HeaderLength], enc[:])
-
-		kind, hdr, err := resolveContainerWith(profiles, raw)
-		if err != nil {
-			t.Fatalf("resolveContainerWith: %v", err)
-		}
-		if kind != ContainerUpdate || hdr == nil || hdr.Magic != 0x50451085 {
-			t.Fatalf("got (%v, %+v), want ContainerUpdate 0x50451085", kind, hdr)
-		}
-	})
-
-	t.Run("bad_reserved_on_0x5045_surfaces_specific_error", func(t *testing.T) {
-		raw := bytes.Repeat([]byte{0xFF}, HeaderLength+32)
-		enc := RuntimeHeader{
-			Magic:    0x50451085,
-			Length:   32,
-			Reserved: 0x332255FF,
-		}.Encode()
-		copy(raw[:HeaderLength], enc[:])
-
-		_, _, err := resolveContainerWith(profiles, raw)
-		if err == nil || !strings.Contains(err.Error(), "invalid header reserved") {
-			t.Fatalf("err = %v, want invalid header reserved", err)
-		}
-	})
-
-	t.Run("bad_reserved_on_0x1234_surfaces_specific_error", func(t *testing.T) {
-		raw := bytes.Repeat([]byte{0xFF}, HeaderLength+32)
-		enc := RuntimeHeader{
-			Magic:    HeaderMagic,
-			Length:   32,
-			Reserved: 0x11111111,
-		}.Encode()
-		copy(raw[:HeaderLength], enc[:])
-
-		_, _, err := resolveContainerWith(profiles, raw)
-		if err == nil || !strings.Contains(err.Error(), "invalid header reserved") {
-			t.Fatalf("err = %v, want invalid header reserved", err)
-		}
-	})
-
-	t.Run("unrelated_magic_returns_unrecognized", func(t *testing.T) {
-		raw := bytes.Repeat([]byte{0xFF}, HeaderLength+32)
-		binary.BigEndian.PutUint32(raw[:4], 0xCAFEBABE)
-
-		_, _, err := resolveContainerWith(profiles, raw)
-		if err == nil || !strings.Contains(err.Error(), "unrecognized image magic 0xfeca") {
-			t.Fatalf("err = %v, want unrecognized image magic 0xfeca", err)
-		}
-	})
 }
 
 func TestProvisionFlash(t *testing.T) {
@@ -362,6 +278,11 @@ func TestResolveBoard(t *testing.T) {
 func TestOverrideMACAndReadLiveIP(t *testing.T) {
 	newMAC := net.HardwareAddr{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
 
+	rawNoop := []byte{0x00, 0x40, 0x80, 0xFE}
+	infoNoop := ImageInfo{Path: "noop.bin", Kind: ImageKindFullUnmanaged}
+	if gotRaw, gotInfo, err := OverrideMAC(rawNoop, infoNoop, nil); err != nil || !bytes.Equal(gotRaw, rawNoop) || gotInfo.Path != infoNoop.Path {
+		t.Fatalf("OverrideMAC(nil) = (%x, %+v, %v), want no-op", gotRaw, gotInfo, err)
+	}
 	if _, _, err := OverrideMAC([]byte{0x00, 0x40}, ImageInfo{Kind: ImageKindFullUnmanaged}, newMAC); err == nil {
 		t.Fatal("OverrideMAC succeeded on unmanaged image")
 	}
@@ -369,10 +290,20 @@ func TestOverrideMACAndReadLiveIP(t *testing.T) {
 		t.Fatal("OverrideMAC succeeded on RTLPlayground image without MACOffset")
 	}
 
-	update := makeDeterministicSyntheticOEMUpdate(t)
+	update := makeSyntheticUpdate(t, syntheticUpdateOpts{
+		b1Fill: new(byte(0x11)),
+		b2Fill: new(byte(0x22)),
+		b3Fill: new(byte(0x33)),
+		mutate: func(raw []byte) {
+			copy(raw[UpdatePayloadBlock3Offset+HeaderLength+0x200:], []byte{0x23, 0x79, 0x23, 0x79, 0x00, 10, 42, 0, 99})
+		},
+	})
 	updInfo, err := Inspect(update, "update.bin")
 	if err != nil {
 		t.Fatalf("Inspect(update): %v", err)
+	}
+	if updInfo.IP.String() != "10.42.0.99" {
+		t.Fatalf("Inspect(update) IP = %s, want 10.42.0.99", updInfo.IP)
 	}
 	patched, patchedInfo, err := OverrideMAC(update, updInfo, newMAC)
 	if err != nil {
@@ -383,11 +314,38 @@ func TestOverrideMACAndReadLiveIP(t *testing.T) {
 	}
 
 	// ReadLiveIP reads OEM XDATA/flash and returns false for profiles without LiveIPReader.
+	writeCfg := func(dst []byte, dhcp byte, ip [4]byte) {
+		binary.BigEndian.PutUint32(dst[0:4], ConfigMagic)
+		dst[4] = dhcp
+		copy(dst[5:9], ip[:])
+	}
+
+	flashWithIP := bytes.Clone(patched)
+	writeCfg(flashWithIP[ConfigUserOffset:], 0, [4]byte{10, 20, 30, 40})
+	if ip, dhcpPending, ok := ReadLiveIP(patchedInfo, make([]byte, 64), flashWithIP); !ok || dhcpPending || ip != ([4]byte{10, 20, 30, 40}) {
+		t.Fatalf("ReadLiveIP flash fallback = (%v, %v, %v), want (10.20.30.40, false, true)", ip, dhcpPending, ok)
+	}
+	for _, bad := range [][4]byte{
+		{0, 0, 0, 0},
+		{192, 168, 2, 0},
+		{192, 168, 2, 255},
+		{255, 255, 255, 255},
+	} {
+		badFlash := bytes.Clone(patched)
+		writeCfg(badFlash[ConfigUserOffset:], 0, bad)
+		if ip, dhcpPending, ok := ReadLiveIP(patchedInfo, make([]byte, 64), badFlash); ok || dhcpPending || ip != ([4]byte{}) {
+			t.Fatalf("ReadLiveIP bad flash IP %v = (%v, %v, %v), want (0.0.0.0, false, false)", bad, ip, dhcpPending, ok)
+		}
+	}
+
 	xdata := make([]byte, 64)
-	binary.BigEndian.PutUint32(xdata[8:], ConfigMagic)
-	xdata[12] = 1 // DHCP pending, IP 0.0.0.0
+	writeCfg(xdata[8:], 1, [4]byte{0, 0, 0, 0}) // DHCP pending, IP 0.0.0.0
 	if _, dhcpPending, ok := ReadLiveIP(patchedInfo, xdata, patched); ok || !dhcpPending {
 		t.Fatalf("ReadLiveIP pending = (%v, %v), want (dhcpPending=true, ok=false)", dhcpPending, ok)
+	}
+	writeCfg(xdata[40:], 0, [4]byte{192, 168, 99, 2})
+	if ip, dhcpPending, ok := ReadLiveIP(patchedInfo, xdata, patched); !ok || dhcpPending || ip != ([4]byte{192, 168, 99, 2}) {
+		t.Fatalf("ReadLiveIP second XDATA struct = (%v, %v, %v), want (192.168.99.2, false, true)", ip, dhcpPending, ok)
 	}
 	copy(xdata[13:17], []byte{10, 20, 30, 40})
 	if ip, dhcpPending, ok := ReadLiveIP(patchedInfo, xdata, patched); !ok || dhcpPending || ip != ([4]byte{10, 20, 30, 40}) {

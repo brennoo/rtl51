@@ -153,6 +153,11 @@ func TestNICCoreTXDrainResyncChecksumAndSFR(t *testing.T) {
 	if out := n.DrainTX(); len(out) != 0 || n.TXResyncs() != 1 {
 		t.Fatalf("bad TX descriptor: out=%d resyncs=%d, want (0, 1)", len(out), n.TXResyncs())
 	}
+	// Write behind txSlot triggers resync without advancing txHead.
+	n.WriteTXDMA(0, cpu.XDATA[:], 0x0300, 16)
+	if n.TXResyncs() != 2 {
+		t.Fatalf("write behind txSlot: resyncs=%d, want 2", n.TXResyncs())
+	}
 }
 
 func TestNICCoreControlPreemptionAndIRQ(t *testing.T) {

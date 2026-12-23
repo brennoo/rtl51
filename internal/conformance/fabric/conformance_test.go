@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"testing"
 
-	fabricconf "github.com/brennoo/rtl51/internal/conformance/fabric"
 	"github.com/brennoo/rtl51/pkg/chip"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/fabric/rtl8367"
@@ -52,12 +51,12 @@ func setRTL837xPortAdmin(f fabric.Fabric, port uint8, enabled bool) {
 	a.WriteSMI(1<<port, 31, 0xA610, val)
 }
 
-func readRTL837xPortLink(f fabric.Fabric, port uint8) fabricconf.PortLinkState {
+func readRTL837xPortLink(f fabric.Fabric, port uint8) portLinkState {
 	a := f.(*rtl837x.Fabric).ASIC
 	bit := uint32(1) << port
 	up := a.Regs[rtl837x.RegLinksSts]&bit != 0
 	if !up {
-		return fabricconf.PortLinkState{}
+		return portLinkState{}
 	}
 	spdReg, shift := rtl837x.RegLinks, 4*uint32(port)
 	if port >= 8 {
@@ -78,7 +77,7 @@ func readRTL837xPortLink(f fabric.Fabric, port uint8) fabricconf.PortLinkState {
 	case 4:
 		spd = soc.Speed10G
 	}
-	return fabricconf.PortLinkState{
+	return portLinkState{
 		Up:         true,
 		Speed:      spd,
 		FullDuplex: a.Regs[rtl837x.RegLinksDuplex]&bit != 0,
@@ -98,11 +97,11 @@ func setRTL8367PortAdmin(f fabric.Fabric, port uint8, enabled bool) {
 	a.WriteReg16(bmcrReg, val)
 }
 
-func readRTL8367PortLink(f fabric.Fabric, port uint8) fabricconf.PortLinkState {
+func readRTL8367PortLink(f fabric.Fabric, port uint8) portLinkState {
 	a := f.(*rtl8367.Fabric).ASIC
 	st := a.ReadReg16(rtl8367.RegPort0Status + uint16(port))
 	if st&rtl8367.PortStatusLinkBit == 0 {
-		return fabricconf.PortLinkState{}
+		return portLinkState{}
 	}
 	var spd soc.PortSpeed
 	switch st & rtl8367.PortStatusSpeedMask {
@@ -113,7 +112,7 @@ func readRTL8367PortLink(f fabric.Fabric, port uint8) fabricconf.PortLinkState {
 	case rtl8367.PortStatusSpeed1000M:
 		spd = soc.Speed1000M
 	}
-	return fabricconf.PortLinkState{
+	return portLinkState{
 		Up:         true,
 		Speed:      spd,
 		FullDuplex: st&rtl8367.PortStatusDuplexBit != 0,
@@ -441,10 +440,10 @@ func readRTL837xStat(a *rtl837x.ASIC, port uint8, id uint32) uint64 {
 	return uint64(a.Regs[rtl837x.RegStatVHigh])<<32 | uint64(a.Regs[rtl837x.RegStatVLow])
 }
 
-func readRTL837xPortMIB(f fabric.Fabric, port uint8) fabricconf.PortMIBSnapshot {
+func readRTL837xPortMIB(f fabric.Fabric, port uint8) portMIBSnapshot {
 	a := f.(*rtl837x.Fabric).ASIC
 	disc := readRTL837xStat(a, port, rtl837x.MIBOutDiscards)
-	return fabricconf.PortMIBSnapshot{
+	return portMIBSnapshot{
 		InOctets:    readRTL837xStat(a, port, rtl837x.MIBIfInOctets),
 		InUcast:     readRTL837xStat(a, port, rtl837x.MIBIfInUcastPkts),
 		InMcast:     readRTL837xStat(a, port, rtl837x.MIBIfInMulticastPkts),
@@ -459,9 +458,9 @@ func readRTL837xPortMIB(f fabric.Fabric, port uint8) fabricconf.PortMIBSnapshot 
 	}
 }
 
-func readRTL8367PortMIB(f fabric.Fabric, port uint8) fabricconf.PortMIBSnapshot {
+func readRTL8367PortMIB(f fabric.Fabric, port uint8) portMIBSnapshot {
 	a := f.(*rtl8367.Fabric).ASIC
-	return fabricconf.PortMIBSnapshot{
+	return portMIBSnapshot{
 		InOctets:    a.ReadMIB64(port, rtl8367.MIBOffIfInOctets),
 		InUcast:     uint64(a.ReadMIB32(port, rtl8367.MIBOffIfInUcastPkts)),
 		InMcast:     uint64(a.ReadMIB32(port, rtl8367.MIBOffIfInMulticastPkts)),
@@ -476,168 +475,103 @@ func readRTL8367PortMIB(f fabric.Fabric, port uint8) fabricconf.PortMIBSnapshot 
 	}
 }
 
-func TestFabricConformance(t *testing.T) {
-	targets := []fabricconf.Target{
-		{
-			Name:   "RTL8373",
-			Family: chip.FamilyRTL837x,
-			Model:  chip.ModelRTL8373,
-			PortA:  0,
-			PortB:  4,
-			PortC:  8,
-			New: func(t *testing.T, switchMAC [6]byte) fabric.Fabric {
-				t.Helper()
-				f, err := rtl837x.NewFabric(fabric.Config{ChipID: chip.IDRTL8373, SwitchMAC: switchMAC}, fabric.Callbacks{})
-				if err != nil {
-					t.Fatalf("rtl837x.NewFabric: %v", err)
-				}
-				a := f.(*rtl837x.Fabric).ASIC
-				enableRTL837xNICAndTrap(a)
-				// Conformance PortAdminDisableAndLinkSpeed verifies dst-admin-disabled without link-down auto-flush.
-				a.Regs[rtl837x.RegL2Ctrl] |= rtl837x.L2CtrlLinkDownAgeoutDisBit
-				return f
-			},
-			PrepareL2:           prepareRTL837xVendorL2,
-			SetPortAdmin:        setRTL837xPortAdmin,
-			ReadPortLink:        readRTL837xPortLink,
-			ConfigureVLAN:       configureRTL837xVLAN,
-			SetPortVLAN:         setRTL837xPortVLAN,
-			SetPortIsolation:    setRTL837xPortIsolation,
-			AddStaticMAC:        addRTL837xStaticMAC,
-			LookupMAC:           lookupRTL837xMAC,
-			FlushMACs:           flushRTL837xMACs,
-			SetFastAging:        setRTL837xFastAging,
-			SetPortLearnLimit:   setRTL837xPortLearnLimit,
-			SetPortSTPState:     setRTL837xPortSTPState,
-			SetRMAAction:        setRTL837xRMAAction,
-			SetLAGGroup:         setRTL837xLAGGroup,
-			SetIGMPAction:       setRTL837xIGMPAction,
-			AddL2Multicast:      addRTL837xL2Multicast,
-			AddIPv4Multicast:    addRTL837xIPv4Multicast,
-			SetUnknownFloodMask: setRTL837xUnknownFloodMask,
-			ConfigureRLDP:       configureRTL837xRLDP,
-			ReadRLDPLoopedMask:  readRTL837xRLDPLoopedMask,
-			ReadPortMIB:         readRTL837xPortMIB,
+func newRTL837xTarget(name string, model chip.ModelSpec, portA, portB, portC uint8) fabricTarget {
+	return fabricTarget{
+		Name:   name,
+		Family: chip.FamilyRTL837x,
+		Model:  model,
+		PortA:  portA,
+		PortB:  portB,
+		PortC:  portC,
+		New: func(t *testing.T, switchMAC [6]byte) fabric.Fabric {
+			t.Helper()
+			f, err := rtl837x.NewFabric(fabric.Config{ChipID: model.ID, SwitchMAC: switchMAC}, fabric.Callbacks{})
+			if err != nil {
+				t.Fatalf("rtl837x.NewFabric: %v", err)
+			}
+			a := f.(*rtl837x.Fabric).ASIC
+			enableRTL837xNICAndTrap(a)
+			// Conformance PortAdminDisableAndLinkSpeed verifies dst-admin-disabled without link-down auto-flush.
+			a.Regs[rtl837x.RegL2Ctrl] |= rtl837x.L2CtrlLinkDownAgeoutDisBit
+			return f
 		},
-		{
-			Name:   "RTL8372",
-			Family: chip.FamilyRTL837x,
-			Model:  chip.ModelRTL8372,
-			PortA:  3,
-			PortB:  5,
-			PortC:  8,
-			New: func(t *testing.T, switchMAC [6]byte) fabric.Fabric {
-				t.Helper()
-				f, err := rtl837x.NewFabric(fabric.Config{ChipID: chip.IDRTL8372, SwitchMAC: switchMAC}, fabric.Callbacks{})
-				if err != nil {
-					t.Fatalf("rtl837x.NewFabric: %v", err)
-				}
-				a := f.(*rtl837x.Fabric).ASIC
-				enableRTL837xNICAndTrap(a)
-				// Conformance PortAdminDisableAndLinkSpeed verifies dst-admin-disabled without link-down auto-flush.
-				a.Regs[rtl837x.RegL2Ctrl] |= rtl837x.L2CtrlLinkDownAgeoutDisBit
-				return f
-			},
-			PrepareL2:           prepareRTL837xVendorL2,
-			SetPortAdmin:        setRTL837xPortAdmin,
-			ReadPortLink:        readRTL837xPortLink,
-			ConfigureVLAN:       configureRTL837xVLAN,
-			SetPortVLAN:         setRTL837xPortVLAN,
-			SetPortIsolation:    setRTL837xPortIsolation,
-			AddStaticMAC:        addRTL837xStaticMAC,
-			LookupMAC:           lookupRTL837xMAC,
-			FlushMACs:           flushRTL837xMACs,
-			SetFastAging:        setRTL837xFastAging,
-			SetPortLearnLimit:   setRTL837xPortLearnLimit,
-			SetPortSTPState:     setRTL837xPortSTPState,
-			SetRMAAction:        setRTL837xRMAAction,
-			SetLAGGroup:         setRTL837xLAGGroup,
-			SetIGMPAction:       setRTL837xIGMPAction,
-			AddL2Multicast:      addRTL837xL2Multicast,
-			AddIPv4Multicast:    addRTL837xIPv4Multicast,
-			SetUnknownFloodMask: setRTL837xUnknownFloodMask,
-			ConfigureRLDP:       configureRTL837xRLDP,
-			ReadRLDPLoopedMask:  readRTL837xRLDPLoopedMask,
-			ReadPortMIB:         readRTL837xPortMIB,
-		},
-		{
-			Name:   "RTL8370B",
-			Family: chip.FamilyRTL8367,
-			Model:  chip.ModelRTL8370B,
-			PortA:  0,
-			PortB:  3,
-			PortC:  7,
-			New: func(t *testing.T, switchMAC [6]byte) fabric.Fabric {
-				t.Helper()
-				f, err := rtl8367.NewFabric(fabric.Config{ChipID: uint32(chip.IDRTL8370B), SwitchMAC: switchMAC}, fabric.Callbacks{})
-				if err != nil {
-					t.Fatalf("rtl8367.NewFabric: %v", err)
-				}
-				return f
-			},
-			SetPortAdmin:        setRTL8367PortAdmin,
-			ReadPortLink:        readRTL8367PortLink,
-			ConfigureVLAN:       configureRTL8367VLAN,
-			SetPortVLAN:         setRTL8367PortVLAN,
-			SetPortIsolation:    setRTL8367PortIsolation,
-			AddStaticMAC:        addRTL8367StaticMAC,
-			LookupMAC:           lookupRTL8367MAC,
-			FlushMACs:           flushRTL8367MACs,
-			SetFastAging:        setRTL8367FastAging,
-			SetPortLearnLimit:   setRTL8367PortLearnLimit,
-			SetPortSTPState:     setRTL8367PortSTPState,
-			SetRMAAction:        setRTL8367RMAAction,
-			SetLAGGroup:         setRTL8367LAGGroup,
-			SetIGMPAction:       setRTL8367IGMPAction,
-			AddL2Multicast:      addRTL8367L2Multicast,
-			AddIPv4Multicast:    addRTL8367IPv4Multicast,
-			SetUnknownFloodMask: setRTL8367UnknownFloodMask,
-			ConfigureRLDP:       configureRTL8367RLDP,
-			ReadRLDPLoopedMask:  readRTL8367RLDPLoopedMask,
-			ReadPortMIB:         readRTL8367PortMIB,
-		},
-		{
-			Name:   "RTL8367C",
-			Family: chip.FamilyRTL8367,
-			Model:  chip.ModelRTL8367C,
-			PortA:  0,
-			PortB:  2,
-			PortC:  4,
-			New: func(t *testing.T, switchMAC [6]byte) fabric.Fabric {
-				t.Helper()
-				f, err := rtl8367.NewFabric(fabric.Config{ChipID: uint32(chip.IDRTL8367C), SwitchMAC: switchMAC}, fabric.Callbacks{})
-				if err != nil {
-					t.Fatalf("rtl8367.NewFabric: %v", err)
-				}
+		PrepareL2:           prepareRTL837xVendorL2,
+		SetPortAdmin:        setRTL837xPortAdmin,
+		ReadPortLink:        readRTL837xPortLink,
+		ConfigureVLAN:       configureRTL837xVLAN,
+		SetPortVLAN:         setRTL837xPortVLAN,
+		SetPortIsolation:    setRTL837xPortIsolation,
+		AddStaticMAC:        addRTL837xStaticMAC,
+		LookupMAC:           lookupRTL837xMAC,
+		FlushMACs:           flushRTL837xMACs,
+		SetFastAging:        setRTL837xFastAging,
+		SetPortLearnLimit:   setRTL837xPortLearnLimit,
+		SetPortSTPState:     setRTL837xPortSTPState,
+		SetRMAAction:        setRTL837xRMAAction,
+		SetLAGGroup:         setRTL837xLAGGroup,
+		SetIGMPAction:       setRTL837xIGMPAction,
+		AddL2Multicast:      addRTL837xL2Multicast,
+		AddIPv4Multicast:    addRTL837xIPv4Multicast,
+		SetUnknownFloodMask: setRTL837xUnknownFloodMask,
+		ConfigureRLDP:       configureRTL837xRLDP,
+		ReadRLDPLoopedMask:  readRTL837xRLDPLoopedMask,
+		ReadPortMIB:         readRTL837xPortMIB,
+	}
+}
+
+func newRTL8367Target(name string, model chip.ModelSpec, portA, portB, portC uint8, disableLinkDownAgeout bool) fabricTarget {
+	return fabricTarget{
+		Name:   name,
+		Family: chip.FamilyRTL8367,
+		Model:  model,
+		PortA:  portA,
+		PortB:  portB,
+		PortC:  portC,
+		New: func(t *testing.T, switchMAC [6]byte) fabric.Fabric {
+			t.Helper()
+			f, err := rtl8367.NewFabric(fabric.Config{ChipID: uint32(model.ID), SwitchMAC: switchMAC}, fabric.Callbacks{})
+			if err != nil {
+				t.Fatalf("rtl8367.NewFabric: %v", err)
+			}
+			if disableLinkDownAgeout {
 				// Conformance PortAdminDisableAndLinkSpeed verifies dst-admin-disabled without link-down auto-flush.
 				a := f.(*rtl8367.Fabric).ASIC
 				a.WriteReg16(rtl8367.RegLUTCfg, a.ReadReg16(rtl8367.RegLUTCfg)&^rtl8367.LUTCfgLinkDownAgeoutBit)
-				return f
-			},
-			SetPortAdmin:        setRTL8367PortAdmin,
-			ReadPortLink:        readRTL8367PortLink,
-			ConfigureVLAN:       configureRTL8367VLAN,
-			SetPortVLAN:         setRTL8367PortVLAN,
-			SetPortIsolation:    setRTL8367PortIsolation,
-			AddStaticMAC:        addRTL8367StaticMAC,
-			LookupMAC:           lookupRTL8367MAC,
-			FlushMACs:           flushRTL8367MACs,
-			SetFastAging:        setRTL8367FastAging,
-			SetPortLearnLimit:   setRTL8367PortLearnLimit,
-			SetPortSTPState:     setRTL8367PortSTPState,
-			SetRMAAction:        setRTL8367RMAAction,
-			SetLAGGroup:         setRTL8367LAGGroup,
-			SetIGMPAction:       setRTL8367IGMPAction,
-			AddL2Multicast:      addRTL8367L2Multicast,
-			AddIPv4Multicast:    addRTL8367IPv4Multicast,
-			SetUnknownFloodMask: setRTL8367UnknownFloodMask,
-			ConfigureRLDP:       configureRTL8367RLDP,
-			ReadRLDPLoopedMask:  readRTL8367RLDPLoopedMask,
-			ReadPortMIB:         readRTL8367PortMIB,
+			}
+			return f
 		},
+		SetPortAdmin:        setRTL8367PortAdmin,
+		ReadPortLink:        readRTL8367PortLink,
+		ConfigureVLAN:       configureRTL8367VLAN,
+		SetPortVLAN:         setRTL8367PortVLAN,
+		SetPortIsolation:    setRTL8367PortIsolation,
+		AddStaticMAC:        addRTL8367StaticMAC,
+		LookupMAC:           lookupRTL8367MAC,
+		FlushMACs:           flushRTL8367MACs,
+		SetFastAging:        setRTL8367FastAging,
+		SetPortLearnLimit:   setRTL8367PortLearnLimit,
+		SetPortSTPState:     setRTL8367PortSTPState,
+		SetRMAAction:        setRTL8367RMAAction,
+		SetLAGGroup:         setRTL8367LAGGroup,
+		SetIGMPAction:       setRTL8367IGMPAction,
+		AddL2Multicast:      addRTL8367L2Multicast,
+		AddIPv4Multicast:    addRTL8367IPv4Multicast,
+		SetUnknownFloodMask: setRTL8367UnknownFloodMask,
+		ConfigureRLDP:       configureRTL8367RLDP,
+		ReadRLDPLoopedMask:  readRTL8367RLDPLoopedMask,
+		ReadPortMIB:         readRTL8367PortMIB,
+	}
+}
+
+func TestFabricConformance(t *testing.T) {
+	targets := []fabricTarget{
+		newRTL837xTarget("RTL8373", chip.ModelRTL8373, 0, 4, 8),
+		newRTL837xTarget("RTL8372", chip.ModelRTL8372, 3, 5, 8),
+		newRTL8367Target("RTL8370B", chip.ModelRTL8370B, 0, 3, 7, false),
+		newRTL8367Target("RTL8367C", chip.ModelRTL8367C, 0, 2, 4, true),
 	}
 
 	for _, target := range targets {
-		fabricconf.Run(t, target)
+		runFabricConformance(t, target)
 	}
 }

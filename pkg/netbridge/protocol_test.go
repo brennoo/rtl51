@@ -272,23 +272,12 @@ func (w *webClient) postNoWait(path, form string) {
 func igmpv2Report(src [6]byte, srcIP, group [4]byte) []byte {
 	ip := []byte{0x45, 0, 0, 28, 0, 0, 0, 0, 1, 2, 0, 0}
 	ip = append(append(ip, srcIP[:]...), group[:]...)
-	binary.BigEndian.PutUint16(ip[10:], inetChecksum(ip))
+	binary.BigEndian.PutUint16(ip[10:], checksum(0, ip))
 	igmp := append([]byte{0x16, 0, 0, 0}, group[:]...)
-	binary.BigEndian.PutUint16(igmp[2:], inetChecksum(igmp))
+	binary.BigEndian.PutUint16(igmp[2:], checksum(0, igmp))
 	f := append([]byte{0x01, 0x00, 0x5E, group[1] & 0x7F, group[2], group[3]}, src[:]...)
 	f = append(append(append(f, 0x08, 0x00), ip...), igmp...)
 	return append(f, make([]byte, 60-len(f))...)
-}
-
-func inetChecksum(b []byte) uint16 {
-	var sum uint32
-	for i := 0; i+1 < len(b); i += 2 {
-		sum += uint32(binary.BigEndian.Uint16(b[i:]))
-	}
-	for sum > 0xFFFF {
-		sum = sum&0xFFFF + sum>>16
-	}
-	return ^uint16(sum)
 }
 
 func TestFirmwareIGMPSnooping(t *testing.T) {

@@ -356,13 +356,6 @@ func (m *Machine) BoardProfile() board.Profile {
 	return m.Board.Clone()
 }
 
-// SetBoard overrides the machine's front-to-chip board mapping.
-func (m *Machine) SetBoard(b board.Profile) {
-	m.stateMu.Lock()
-	defer m.stateMu.Unlock()
-	m.Board = b.Clone()
-}
-
 // NumChipPorts returns the total number of chip ports including the CPU port.
 func (m *Machine) NumChipPorts() uint8 {
 	return m.Ports.NumChipPorts()
@@ -371,13 +364,6 @@ func (m *Machine) NumChipPorts() uint8 {
 // CPUPort returns the switchcore chip port wired to the DW8051 NIC.
 func (m *Machine) CPUPort() uint8 {
 	return m.Ports.CPUPort()
-}
-
-// ValidFrontPortMask returns the bitmask of physical front-panel chip ports present on this silicon.
-func (m *Machine) ValidFrontPortMask() uint16 {
-	m.stateMu.Lock()
-	defer m.stateMu.Unlock()
-	return m.Fabric.Topology().FrontPortMask
 }
 
 // Attach registers an external endpoint on chip port p and brings its link up when valid.

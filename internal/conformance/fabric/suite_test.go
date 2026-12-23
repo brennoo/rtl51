@@ -1,4 +1,4 @@
-package fabricconf
+package fabricconf_test
 
 import (
 	"bytes"
@@ -13,8 +13,8 @@ import (
 	"github.com/brennoo/rtl51/pkg/soc"
 )
 
-// PortLinkState describes the normalized external link status observed from switchcore registers.
-type PortLinkState struct {
+// portLinkState describes the normalized external link status observed from switchcore registers.
+type portLinkState struct {
 	Up         bool
 	Speed      soc.PortSpeed
 	FullDuplex bool
@@ -22,8 +22,8 @@ type PortLinkState struct {
 	RXPause    bool
 }
 
-// PortMIBSnapshot captures normalized per-port RX/TX/discard hardware MIB counters.
-type PortMIBSnapshot struct {
+// portMIBSnapshot captures normalized per-port RX/TX/discard hardware MIB counters.
+type portMIBSnapshot struct {
 	InOctets    uint64
 	InUcast     uint64
 	InMcast     uint64
@@ -37,8 +37,8 @@ type PortMIBSnapshot struct {
 	OutDiscards uint32
 }
 
-// Target parameterizes a switchcore fabric implementation under conformance testing.
-type Target struct {
+// fabricTarget parameterizes a switchcore fabric implementation under conformance testing.
+type fabricTarget struct {
 	Name                string
 	Family              chip.Family
 	Model               chip.ModelSpec
@@ -48,7 +48,7 @@ type Target struct {
 	New                 func(t *testing.T, switchMAC [6]byte) fabric.Fabric
 	PrepareL2           func(f fabric.Fabric)
 	SetPortAdmin        func(f fabric.Fabric, port uint8, enabled bool)
-	ReadPortLink        func(f fabric.Fabric, port uint8) PortLinkState
+	ReadPortLink        func(f fabric.Fabric, port uint8) portLinkState
 	ConfigureVLAN       func(f fabric.Fabric, vid, mbr, untag uint16)
 	SetPortVLAN         func(f fabric.Fabric, port uint8, pvid uint16, aft fabric.AcceptFrameType, ingressFilter bool)
 	SetPortIsolation    func(f fabric.Fabric, port uint8, allowedMask uint16)
@@ -66,11 +66,11 @@ type Target struct {
 	SetUnknownFloodMask func(f fabric.Fabric, unknownUC, unknownMC, broadcast uint16)
 	ConfigureRLDP       func(f fabric.Fabric, enabled bool, periodMS uint16, magic [6]byte)
 	ReadRLDPLoopedMask  func(f fabric.Fabric) uint16
-	ReadPortMIB         func(f fabric.Fabric, port uint8) PortMIBSnapshot
+	ReadPortMIB         func(f fabric.Fabric, port uint8) portMIBSnapshot
 }
 
-// Run executes the cross-family L2 fabric conformance suite against target.
-func Run(t *testing.T, target Target) {
+// runFabricConformance executes the cross-family L2 fabric conformance suite against target.
+func runFabricConformance(t *testing.T, target fabricTarget) {
 	swMAC := [6]byte{0x02, 0x50, 0x45, 0x00, 0x00, 0x99}
 	macA := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0A}
 	macB := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0B}
@@ -273,9 +273,6 @@ func Run(t *testing.T, target Target) {
 		})
 
 		t.Run("PortAdminDisableAndLinkSpeed", func(t *testing.T) {
-			if target.SetPortAdmin == nil || target.ReadPortLink == nil {
-				t.Fatal("target missing SetPortAdmin or ReadPortLink hook")
-			}
 			f := newPrepared(t)
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)
@@ -344,9 +341,6 @@ func Run(t *testing.T, target Target) {
 		})
 
 		t.Run("VLANForwardingTaggingAndFiltering", func(t *testing.T) {
-			if target.ConfigureVLAN == nil || target.SetPortVLAN == nil {
-				t.Fatal("target missing ConfigureVLAN or SetPortVLAN hook")
-			}
 			f := newPrepared(t)
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)
@@ -389,9 +383,6 @@ func Run(t *testing.T, target Target) {
 		})
 
 		t.Run("PortIsolation", func(t *testing.T) {
-			if target.SetPortIsolation == nil {
-				t.Fatal("target missing SetPortIsolation hook")
-			}
 			f := newPrepared(t)
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)
@@ -421,11 +412,6 @@ func Run(t *testing.T, target Target) {
 		})
 
 		t.Run("FDBStaticLookupAgingAndFlush", func(t *testing.T) {
-			if target.ConfigureVLAN == nil || target.SetPortVLAN == nil ||
-				target.AddStaticMAC == nil || target.LookupMAC == nil ||
-				target.FlushMACs == nil || target.SetFastAging == nil {
-				t.Fatal("target missing FDB conformance hooks")
-			}
 			f := newPrepared(t)
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)
@@ -477,10 +463,6 @@ func Run(t *testing.T, target Target) {
 		})
 
 		t.Run("FDBPortLearnLimit", func(t *testing.T) {
-			if target.ConfigureVLAN == nil || target.SetPortVLAN == nil ||
-				target.SetPortLearnLimit == nil || target.LookupMAC == nil {
-				t.Fatal("target missing learn-limit conformance hooks")
-			}
 			f := newPrepared(t)
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)
@@ -503,9 +485,6 @@ func Run(t *testing.T, target Target) {
 		})
 
 		t.Run("STPPortStatesAndBPDUBypass", func(t *testing.T) {
-			if target.SetPortSTPState == nil {
-				t.Skip("SetPortSTPState hook not provided")
-			}
 			f := newPrepared(t)
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)
@@ -563,9 +542,6 @@ func Run(t *testing.T, target Target) {
 		})
 
 		t.Run("RMAActions", func(t *testing.T) {
-			if target.SetRMAAction == nil {
-				t.Skip("SetRMAAction hook not provided")
-			}
 			f := newPrepared(t)
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)
@@ -604,9 +580,6 @@ func Run(t *testing.T, target Target) {
 		})
 
 		t.Run("StaticLAGAndLACPTrap", func(t *testing.T) {
-			if target.SetLAGGroup == nil || target.SetRMAAction == nil {
-				t.Skip("SetLAGGroup or SetRMAAction hook not provided")
-			}
 			f := newPrepared(t)
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)
@@ -687,9 +660,6 @@ func Run(t *testing.T, target Target) {
 		})
 
 		t.Run("IGMPMLDPortActions", func(t *testing.T) {
-			if target.SetIGMPAction == nil {
-				t.Skip("SetIGMPAction hook not provided")
-			}
 			f := newPrepared(t)
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)
@@ -722,9 +692,6 @@ func Run(t *testing.T, target Target) {
 		})
 
 		t.Run("MulticastLUTAndUnknownFloodMasks", func(t *testing.T) {
-			if target.AddL2Multicast == nil || target.AddIPv4Multicast == nil || target.SetUnknownFloodMask == nil {
-				t.Skip("multicast or flood-mask hooks not provided")
-			}
 			f := newPrepared(t)
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)
@@ -764,17 +731,12 @@ func Run(t *testing.T, target Target) {
 		})
 
 		t.Run("RLDPLoopDetection", func(t *testing.T) {
-			if target.ConfigureRLDP == nil || target.ReadRLDPLoopedMask == nil {
-				t.Skip("RLDP hooks not provided")
-			}
 			f := newPrepared(t)
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)
 			f.SetPortAttached(target.PortC, true)
-			if target.SetPortSTPState != nil {
-				// Hardware RLDP probes ignore STP port states.
-				target.SetPortSTPState(f, target.PortA, fabric.STPDisabled)
-			}
+			// Hardware RLDP probes ignore STP port states.
+			target.SetPortSTPState(f, target.PortA, fabric.STPDisabled)
 
 			if out := f.SecondTick(); len(out) != 0 {
 				t.Fatalf("SecondTick while RLDP disabled = %+v, want nil", out)
@@ -837,9 +799,6 @@ func Run(t *testing.T, target Target) {
 		})
 
 		t.Run("MIBAccountingAcrossPolicyDrops", func(t *testing.T) {
-			if target.ReadPortMIB == nil {
-				t.Skip("ReadPortMIB hook not provided")
-			}
 			f := newPrepared(t)
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)
@@ -938,9 +897,6 @@ func Run(t *testing.T, target Target) {
 		})
 
 		t.Run("ExplainTraceCompleteness", func(t *testing.T) {
-			if target.ConfigureVLAN == nil || target.SetPortVLAN == nil || target.SetPortSTPState == nil {
-				t.Skip("VLAN or STP hooks not provided")
-			}
 			f := newPrepared(t)
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)

@@ -33,11 +33,8 @@ func buildTaggedFrame(dst, src [6]byte, vid uint16, innerType uint16, payloadLen
 
 func makeIdleMachine(t *testing.T, family chip.Family, chipID uint32, traceBuf *bytes.Buffer) *machine.Machine {
 	t.Helper()
-	raw := bytes.Repeat([]byte{0xFF}, 0x80000)
-	raw[0], raw[1] = 0x00, 0x40
-	copy(raw[2:], []byte{0x80, 0xFE}) // SJMP $
 	tr := soc.NewTracer(traceBuf, soc.TraceSwitch, soc.TraceJSONL)
-	m, err := machine.New(raw, firmware.ImageInfo{
+	m, err := machine.New(makeIdleImage(), firmware.ImageInfo{
 		Kind:           firmware.ImageKindFullUnmanaged,
 		ChipFamily:     family,
 		ExpectedChipID: chipID,
