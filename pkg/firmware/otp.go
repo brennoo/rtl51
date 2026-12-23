@@ -37,10 +37,10 @@ func (a OTPAlgo) String() string {
 }
 
 var (
-	// DefaultUIDV1 is the default 8-byte SPI Flash Unique ID for FM25Q16A / W25Q16JV (v1.9.x).
-	DefaultUIDV1 = [8]byte{0x10, 0x09, 0x3f, 0x30, 0x00, 0x00, 0x00, 0x00}
-	// DefaultUIDV2 is the reference 8-byte SPI Flash Unique ID for v100.x/v200.x (from encuid2 README).
-	DefaultUIDV2 = [8]byte{0xe6, 0x63, 0x2c, 0x25, 0xa3, 0x44, 0xb3, 0x30}
+	// defaultUIDV1 is the default 8-byte SPI Flash Unique ID for FM25Q16A / W25Q16JV (v1.9.x).
+	defaultUIDV1 = [8]byte{0x10, 0x09, 0x3f, 0x30, 0x00, 0x00, 0x00, 0x00}
+	// defaultUIDV2 is the reference 8-byte SPI Flash Unique ID for v100.x/v200.x (from encuid2 README).
+	defaultUIDV2 = [8]byte{0xe6, 0x63, 0x2c, 0x25, 0xa3, 0x44, 0xb3, 0x30}
 
 	v1Key1 = []byte("59494F4754fff00\x00")
 	v1Key2 = []byte("abcsr25g25439786")

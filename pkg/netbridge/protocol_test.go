@@ -143,7 +143,8 @@ func newWebClient(t *testing.T, bridge *Bridge, ip string) *webClient {
 func dialWebClient(t *testing.T, bridge *Bridge, ip string) *webClient {
 	w := newRawWebClient(t, "http://"+ip, &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return bridge.DialSwitchTCP(ctx, 80)
+			conn, _, err := bridge.dialSwitchTCP(ctx, 80)
+			return conn, err
 		},
 		DisableKeepAlives: true,
 	})

@@ -72,8 +72,8 @@ func ParseTraceMask(spec string) (TraceMask, error) {
 	return mask, nil
 }
 
-// TraceCategoryName returns the lowercase name of a single TraceMask bit, or "unknown".
-func TraceCategoryName(cat TraceMask) string {
+// traceCategoryName returns the lowercase name of a single TraceMask bit, or "unknown".
+func traceCategoryName(cat TraceMask) string {
 	for _, c := range traceCategories {
 		if c.mask == cat {
 			return c.name
@@ -204,7 +204,7 @@ type traceJSONRecord struct {
 }
 
 func formatTraceLine(ev TraceEvent, format TraceFormat) ([]byte, error) {
-	catName := TraceCategoryName(ev.Category)
+	catName := traceCategoryName(ev.Category)
 	if format == TraceJSONL {
 		rec := traceJSONRecord{
 			Category: catName,

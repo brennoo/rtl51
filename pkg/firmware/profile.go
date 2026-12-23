@@ -4,11 +4,8 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
-	"iter"
-	"slices"
 
 	"github.com/brennoo/rtl51/pkg/board"
-	"github.com/brennoo/rtl51/pkg/chip"
 )
 
 // ProfileID identifies the vendor firmware profile matched during image inspection.
@@ -103,56 +100,6 @@ type BoardResolver interface {
 	ResolveBoard(info ImageInfo) (board.Profile, bool)
 }
 
-// ProfileSpec describes a vendor firmware profile for compatibility reporting.
-type ProfileSpec struct {
-	ID         ProfileID
-	Name       string
-	ChipFamily chip.Family
-	Containers string
-	Security   string
-	NVRAM      string
-}
-
-var profileSpecs = []ProfileSpec{
-	{
-		ID:         ProfileRealtekOEM,
-		Name:       "Realtek OEM Managed (HRUI / Horaco / Hasivo / Sirivision)",
-		ChipFamily: chip.FamilyRTL837x,
-		Containers: "0x0040 full dump + 0x12345678 / 0x332255FF runtime header",
-		Security:   "SPI 0x48 OTP (v1-1, v1-2, v2-1, v2-2)",
-		NVRAM:      "MAC @ 0x1FC000, Hasivo PSE @ 0x1FC028, 0x23792379 IP @ 0x1FE000",
-	},
-	{
-		ID:         ProfileRTLPlayground,
-		Name:       "RTLPlayground Open-Source Firmware",
-		ChipFamily: chip.FamilyRTL837x,
-		Containers: "0x0040 full dump (162-byte struct machine in Bank 0)",
-		Security:   "None (optional SPI 0x48 OTP if present)",
-		NVRAM:      "Text config @ 0x06F000 / 0x070000, optional MAC offset from struct machine",
-	},
-	{
-		ID:         ProfileUnmanaged,
-		Name:       "Unmanaged Switch Firmware",
-		ChipFamily: chip.FamilyRTL837x,
-		Containers: "0x0040 full dump (no runtime header)",
-		Security:   "SPI 0x48 OTP if detected",
-		NVRAM:      "None (compiled-in defaults)",
-	},
-	{
-		ID:         ProfileTPLinkEasySmart,
-		Name:       "TP-Link Easy Smart",
-		ChipFamily: chip.FamilyRTL8367,
-		Containers: "0x0040 full dump + 0x123410xx/0x332255FF or 0x504510xx/0x332256FF",
-		Security:   "RSA-1024 SignCheck (PUBLICKEYBLOB + sig @ 0x1FC026..0x1FC0A5)",
-		NVRAM:      "MAC @ 0x1FC000, factory strings @ 0x1FD000, 0x23892389/0x23532353 IP @ 0x1FF000",
-	},
-}
-
-// ProfileSpecs yields metadata for all built-in vendor firmware profiles without allocating.
-func ProfileSpecs() iter.Seq[ProfileSpec] {
-	return slices.Values(profileSpecs)
-}
-
 // LiveIPReader extracts the configured management IPv4 address from live XDATA or flash NVRAM.
 type LiveIPReader interface {
 	ReadLiveIP(xdata, flash []byte) (ip [4]byte, dhcpPending, ok bool)
@@ -245,7 +192,7 @@ func populateOTP(data []byte, info *ImageInfo) {
 func defaultFlashImage(raw []byte) FlashImage {
 	img := FlashImage{
 		Data: bytes.Clone(raw),
-		UID:  DefaultUIDV1,
+		UID:  defaultUIDV1,
 	}
 	for r := range img.SecReg {
 		for i := range img.SecReg[r] {
@@ -263,7 +210,7 @@ func provisionOTP(img *FlashImage, algo OTPAlgo) error {
 	switch algo {
 	case OTPAlgoV1_1, OTPAlgoV1_2:
 	case OTPAlgoV2_1, OTPAlgoV2_2:
-		img.UID = DefaultUIDV2
+		img.UID = defaultUIDV2
 		v2 = true
 	default:
 		return nil

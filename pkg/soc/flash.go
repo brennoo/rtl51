@@ -3,7 +3,6 @@ package soc
 import (
 	"encoding/binary"
 	"fmt"
-	"log"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
@@ -92,17 +91,16 @@ type FlashMedia struct {
 // All writes mutate only the in-memory copy-on-write buffer.
 type FlashController struct {
 	FlashMedia
-	StatusReg          byte
-	StatusReg2         byte
-	StatusReg3         byte
-	nvStatusReg1       byte
-	nvStatusReg2       byte
-	nvStatusReg3       byte
-	volSRWriteEn       bool
-	busyUntil          uint64
-	Unsupported        UnsupportedReporter
-	Tracer             *Tracer
-	defaultUnsupported *UnsupportedTracker // fallback deduplicator when Unsupported is nil
+	StatusReg    byte
+	StatusReg2   byte
+	StatusReg3   byte
+	nvStatusReg1 byte
+	nvStatusReg2 byte
+	nvStatusReg3 byte
+	volSRWriteEn bool
+	busyUntil    uint64
+	Unsupported  UnsupportedReporter
+	Tracer       *Tracer
 }
 
 // NewFlashController creates a copy-on-write FlashController taking ownership of media.Data.
@@ -567,18 +565,9 @@ func (fc *FlashController) erase(cpu *mcs51.CPU, base, n int, busyCycles uint64)
 	fc.startBusy(cpu, busyCycles)
 }
 
-// logUnhandled reports an erase or program opcode the controller does not model, once per unique command.
+// logUnhandled reports an erase or program opcode the controller does not model.
 func (fc *FlashController) logUnhandled(cpu *mcs51.CPU, tconf, cmdW, cmdR byte) {
 	key := fmt.Sprintf("tconf=0x%02X,cmd=0x%02X,cmd_r=0x%02X", tconf, cmdW, cmdR)
 	detail := fmt.Sprintf("TCONF=0x%02X CMD=0x%02X CMD_R=0x%02X", tconf, cmdW, cmdR)
-	target := fc.Unsupported
-	if target == nil {
-		if fc.defaultUnsupported == nil {
-			fc.defaultUnsupported = NewUnsupportedTracker(func(ev UnsupportedEvent) {
-				log.Printf("[rtl51] unhandled flash command: %s", ev.Detail)
-			})
-		}
-		target = fc.defaultUnsupported
-	}
-	ReportUnsupported(target, "spi-flash", key, detail, cpu)
+	ReportUnsupported(fc.Unsupported, "spi-flash", key, detail, cpu)
 }

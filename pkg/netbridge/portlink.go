@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,8 +15,8 @@ import (
 )
 
 const (
-	MinFrameBytes = 14
-	MaxFrameBytes = 1522
+	minFrameBytes = 14
+	maxFrameBytes = 1522
 )
 
 // PortSpec describes a -port CLI binding (<front>=<bind host:port>[,peer=<host:port>][,speed=<rate>]).
@@ -120,7 +119,7 @@ type PortLink struct {
 	wg        sync.WaitGroup
 	once      sync.Once
 
-	DroppedRX atomic.Uint64 // datagrams outside MinFrameBytes..MaxFrameBytes
+	DroppedRX atomic.Uint64 // datagrams outside minFrameBytes..maxFrameBytes
 }
 
 // StartUDPLink binds a UDP socket at bindAddr (and optional fixed peerAddr) and attaches it to chipPort on soc.
@@ -141,11 +140,11 @@ func StartUDPLink(ctx context.Context, s soc.PortIO, chipPort uint8, bindAddr, p
 	if err != nil {
 		return nil, err
 	}
-	return StartPacketLink(ctx, s, chipPort, conn, raddr), nil
+	return startPacketLink(ctx, s, chipPort, conn, raddr), nil
 }
 
-// StartPacketLink attaches a PacketConn (e.g. *net.UDPConn) to chipPort on s.
-func StartPacketLink(ctx context.Context, s soc.PortIO, chipPort uint8, conn net.PacketConn, fixedPeer net.Addr) *PortLink {
+// startPacketLink attaches a PacketConn (e.g. *net.UDPConn) to chipPort on s.
+func startPacketLink(ctx context.Context, s soc.PortIO, chipPort uint8, conn net.PacketConn, fixedPeer net.Addr) *PortLink {
 	ctx, cancel := context.WithCancel(ctx)
 	l := &PortLink{
 		soc:       s,
@@ -191,7 +190,7 @@ func (l *PortLink) rxLoop(ctx context.Context) {
 	for {
 		n, addr, err := l.conn.ReadFrom(buf)
 		if n > 0 {
-			if n < MinFrameBytes || n > MaxFrameBytes {
+			if n < minFrameBytes || n > maxFrameBytes {
 				l.DroppedRX.Add(1)
 			} else {
 				if !l.fixedPeer && addr != nil {
@@ -228,11 +227,6 @@ func (l *PortLink) txLoop(ctx context.Context) {
 	}
 }
 
-func samePortIO(a, b soc.PortIO) bool {
-	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
-	return ta != nil && ta == tb && ta.Comparable() && a == b
-}
-
 // ConnectPorts wires chip portA on socA to chip portB on socB in-process (or loops a port to itself when
 // socA == socB and portA == portB) and returns a function that detaches the cable.
 func ConnectPorts(ctx context.Context, socA soc.PortIO, portA uint8, socB soc.PortIO, portB uint8) func() {
@@ -250,7 +244,7 @@ func ConnectPorts(ctx context.Context, socA soc.PortIO, portA uint8, socB soc.Po
 			}
 		})
 	}
-	loop := samePortIO(socA, socB) && portA == portB
+	loop := portA == portB && socA == socB
 	attA := socA.Attach(portA)
 	if loop {
 		pump(attA.RX, socA, portA)

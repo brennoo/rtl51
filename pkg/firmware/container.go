@@ -23,7 +23,7 @@ const (
 	FullPayloadBlock3Offset = 0x01d000
 
 	UpdatePayloadBlock1Offset = HeaderLength
-	UpdatePayloadBlock2Offset = HeaderLength + PayloadBlock1Length
+	updatePayloadBlock2Offset = HeaderLength + PayloadBlock1Length
 	UpdatePayloadBlock3Offset = HeaderLength + PayloadBlock1Length + PayloadBlock2Length
 )
 
@@ -56,8 +56,8 @@ type RuntimeHeader struct {
 	Reserved   uint32
 }
 
-// CalcHeaderSum computes the expected HeaderSum over the 20-byte header with bytes [8:12] zeroed.
-func (h RuntimeHeader) CalcHeaderSum() uint32 {
+// calcHeaderSum computes the expected HeaderSum over the 20-byte header with bytes [8:12] zeroed.
+func (h RuntimeHeader) calcHeaderSum() uint32 {
 	h.HeaderSum = 0
 	buf := h.Encode()
 	return sum8(buf[:])
@@ -82,8 +82,8 @@ func (h RuntimeHeader) Encode() [HeaderLength]byte {
 	return buf
 }
 
-// DecodeRuntimeHeader decodes a 20-byte big-endian RuntimeHeader without validating Magic or Reserved.
-func DecodeRuntimeHeader(b []byte) (RuntimeHeader, bool) {
+// decodeRuntimeHeader decodes a 20-byte big-endian RuntimeHeader without validating Magic or Reserved.
+func decodeRuntimeHeader(b []byte) (RuntimeHeader, bool) {
 	if len(b) < HeaderLength {
 		return RuntimeHeader{}, false
 	}
@@ -96,14 +96,14 @@ func DecodeRuntimeHeader(b []byte) (RuntimeHeader, bool) {
 	}, true
 }
 
-// ParseRuntimeHeader decodes a 20-byte big-endian RuntimeHeader and validates (Magic, Reserved)
+// parseRuntimeHeader decodes a 20-byte big-endian RuntimeHeader and validates (Magic, Reserved)
 // against registered profile header matchers.
-func ParseRuntimeHeader(b []byte) (RuntimeHeader, error) {
+func parseRuntimeHeader(b []byte) (RuntimeHeader, error) {
 	return parseRuntimeHeaderWith(specificProfiles, b)
 }
 
 func parseRuntimeHeaderWith(profiles []Profile, b []byte) (RuntimeHeader, error) {
-	h, ok := DecodeRuntimeHeader(b)
+	h, ok := decodeRuntimeHeader(b)
 	if !ok {
 		return RuntimeHeader{}, errors.New("buffer too short for runtime header")
 	}
@@ -133,14 +133,14 @@ func payloadBlock3BodyLen(headerLength uint32) (int, bool) {
 	return n, true
 }
 
-// CalcPayloadSum computes the 8-bit sum across Payload Blocks 1, 2, and 3 for a framed image.
-func CalcPayloadSum(data []byte, container ContainerKind, headerLength uint32) (uint32, error) {
+// calcPayloadSum computes the 8-bit sum across Payload Blocks 1, 2, and 3 for a framed image.
+func calcPayloadSum(data []byte, container ContainerKind, headerLength uint32) (uint32, error) {
 	b1Off := FullPayloadBlock1Offset
 	b2Off := FullPayloadBlock2Offset
 	b3Off := FullPayloadBlock3Offset
 	if container == ContainerUpdate {
 		b1Off = UpdatePayloadBlock1Offset
-		b2Off = UpdatePayloadBlock2Offset
+		b2Off = updatePayloadBlock2Offset
 		b3Off = UpdatePayloadBlock3Offset
 	}
 	b3Len, ok := payloadBlock3BodyLen(headerLength)
@@ -174,7 +174,7 @@ func resolveContainerWith(profiles []Profile, data []byte) (ContainerKind, *Runt
 		return ContainerFull, nil, nil
 	}
 
-	h, _ := DecodeRuntimeHeader(data[:HeaderLength])
+	h, _ := decodeRuntimeHeader(data[:HeaderLength])
 	if _, matched, err := validateHeaderWith(profiles, h); matched {
 		if err != nil {
 			return ContainerUnknown, nil, err
@@ -188,7 +188,7 @@ func resolveContainerWith(profiles []Profile, data []byte) (ContainerKind, *Runt
 }
 
 func validateUpdateLayout(update []byte) error {
-	outerHdr, err := ParseRuntimeHeader(update)
+	outerHdr, err := parseRuntimeHeader(update)
 	if err != nil {
 		return err
 	}
@@ -204,7 +204,7 @@ func validateUpdateLayout(update []byte) error {
 	if b3Len > maxB3Len {
 		return fmt.Errorf("payload block 3 length 0x%x exceeds 0x%x available before the config region", b3Len, maxB3Len)
 	}
-	b3Hdr, err := ParseRuntimeHeader(update[UpdatePayloadBlock3Offset : UpdatePayloadBlock3Offset+HeaderLength])
+	b3Hdr, err := parseRuntimeHeader(update[UpdatePayloadBlock3Offset : UpdatePayloadBlock3Offset+HeaderLength])
 	if err != nil {
 		return fmt.Errorf("invalid payload block 3 header at 0x%x: %w", UpdatePayloadBlock3Offset, err)
 	}
@@ -219,9 +219,9 @@ func validateUpdateLayout(update []byte) error {
 	return nil
 }
 
-// AssembleFullFlash lays out a standalone 3-block update image into a 2 MB full flash image
+// assembleFullFlash lays out a standalone 3-block update image into a 2 MB full flash image
 // with minimal LJMP vector forwarding stubs and zero vendor NVRAM writes.
-func AssembleFullFlash(update []byte) ([]byte, error) {
+func assembleFullFlash(update []byte) ([]byte, error) {
 	if err := validateUpdateLayout(update); err != nil {
 		return nil, err
 	}
@@ -256,7 +256,7 @@ func AssembleFullFlash(update []byte) ([]byte, error) {
 	copy(full[FullPayloadBlock1Offset:FullPayloadBlock1Offset+PayloadBlock1Length], b1)
 
 	// Place PayloadBlock2 (Bank 3 0x4000..0x4FFF) at 0x01C000.
-	b2 := update[UpdatePayloadBlock2Offset : UpdatePayloadBlock2Offset+PayloadBlock2Length]
+	b2 := update[updatePayloadBlock2Offset : updatePayloadBlock2Offset+PayloadBlock2Length]
 	copy(full[FullPayloadBlock2Offset:FullPayloadBlock2Offset+PayloadBlock2Length], b2)
 
 	// Place PayloadBlock3 (RuntimeHeader + Banked Code) at 0x01D000.

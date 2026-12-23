@@ -190,7 +190,7 @@ func TestDynamicClockFractionalAccumulator(t *testing.T) {
 		Flash:   fc,
 		Banker:  banker,
 		UART:    soc.NewUARTConsole(nil),
-		Ports:   soc.NewPortMux(4, 3),
+		ports:   soc.NewPortMux(4, 3),
 		Fabric:  fake,
 		secRate: fake.CyclesPerSecond(),
 	}
@@ -870,11 +870,11 @@ func TestPcapEmulatedTimeDynamicClockAndSoftReset(t *testing.T) {
 		Flash:   fc,
 		Banker:  banker,
 		UART:    soc.NewUARTConsole(nil),
-		Ports:   soc.NewPortMux(4, 3),
+		ports:   soc.NewPortMux(4, 3),
 		Fabric:  fake,
 		secRate: fake.CyclesPerSecond(),
 	}
-	m.Ports.SetPcapClock(m.emulatedMicrosLocked)
+	m.ports.SetPcapClock(m.emulatedMicrosLocked)
 
 	var pcapBuf bytes.Buffer
 	b := board.Profile{Name: "test", FrontToChip: []uint8{0, 1, 2}}

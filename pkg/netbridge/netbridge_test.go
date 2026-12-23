@@ -92,7 +92,7 @@ func testWebUIOnDump(t *testing.T, dumpPath string) {
 	wg.Wait()
 
 	// Directly over gVisor: the proxy's fixed 10s deadline is too short for the large table under -race.
-	checkMacFwdTable(t, newWebClient(t, bridge, soc.Info.IP.String()), bridge.HostMAC())
+	checkMacFwdTable(t, newWebClient(t, bridge, soc.Info.IP.String()), bridge.hostMAC[:])
 	if strings.Contains(serialLog.String(), "Error in getting pvid") {
 		t.Fatalf("switch logged PVID error during HTTP traffic:\n%s", serialLog.String())
 	}
@@ -113,7 +113,7 @@ func TestSirivisionWebUI(t *testing.T) {
 		}
 	}
 	// Directly over gVisor: avoids the proxy's transfer deadline on slower runners or under -race.
-	checkMacFwdTable(t, dialWebClient(t, bridge, bridge.SwitchIP().String()), bridge.HostMAC())
+	checkMacFwdTable(t, dialWebClient(t, bridge, bridge.SwitchIP().String()), bridge.hostMAC[:])
 }
 
 func TestTransceiverPageShowsAttachedSFPModule(t *testing.T) {
@@ -153,7 +153,7 @@ func TestHasivoPoEWebUI(t *testing.T) {
 			t.Fatalf("unexpected %s response (want %q):\n%s", tc.endpoint, tc.want, body)
 		}
 	}
-	checkMacFwdTable(t, w, bridge.HostMAC())
+	checkMacFwdTable(t, w, bridge.hostMAC[:])
 }
 
 func TestIPCGIChangeAndDHCP(t *testing.T) {
@@ -256,11 +256,11 @@ func TestTwoSwitchesDualWebUISameImage(t *testing.T) {
 	}
 	t.Cleanup(bridgeB.Close)
 
-	if bridgeA.HostMAC().String() == bridgeB.HostMAC().String() {
-		t.Fatalf("both bridges chose same host MAC %s", bridgeA.HostMAC())
+	if bridgeA.hostMAC == bridgeB.hostMAC {
+		t.Fatalf("both bridges chose same host MAC %x", bridgeA.hostMAC)
 	}
-	if bridgeA.HostOctet() == bridgeB.HostOctet() {
-		t.Fatalf("both bridges chose same host octet %d", bridgeA.HostOctet())
+	if bridgeA.hostOctet == bridgeB.hostOctet {
+		t.Fatalf("both bridges chose same host octet %d", bridgeA.hostOctet)
 	}
 
 	// Cable front port 2 on Switch A directly to front port 2 on Switch B while both share 10.10.1.34.
@@ -398,7 +398,7 @@ func TestRebootCGIRecoversCleanly(t *testing.T) {
 	if resyncs != 0 {
 		t.Fatalf("NIC TXResyncs = %d across reboot, want 0", resyncs)
 	}
-	checkMacFwdTable(t, newWebClient(t, bridge, bridge.SwitchIP().String()), bridge.HostMAC())
+	checkMacFwdTable(t, newWebClient(t, bridge, bridge.SwitchIP().String()), bridge.hostMAC[:])
 }
 
 func TestWebUIFirmwareUpgrade(t *testing.T) {

@@ -12,12 +12,12 @@ import (
 
 const (
 	ConfigMACOffset     = 0x1fc000
-	ConfigWebDumbOffset = 0x1fc026
-	ConfigHSPSEOffset   = 0x1fc028 // 9-byte Hasivo factory PSE config: 1B valid + 4B bt_no + 4B power_bank (W)
+	configWebDumbOffset = 0x1fc026
+	configHSPSEOffset   = 0x1fc028 // 9-byte Hasivo factory PSE config: 1B valid + 4B bt_no + 4B power_bank (W)
 	ConfigUserOffset    = 0x1fe000
-	ConfigUserIPOffset  = 0x1fe005 // User config IPv4 address offset (after 4-byte ConfigMagic + 1-byte DHCP flag)
+	ConfigUserIPOffset  = 0x1fe005 // User config IPv4 address offset (after 4-byte configMagic + 1-byte DHCP flag)
 
-	ConfigMagic uint32 = 0x23792379 // sys_config struct magic
+	configMagic uint32 = 0x23792379 // sys_config struct magic
 )
 
 // ImageKind classifies a switch firmware image.
@@ -134,16 +134,16 @@ func Inspect(data []byte, path string) (ImageInfo, error) {
 	info.Profile = prof.ID()
 
 	if info.Header != nil {
-		payloadSum, err := CalcPayloadSum(data, container, info.Header.Length)
+		payloadSum, err := calcPayloadSum(data, container, info.Header.Length)
 		if err != nil {
 			return info, err
 		}
 		info.ComputedPayloadSum = payloadSum
 		hCopy := *info.Header
 		hCopy.PayloadSum = payloadSum
-		info.ComputedHeaderSum = hCopy.CalcHeaderSum()
+		info.ComputedHeaderSum = hCopy.calcHeaderSum()
 		info.ChecksumValid = (info.Header.PayloadSum == info.ComputedPayloadSum) &&
-			(info.Header.HeaderSum == info.Header.CalcHeaderSum())
+			(info.Header.HeaderSum == info.Header.calcHeaderSum())
 	}
 
 	prof.PopulateInfo(data, &info)
@@ -183,12 +183,12 @@ func isValidUnicastMAC(mac []byte) bool {
 // UpdateChecksum recalculates and updates the RuntimeHeader checksums on a cloned byte slice.
 // It never mutates the input slice in place.
 func sealRuntimeHeader(data []byte, container ContainerKind, hdr RuntimeHeader) (RuntimeHeader, [HeaderLength]byte, error) {
-	payloadSum, err := CalcPayloadSum(data, container, hdr.Length)
+	payloadSum, err := calcPayloadSum(data, container, hdr.Length)
 	if err != nil {
 		return RuntimeHeader{}, [HeaderLength]byte{}, err
 	}
 	hdr.PayloadSum = payloadSum
-	hdr.HeaderSum = hdr.CalcHeaderSum()
+	hdr.HeaderSum = hdr.calcHeaderSum()
 	return hdr, hdr.Encode(), nil
 }
 
@@ -225,7 +225,7 @@ func ExpandUpdateToFull(update []byte) ([]byte, ImageInfo, error) {
 		return nil, info, errors.New("image is not a standalone update image")
 	}
 
-	full, err := AssembleFullFlash(update)
+	full, err := assembleFullFlash(update)
 	if err != nil {
 		return nil, info, err
 	}

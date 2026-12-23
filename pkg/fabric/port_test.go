@@ -146,21 +146,18 @@ func TestResolveCopperLinkAutoNegotiation(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			anar   uint16
-			peer   PeerPause
 			wantTX bool
 			wantRX bool
 		}{
-			{"Pause/Auto", ANARPause, PeerPauseAuto, true, true},
-			{"Pause+AsymPause/Auto", ANARPause | ANARAsymPause, PeerPauseAuto, true, true},
-			{"AsymPause/Auto", ANARAsymPause, PeerPauseAuto, true, false},
-			{"Pause+AsymPause/Asym", ANARPause | ANARAsymPause, PeerPauseAsym, false, true},
-			{"Pause/None", ANARPause | ANARAsymPause, PeerPauseNone, false, false},
+			{"Pause", ANARPause, true, true},
+			{"Pause+AsymPause", ANARPause | ANARAsymPause, true, true},
+			{"AsymPause", ANARAsymPause, true, false},
+			{"None", 0, false, false},
 		} {
 			res := ResolveCopperLink(CopperConfig{
 				ANAR:         tc.anar,
 				MaxSpeed:     soc.Speed2500M,
 				DefaultSpeed: soc.Speed2500M,
-				PeerPause:    tc.peer,
 			})
 			if !res.LinkOK || res.TXPause != tc.wantTX || res.RXPause != tc.wantRX {
 				t.Fatalf("empty adv %s = %+v, want TX=%v RX=%v", tc.name, res, tc.wantTX, tc.wantRX)
@@ -172,26 +169,19 @@ func TestResolveCopperLinkAutoNegotiation(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
 			anar     uint16
-			peer     PeerPause
 			wantFull bool
 			wantTX   bool
 			wantRX   bool
 		}{
-			{"Sym/Auto", ANAR100Full | ANARPause, PeerPauseAuto, true, true, true},
-			{"Sym+Asym/Auto", ANAR100Full | ANARPause | ANARAsymPause, PeerPauseAuto, true, true, true},
-			{"Asym/Auto", ANAR100Full | ANARAsymPause, PeerPauseAuto, true, true, false},
-			{"Sym/Sym", ANAR100Full | ANARPause, PeerPauseSym, true, true, true},
-			{"Asym/Sym", ANAR100Full | ANARAsymPause, PeerPauseSym, true, false, false},
-			{"Sym/Asym", ANAR100Full | ANARPause, PeerPauseAsym, true, false, false},
-			{"Sym+Asym/Asym", ANAR100Full | ANARPause | ANARAsymPause, PeerPauseAsym, true, false, true},
-			{"Asym/Asym", ANAR100Full | ANARAsymPause, PeerPauseAsym, true, false, false},
-			{"Sym+Asym/None", ANAR100Full | ANARPause | ANARAsymPause, PeerPauseNone, true, false, false},
-			{"HalfDuplex/Auto", ANAR100Half | ANARPause | ANARAsymPause, PeerPauseAuto, false, false, false},
+			{"Sym", ANAR100Full | ANARPause, true, true, true},
+			{"Sym+Asym", ANAR100Full | ANARPause | ANARAsymPause, true, true, true},
+			{"Asym", ANAR100Full | ANARAsymPause, true, true, false},
+			{"None", ANAR100Full, true, false, false},
+			{"HalfDuplex", ANAR100Half | ANARPause | ANARAsymPause, false, false, false},
 		} {
 			res := ResolveCopperLink(CopperConfig{
-				ANAR:      tc.anar,
-				MaxSpeed:  soc.Speed1000M,
-				PeerPause: tc.peer,
+				ANAR:     tc.anar,
+				MaxSpeed: soc.Speed1000M,
 			})
 			if !res.LinkOK || res.FullDuplex != tc.wantFull || res.TXPause != tc.wantTX || res.RXPause != tc.wantRX {
 				t.Fatalf("%s = %+v, want Full=%v TX=%v RX=%v", tc.name, res, tc.wantFull, tc.wantTX, tc.wantRX)

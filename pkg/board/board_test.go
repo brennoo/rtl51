@@ -83,17 +83,4 @@ func TestDefaultForChipAndCloneIsolation(t *testing.T) {
 	if HRUI8GT1SFP.FrontToChip[0] == 99 {
 		t.Fatal("Clone shared backing FrontToChip slice")
 	}
-
-	profiles := slices.Collect(AllProfiles())
-	if len(profiles) != 6 {
-		t.Fatalf("len(AllProfiles) = %d, want 6", len(profiles))
-	}
-	profiles[0].FrontToChip[0] = 77
-	if HRUI8GT1SFP.FrontToChip[0] == 77 {
-		t.Fatal("AllProfiles exposed mutable HRUI8GT1SFP backing slice")
-	}
-	again := slices.Collect(AllProfiles())
-	if again[0].FrontToChip[0] == 77 {
-		t.Fatal("mutating AllProfiles result affected subsequent AllProfiles call")
-	}
 }

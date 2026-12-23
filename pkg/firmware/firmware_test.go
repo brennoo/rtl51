@@ -51,8 +51,8 @@ func makeSyntheticUpdate(t testing.TB, opts syntheticUpdateOpts) []byte {
 	if len(raw) >= UpdatePayloadBlock1Offset+PayloadBlock1Length {
 		fillOrFF(raw[UpdatePayloadBlock1Offset:UpdatePayloadBlock1Offset+PayloadBlock1Length], opts.b1Fill)
 	}
-	if len(raw) >= UpdatePayloadBlock2Offset+PayloadBlock2Length {
-		fillOrFF(raw[UpdatePayloadBlock2Offset:UpdatePayloadBlock2Offset+PayloadBlock2Length], opts.b2Fill)
+	if len(raw) >= updatePayloadBlock2Offset+PayloadBlock2Length {
+		fillOrFF(raw[updatePayloadBlock2Offset:updatePayloadBlock2Offset+PayloadBlock2Length], opts.b2Fill)
 	}
 	if len(raw) > UpdatePayloadBlock3Offset+HeaderLength {
 		fillOrFF(raw[UpdatePayloadBlock3Offset+HeaderLength:], opts.b3Fill)
@@ -83,7 +83,7 @@ func makeSyntheticUpdate(t testing.TB, opts syntheticUpdateOpts) []byte {
 func TestGenerateOTPVectors(t *testing.T) {
 	// Test vector 1: encuid.py default UID "10093f30"
 	// echo -n "10093f3010093f30" | openssl enc -nopad -aes-128-ecb -K $(printf '59494F4754fff00\0' | xxd -p) | xxd -l 8 -p
-	otpV1, err := GenerateOTP(OTPAlgoV1_1, DefaultUIDV1)
+	otpV1, err := GenerateOTP(OTPAlgoV1_1, defaultUIDV1)
 	if err != nil {
 		t.Fatalf("GenerateOTP(OTPAlgoV1_1) failed: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestGenerateOTPVectors(t *testing.T) {
 
 	// Test vector 2: encuid2 E6632C25A344B330 from SWTG118AS/README.md line 371:
 	// > 8b6b188f4c89279608de84cc514a4cff2caab8223dac2ecbada0909e4698626e
-	otpV2, err := GenerateOTP(OTPAlgoV2_1, DefaultUIDV2)
+	otpV2, err := GenerateOTP(OTPAlgoV2_1, defaultUIDV2)
 	if err != nil {
 		t.Fatalf("GenerateOTP(OTPAlgoV2_1) failed: %v", err)
 	}
@@ -108,8 +108,8 @@ func TestGenerateOTPVectors(t *testing.T) {
 		t.Errorf("OTPAlgoV2_1 mismatch:\ngot:  %s\nwant: %s", gotV2Hex, wantV2Hex)
 	}
 
-	// Test vector 3: encuid2 -a 2 (OTPAlgoV2_2: key=$Fl0R0kmKh1*Jkme, shr=0) on DefaultUIDV2.
-	otpV22, err := GenerateOTP(OTPAlgoV2_2, DefaultUIDV2)
+	// Test vector 3: encuid2 -a 2 (OTPAlgoV2_2: key=$Fl0R0kmKh1*Jkme, shr=0) on defaultUIDV2.
+	otpV22, err := GenerateOTP(OTPAlgoV2_2, defaultUIDV2)
 	if err != nil {
 		t.Fatalf("GenerateOTP(OTPAlgoV2_2) failed: %v", err)
 	}
@@ -383,10 +383,10 @@ func TestDetectOTPAlgoV2Variants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProvisionFlash: %v", err)
 	}
-	if flashImg.UID != DefaultUIDV2 {
-		t.Fatalf("ProvisionFlash UID = %x, want %x", flashImg.UID, DefaultUIDV2)
+	if flashImg.UID != defaultUIDV2 {
+		t.Fatalf("ProvisionFlash UID = %x, want %x", flashImg.UID, defaultUIDV2)
 	}
-	wantRawOTP, err := GenerateOTP(OTPAlgoV2_2, DefaultUIDV2)
+	wantRawOTP, err := GenerateOTP(OTPAlgoV2_2, defaultUIDV2)
 	if err != nil {
 		t.Fatalf("GenerateOTP(OTPAlgoV2_2): %v", err)
 	}
@@ -762,8 +762,8 @@ func TestExpandUpdateToFullBounds(t *testing.T) {
 			t.Fatalf("MAC region = %x, want %x", full[ConfigMACOffset:ConfigMACOffset+6], wantMAC)
 		}
 		wantPSE := []byte{0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x64}
-		if !bytes.Equal(full[ConfigHSPSEOffset:ConfigHSPSEOffset+len(wantPSE)], wantPSE) {
-			t.Fatalf("Hasivo PSE config = %x, want %x", full[ConfigHSPSEOffset:ConfigHSPSEOffset+len(wantPSE)], wantPSE)
+		if !bytes.Equal(full[configHSPSEOffset:configHSPSEOffset+len(wantPSE)], wantPSE) {
+			t.Fatalf("Hasivo PSE config = %x, want %x", full[configHSPSEOffset:configHSPSEOffset+len(wantPSE)], wantPSE)
 		}
 	})
 
@@ -876,10 +876,10 @@ func TestInspectRTLPlaygroundMachineAndConfig(t *testing.T) {
 		copy(img[0x100:], []byte("A minimal prompt to explore the RTL8372"))
 		writeMachine(img, 0x2000, boardName, is8373, logToPhys)
 		if cfg != "" {
-			copy(img[RTLPlaygroundConfigOffset:], cfg+"\x00")
+			copy(img[rtlPlaygroundConfigOffset:], cfg+"\x00")
 		}
 		if defaultCfg != "" {
-			copy(img[RTLPlaygroundDefaultConfigOffset:], defaultCfg+"\x00")
+			copy(img[rtlPlaygroundDefaultConfigOffset:], defaultCfg+"\x00")
 		}
 		return img
 	}

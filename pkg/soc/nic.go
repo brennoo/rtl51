@@ -252,7 +252,7 @@ func (n *NICCore) writeTXDMA(ringOff int, xdata []byte, addr uint16, count int, 
 			off -= baseBytes
 		}
 		var newHead uint16
-		newHead, resync = WriteTXRingDMA(n.txRing, n.txSlot, n.txHead, off, xdata, addr, count)
+		newHead, resync = writeTXRingDMA(n.txRing, n.txSlot, n.txHead, off, xdata, addr, count)
 		if resync {
 			n.txResyncs++
 		} else {
@@ -341,7 +341,7 @@ func (n *NICCore) InjectRXFrameWithReason(ethFrame []byte, srcPort, reason byte)
 		n.mu.Lock()
 		defer n.mu.Unlock()
 
-		ctrl := IsControlFrame(ethFrame)
+		ctrl := isControlFrame(ethFrame)
 		limit := MaxNICRXQueueDepth - NICRXControlHeadroom
 		if ctrl {
 			limit = MaxNICRXQueueDepth
@@ -379,7 +379,7 @@ func (n *NICCore) InjectRXFrameWithReason(ethFrame []byte, srcPort, reason byte)
 			binary.LittleEndian.PutUint16(pkt[n.cfg.DescLenOffset:], uint16(taggedLen))
 		}
 		if insertTag {
-			WriteCPUTaggedFrame(pkt[8:], ethFrame, reason, 0, uint16(srcPort))
+			writeCPUTaggedFrame(pkt[8:], ethFrame, reason, 0, uint16(srcPort))
 		} else {
 			copy(pkt[8:], ethFrame)
 		}
@@ -387,7 +387,7 @@ func (n *NICCore) InjectRXFrameWithReason(ethFrame []byte, srcPort, reason byte)
 		if ctrl && len(n.rxQueue) > 1 {
 			// Deliver link-local control frames ahead of queued data floods without disturbing rxQueue[0] in rxRing.
 			pos := 1
-			for pos < len(n.rxQueue) && IsControlFrame(n.rxQueue[pos][8:]) {
+			for pos < len(n.rxQueue) && isControlFrame(n.rxQueue[pos][8:]) {
 				pos++
 			}
 			n.rxQueue = slices.Insert(n.rxQueue, pos, pkt)
@@ -629,13 +629,13 @@ func (n *NICCore) extractTXFrameLocked() (NICTXFrame, bool) {
 	}
 	eth, tag, hasTag := raw, CPUTag{}, false
 	if parseTag {
-		eth, tag, hasTag = ParseCPUTag(raw)
+		eth, tag, hasTag = parseCPUTag(raw)
 	}
 	if offloadFlags&TXOffloadIPv4 != 0 {
-		ComputeIPv4Checksum(eth)
+		computeIPv4Checksum(eth)
 	}
 	if offloadFlags&TXOffloadL4 != 0 {
-		ComputeL4Checksum(eth)
+		computeL4Checksum(eth)
 	}
 	return NICTXFrame{Eth: eth, Tag: tag, HasTag: hasTag}, true
 }
@@ -660,10 +660,10 @@ func copyToRing(ring, src []byte, ringOff int) {
 	}
 }
 
-// WriteTXRingDMA copies count bytes from xdata[addr:] into an 8-byte-slot circular TX ring
+// writeTXRingDMA copies count bytes from xdata[addr:] into an 8-byte-slot circular TX ring
 // at ringOff and returns the updated producer slot head. If the write starts more than half a
 // ring ahead of txSlot beyond pending slots, it returns resync=true instead of advancing txHead.
-func WriteTXRingDMA(ring []byte, txSlot, txHead uint16, ringOff int, xdata []byte, addr uint16, count int) (newHead uint16, resync bool) {
+func writeTXRingDMA(ring []byte, txSlot, txHead uint16, ringOff int, xdata []byte, addr uint16, count int) (newHead uint16, resync bool) {
 	ringLen := len(ring)
 	slots := uint16(ringLen / 8)
 	if count <= 0 || slots == 0 {

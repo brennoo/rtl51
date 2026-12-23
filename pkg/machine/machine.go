@@ -22,15 +22,15 @@ var _ soc.SoC = (*Machine)(nil)
 type Machine struct {
 	CPU          *mcs51.CPU
 	Info         firmware.ImageInfo
-	Board        board.Profile
+	board        board.Profile
 	Flash        *soc.FlashController
 	FlashPatches []firmware.FlashPatch
 	Banker       *soc.CodeBanker
 	UART         *soc.UARTConsole
-	Ports        *soc.PortMux
+	ports        *soc.PortMux
 	Fabric       fabric.Fabric
-	Tracer       *soc.Tracer
-	Unsupported  *soc.UnsupportedTracker
+	tracer       *soc.Tracer
+	unsupported  *soc.UnsupportedTracker
 
 	// stateMu serializes StepBatch, softReset, port/board mutations, and fabric inspection.
 	stateMu           sync.Mutex
@@ -101,8 +101,8 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 		FlashPatches:      flashImg.Patches,
 		Banker:            banker,
 		UART:              uart,
-		Tracer:            opts.Tracer,
-		Unsupported:       opts.Unsupported,
+		tracer:            opts.Tracer,
+		unsupported:       opts.Unsupported,
 		strictUnsupported: opts.StrictUnsupported && opts.Unsupported != nil,
 	}
 
@@ -129,9 +129,9 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 	}
 
 	m.Fabric = fab
-	m.Board = prof
-	m.Ports = soc.NewPortMux(topo.NumChipPorts, topo.CPUPort)
-	m.Ports.SetPcapClock(m.emulatedMicrosLocked)
+	m.board = prof
+	m.ports = soc.NewPortMux(topo.NumChipPorts, topo.CPUPort)
+	m.ports.SetPcapClock(m.emulatedMicrosLocked)
 	m.secRate = fab.CyclesPerSecond()
 
 	banker.AttachCPU(cpu)
@@ -153,7 +153,7 @@ func (m *Machine) softReset() {
 	var prePC uint16
 	var preBank byte
 	var preCycle uint64
-	traceReset := m.Tracer.Enabled(soc.TraceReset)
+	traceReset := m.tracer.Enabled(soc.TraceReset)
 	if traceReset {
 		preCycle = m.CPU.Cycles
 		prePC = m.CPU.PC
@@ -164,7 +164,7 @@ func (m *Machine) softReset() {
 	m.Banker.Reset()
 	m.Flash.Reset()
 	m.Fabric.Reset()
-	m.Ports.Reset()
+	m.ports.Reset()
 	clear(m.CPU.IRAM[:])
 	clear(m.CPU.XDATA[:])
 	m.CPU.Reset()
@@ -176,7 +176,7 @@ func (m *Machine) softReset() {
 	m.rescaleEmulatedTimeRemLocked(oldRate, m.secRate)
 	n := m.resetCount.Add(1)
 	if traceReset {
-		m.Tracer.Emit(soc.TraceReset, soc.TraceEvent{
+		m.tracer.Emit(soc.TraceReset, soc.TraceEvent{
 			Cycle:  preCycle,
 			PC:     prePC,
 			Bank:   preBank,
@@ -190,8 +190,8 @@ func (m *Machine) softReset() {
 
 func (m *Machine) cpuHalt() {
 	m.CPU.Halt()
-	if m.Tracer.Enabled(soc.TraceReset) {
-		m.Tracer.EmitCPU(soc.TraceReset, m.CPU, soc.TraceEvent{
+	if m.tracer.Enabled(soc.TraceReset) {
+		m.tracer.EmitCPU(soc.TraceReset, m.CPU, soc.TraceEvent{
 			Op:     "cpu-halt",
 			Target: string(m.Fabric.Topology().Family),
 			Detail: "reg=0x0024",
@@ -203,7 +203,7 @@ func (m *Machine) strictUnsupportedHit() bool {
 	if !m.strictUnsupported {
 		return false
 	}
-	_, hit := m.Unsupported.First()
+	_, hit := m.unsupported.First()
 	return hit
 }
 
@@ -346,31 +346,31 @@ func (m *Machine) SendSerial(data []byte) {
 func (m *Machine) InputPending() bool {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
-	return m.Ports.IngressPending() || m.UART.Pending()
+	return m.ports.IngressPending() || m.UART.Pending()
 }
 
 // BoardProfile returns a cloned copy of the machine's current front-to-chip board mapping.
 func (m *Machine) BoardProfile() board.Profile {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
-	return m.Board.Clone()
+	return m.board.Clone()
 }
 
 // NumChipPorts returns the total number of chip ports including the CPU port.
 func (m *Machine) NumChipPorts() uint8 {
-	return m.Ports.NumChipPorts()
+	return m.ports.NumChipPorts()
 }
 
 // CPUPort returns the switchcore chip port wired to the DW8051 NIC.
 func (m *Machine) CPUPort() uint8 {
-	return m.Ports.CPUPort()
+	return m.ports.CPUPort()
 }
 
 // Attach registers an external endpoint on chip port p and brings its link up when valid.
 func (m *Machine) Attach(port uint8) *soc.Attachment {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
-	att := m.Ports.Attach(port)
+	att := m.ports.Attach(port)
 	m.Fabric.SetPortAttached(port, true)
 	return att
 }
@@ -379,7 +379,7 @@ func (m *Machine) Attach(port uint8) *soc.Attachment {
 func (m *Machine) Detach(port uint8) {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
-	m.Ports.Detach(port)
+	m.ports.Detach(port)
 	m.Fabric.SetPortAttached(port, false)
 }
 
@@ -411,72 +411,72 @@ func (m *Machine) SwitchMAC() [6]byte {
 
 // CPUMAC returns the source MAC of the most recent ARP or IPv4 frame transmitted by the CPU.
 func (m *Machine) CPUMAC() ([6]byte, bool) {
-	return m.Ports.CPUMAC()
+	return m.ports.CPUMAC()
 }
 
 // SetPcap attaches or detaches a pcapng capture sink across all chip ports.
 func (m *Machine) SetPcap(p *soc.PcapSink) {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
-	m.Ports.SetPcap(p)
+	m.ports.SetPcap(p)
 }
 
 // IngressDrops returns the number of ingress frames dropped on port due to a full queue.
 func (m *Machine) IngressDrops(port uint8) uint64 {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
-	return m.Ports.IngressDrops(port)
+	return m.ports.IngressDrops(port)
 }
 
 // EgressDrops returns the number of frames dropped leaving port because its attachment RX was full.
 func (m *Machine) EgressDrops(port uint8) uint64 {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
-	return m.Ports.EgressDrops(port)
+	return m.ports.EgressDrops(port)
 }
 
 // IngressQueueLen returns the number of frames waiting on port for the next StepBatch.
 func (m *Machine) IngressQueueLen(port uint8) int {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
-	return m.Ports.IngressQueueLen(port)
+	return m.ports.IngressQueueLen(port)
 }
 
 // IngressFrame queues frame as arriving on front chip port p for the next StepBatch.
 func (m *Machine) IngressFrame(port uint8, frame []byte) {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
-	if _, dropped := m.Ports.EnqueueIngress(port, frame); dropped && m.Fabric.IngressActive(port) {
+	if _, dropped := m.ports.EnqueueIngress(port, frame); dropped && m.Fabric.IngressActive(port) {
 		m.Fabric.CountRXDrop(port)
 	}
 }
 
 func (m *Machine) drainIngressLocked() {
-	m.Ports.DrainIngress(func(port uint8, frame []byte) {
+	m.ports.DrainIngress(func(port uint8, frame []byte) {
 		m.routeEgressLocked(m.Fabric.Ingress(port, frame))
 	})
 }
 
 func (m *Machine) handleCPUTX(eth []byte, tag soc.CPUTag, hasTag bool) {
-	if mac, ok := m.Ports.ObserveCPUTX(eth, tag, hasTag); ok {
+	if mac, ok := m.ports.ObserveCPUTX(eth, tag, hasTag); ok {
 		m.Fabric.SetSwitchMAC(mac)
 	}
 	m.routeEgressLocked(m.Fabric.CPUTX(eth, tag, hasTag))
 }
 
 func (m *Machine) routeEgressLocked(out []soc.Egress) {
-	cpuPort := m.Ports.CPUPort()
+	cpuPort := m.ports.CPUPort()
 	for _, e := range out {
 		if e.Port == cpuPort {
 			if m.Fabric.InjectCPURX(e.Frame, e.SrcPort, e.Reason) {
-				m.Ports.RecordCPURXWithReason(e.Frame, e.SrcPort, e.Reason, m.Fabric.CPURXTagged(e.Reason))
+				m.ports.RecordCPURXWithReason(e.Frame, e.SrcPort, e.Reason, m.Fabric.CPURXTagged(e.Reason))
 				m.Fabric.CountTX(cpuPort, e.Frame)
 			} else {
 				m.Fabric.CountTXDrop(cpuPort)
 			}
 			continue
 		}
-		if sent, dropped := m.Ports.DeliverPort(e.Port, e.Frame); sent {
+		if sent, dropped := m.ports.DeliverPort(e.Port, e.Frame); sent {
 			m.Fabric.CountTX(e.Port, e.Frame)
 		} else if dropped {
 			m.Fabric.CountTXDrop(e.Port)

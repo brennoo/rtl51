@@ -13,9 +13,9 @@ import (
 
 func TestAssembleFullFlashPureNoVendorNVRAM(t *testing.T) {
 	update := makeSyntheticUpdate(t, syntheticUpdateOpts{b1Fill: new(byte(0x11)), b2Fill: new(byte(0x22)), b3Fill: new(byte(0x33))})
-	full, err := AssembleFullFlash(update)
+	full, err := assembleFullFlash(update)
 	if err != nil {
-		t.Fatalf("AssembleFullFlash: %v", err)
+		t.Fatalf("assembleFullFlash: %v", err)
 	}
 	if len(full) != 0x200000 {
 		t.Fatalf("len(full) = 0x%X, want 0x200000", len(full))
@@ -42,18 +42,18 @@ func TestAssembleFullFlashPureNoVendorNVRAM(t *testing.T) {
 	}
 	if !bytes.Equal(full[FullPayloadBlock1Offset:FullPayloadBlock1Offset+PayloadBlock1Length],
 		update[UpdatePayloadBlock1Offset:UpdatePayloadBlock1Offset+PayloadBlock1Length]) {
-		t.Fatal("PayloadBlock1 mismatch in AssembleFullFlash output")
+		t.Fatal("PayloadBlock1 mismatch in assembleFullFlash output")
 	}
 	if !bytes.Equal(full[FullPayloadBlock2Offset:FullPayloadBlock2Offset+PayloadBlock2Length],
-		update[UpdatePayloadBlock2Offset:UpdatePayloadBlock2Offset+PayloadBlock2Length]) {
-		t.Fatal("PayloadBlock2 mismatch in AssembleFullFlash output")
+		update[updatePayloadBlock2Offset:updatePayloadBlock2Offset+PayloadBlock2Length]) {
+		t.Fatal("PayloadBlock2 mismatch in assembleFullFlash output")
 	}
 	b3 := update[UpdatePayloadBlock3Offset:]
 	if !bytes.Equal(full[FullPayloadBlock3Offset:FullPayloadBlock3Offset+len(b3)], b3) {
-		t.Fatal("PayloadBlock3 mismatch in AssembleFullFlash output")
+		t.Fatal("PayloadBlock3 mismatch in assembleFullFlash output")
 	}
 	if slices.ContainsFunc(full[ConfigMACOffset:], func(b byte) bool { return b != 0xFF }) {
-		t.Fatal("AssembleFullFlash wrote into NVRAM config region (>= 0x1FC000), want pure 0xFF")
+		t.Fatal("assembleFullFlash wrote into NVRAM config region (>= 0x1FC000), want pure 0xFF")
 	}
 }
 
@@ -113,15 +113,15 @@ func TestDecodeVsParseRuntimeHeader(t *testing.T) {
 				Reserved:   tc.reserved,
 			}.Encode()
 
-			got, ok := DecodeRuntimeHeader(enc[:])
+			got, ok := decodeRuntimeHeader(enc[:])
 			if !ok {
-				t.Fatal("DecodeRuntimeHeader returned ok=false")
+				t.Fatal("decodeRuntimeHeader returned ok=false")
 			}
 			if got.Magic != tc.magic || got.Reserved != tc.reserved || got.Length != 0x10F340 {
-				t.Fatalf("DecodeRuntimeHeader = %+v, want magic=0x%08X reserved=0x%08X", got, tc.magic, tc.reserved)
+				t.Fatalf("decodeRuntimeHeader = %+v, want magic=0x%08X reserved=0x%08X", got, tc.magic, tc.reserved)
 			}
-			if _, err := ParseRuntimeHeader(enc[:]); err == nil {
-				t.Fatalf("ParseRuntimeHeader accepted unregistered header 0x%08X/0x%08X", tc.magic, tc.reserved)
+			if _, err := parseRuntimeHeader(enc[:]); err == nil {
+				t.Fatalf("parseRuntimeHeader accepted unregistered header 0x%08X/0x%08X", tc.magic, tc.reserved)
 			}
 		})
 	}
@@ -163,9 +163,9 @@ func TestProfileOrderIndependenceAndAmbiguity(t *testing.T) {
 	unmanagedImg := bytes.Repeat([]byte{0xFF}, 0x80000)
 	unmanagedImg[0], unmanagedImg[1] = 0x00, 0x40
 	oemUpdate := makeSyntheticUpdate(t, syntheticUpdateOpts{b1Fill: new(byte(0x11)), b2Fill: new(byte(0x22)), b3Fill: new(byte(0x33))})
-	oemHdr, ok := DecodeRuntimeHeader(oemUpdate[:HeaderLength])
+	oemHdr, ok := decodeRuntimeHeader(oemUpdate[:HeaderLength])
 	if !ok {
-		t.Fatal("DecodeRuntimeHeader failed on synthetic OEM update")
+		t.Fatal("decodeRuntimeHeader failed on synthetic OEM update")
 	}
 
 	// Reversing specificProfiles and placing fallback explicitly must preserve identical classification.
@@ -204,14 +204,14 @@ func TestProvisionFlash(t *testing.T) {
 		hexOTP    bool
 		wantAlias bool
 	}{
-		{name: "unmanaged", info: ImageInfo{Profile: ProfileUnmanaged}, wantUID: DefaultUIDV1},
-		{name: "unmanaged_with_otp", info: ImageInfo{Profile: ProfileUnmanaged, OTPAlgo: OTPAlgoV2_1}, wantUID: DefaultUIDV2, algo: OTPAlgoV2_1, hexOTP: true, wantAlias: true},
-		{name: "rtlplayground", info: ImageInfo{Profile: ProfileRTLPlayground}, wantUID: DefaultUIDV1},
-		{name: "rtlplayground_with_otp", info: ImageInfo{Profile: ProfileRTLPlayground, OTPAlgo: OTPAlgoV1_1}, wantUID: DefaultUIDV1, algo: OTPAlgoV1_1, wantAlias: true},
-		{name: "oem_no_otp", info: ImageInfo{Profile: ProfileRealtekOEM}, wantUID: DefaultUIDV1, wantAlias: true},
-		{name: "oem_v1_2", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV1_2}, wantUID: DefaultUIDV1, algo: OTPAlgoV1_2, wantAlias: true},
-		{name: "oem_v2_1", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV2_1}, wantUID: DefaultUIDV2, algo: OTPAlgoV2_1, hexOTP: true, wantAlias: true},
-		{name: "oem_v2_2", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV2_2}, wantUID: DefaultUIDV2, algo: OTPAlgoV2_2, hexOTP: true, wantAlias: true},
+		{name: "unmanaged", info: ImageInfo{Profile: ProfileUnmanaged}, wantUID: defaultUIDV1},
+		{name: "unmanaged_with_otp", info: ImageInfo{Profile: ProfileUnmanaged, OTPAlgo: OTPAlgoV2_1}, wantUID: defaultUIDV2, algo: OTPAlgoV2_1, hexOTP: true, wantAlias: true},
+		{name: "rtlplayground", info: ImageInfo{Profile: ProfileRTLPlayground}, wantUID: defaultUIDV1},
+		{name: "rtlplayground_with_otp", info: ImageInfo{Profile: ProfileRTLPlayground, OTPAlgo: OTPAlgoV1_1}, wantUID: defaultUIDV1, algo: OTPAlgoV1_1, wantAlias: true},
+		{name: "oem_no_otp", info: ImageInfo{Profile: ProfileRealtekOEM}, wantUID: defaultUIDV1, wantAlias: true},
+		{name: "oem_v1_2", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV1_2}, wantUID: defaultUIDV1, algo: OTPAlgoV1_2, wantAlias: true},
+		{name: "oem_v2_1", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV2_1}, wantUID: defaultUIDV2, algo: OTPAlgoV2_1, hexOTP: true, wantAlias: true},
+		{name: "oem_v2_2", info: ImageInfo{Profile: ProfileRealtekOEM, OTPAlgo: OTPAlgoV2_2}, wantUID: defaultUIDV2, algo: OTPAlgoV2_2, hexOTP: true, wantAlias: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte{0x00, 0x40, 0x80, 0xFE}
@@ -315,7 +315,7 @@ func TestOverrideMACAndReadLiveIP(t *testing.T) {
 
 	// ReadLiveIP reads OEM XDATA/flash and returns false for profiles without LiveIPReader.
 	writeCfg := func(dst []byte, dhcp byte, ip [4]byte) {
-		binary.BigEndian.PutUint32(dst[0:4], ConfigMagic)
+		binary.BigEndian.PutUint32(dst[0:4], configMagic)
 		dst[4] = dhcp
 		copy(dst[5:9], ip[:])
 	}

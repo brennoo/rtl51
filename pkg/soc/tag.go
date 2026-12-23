@@ -51,8 +51,8 @@ type CPUTag struct {
 	Allow    bool   // port word bit 15: look up within PortMask instead of sending to exactly PortMask
 }
 
-// ParseCPUTag splits a CPU TX frame into its Ethernet frame and 0x8899 v4 tag, if it carries one.
-func ParseCPUTag(raw []byte) (eth []byte, tag CPUTag, ok bool) {
+// parseCPUTag splits a CPU TX frame into its Ethernet frame and 0x8899 v4 tag, if it carries one.
+func parseCPUTag(raw []byte) (eth []byte, tag CPUTag, ok bool) {
 	if len(raw) < 22 || binary.BigEndian.Uint16(raw[12:14]) != RTLTagEtherType || raw[14] != RTLTagVersion {
 		return raw, CPUTag{}, false
 	}
@@ -61,17 +61,17 @@ func ParseCPUTag(raw []byte) (eth []byte, tag CPUTag, ok bool) {
 	return append(raw[:12:12], raw[20:]...), tag, true
 }
 
-// IsControlFrame reports whether eth is an IEEE 802.1D/802.1w/802.3ad link-local multicast
+// isControlFrame reports whether eth is an IEEE 802.1D/802.1w/802.3ad link-local multicast
 // control frame (01:80:C2:00:00:xx, e.g. STP BPDUs and LACP).
-func IsControlFrame(eth []byte) bool {
+func isControlFrame(eth []byte) bool {
 	return len(eth) >= 6 &&
 		eth[0] == 0x01 && eth[1] == 0x80 && eth[2] == 0xC2 &&
 		eth[3] == 0x00 && eth[4] == 0x00
 }
 
-// WriteCPUTaggedFrame writes a 0x8899 v4 tagged copy of eth directly into dst
+// writeCPUTaggedFrame writes a 0x8899 v4 tagged copy of eth directly into dst
 // (dst must be at least len(eth)+8 bytes long) and returns the number of bytes written.
-func WriteCPUTaggedFrame(dst, eth []byte, reason byte, flags, portWord uint16) int {
+func writeCPUTaggedFrame(dst, eth []byte, reason byte, flags, portWord uint16) int {
 	if len(eth) < 12 || len(dst) < len(eth)+8 {
 		copy(dst, eth)
 		return len(eth)
@@ -92,7 +92,7 @@ func FormatCPUTaggedFrameWithReason(eth []byte, reason byte, flags, portWord uin
 		return eth
 	}
 	out := make([]byte, len(eth)+8)
-	WriteCPUTaggedFrame(out, eth, reason, flags, portWord)
+	writeCPUTaggedFrame(out, eth, reason, flags, portWord)
 	return out
 }
 
@@ -138,9 +138,9 @@ func ipv4Header(l3 []byte) (ihl int, ok bool) {
 	return ihl, true
 }
 
-// ComputeIPv4Checksum recomputes only the IPv4 header checksum on eth in place,
+// computeIPv4Checksum recomputes only the IPv4 header checksum on eth in place,
 // supporting both untagged and single 802.1Q VLAN-tagged frames.
-func ComputeIPv4Checksum(eth []byte) {
+func computeIPv4Checksum(eth []byte) {
 	etherType, _, _, body, ok := ParseEthernet(eth)
 	if !ok || etherType != 0x0800 {
 		return
@@ -155,9 +155,9 @@ func ComputeIPv4Checksum(eth []byte) {
 	binary.BigEndian.PutUint16(ip[10:12], onesComplementSum(ip[:ihl], 0))
 }
 
-// ComputeL4Checksum recomputes only the TCP/UDP payload checksum on eth in place,
+// computeL4Checksum recomputes only the TCP/UDP payload checksum on eth in place,
 // supporting IPv4 and IPv6 frames (untagged or single 802.1Q VLAN-tagged).
-func ComputeL4Checksum(eth []byte) {
+func computeL4Checksum(eth []byte) {
 	etherType, _, _, body, ok := ParseEthernet(eth)
 	if !ok {
 		return
@@ -221,8 +221,8 @@ func writeL4Checksum(proto byte, l4 []byte, pseudo uint32) {
 // ComputeChecksums recomputes IPv4 header and TCP/UDP payload checksums on eth in place,
 // supporting both untagged and single 802.1Q VLAN-tagged frames.
 func ComputeChecksums(eth []byte) {
-	ComputeIPv4Checksum(eth)
-	ComputeL4Checksum(eth)
+	computeIPv4Checksum(eth)
+	computeL4Checksum(eth)
 }
 
 // ClassifyRXFrame inspects an Ethernet frame and produces RTL8373 RX descriptor status bytes 1 and 2

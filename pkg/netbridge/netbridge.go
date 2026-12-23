@@ -121,16 +121,6 @@ func (b *Bridge) Busy() bool {
 	return b.activeHTTP.Load() > 0
 }
 
-// HostMAC returns the Ethernet MAC address used by this bridge's gVisor management host.
-func (b *Bridge) HostMAC() net.HardwareAddr {
-	return bytes.Clone(b.hostMAC[:])
-}
-
-// HostOctet returns the last IPv4 octet used by this bridge's gVisor host on configured /24 subnets.
-func (b *Bridge) HostOctet() byte {
-	return b.hostOctet
-}
-
 // NewBridge creates a gVisor L2/L3/L4 network bridge attached to chipPort on s's forwarding engine.
 func NewBridge(s soc.NetHost, chipPort uint8) (*Bridge, error) {
 	st := stack.New(stack.Options{
@@ -562,12 +552,6 @@ func (b *Bridge) rxLoop(ctx context.Context) {
 	}
 }
 
-// DialSwitchTCP dials a TCP port (e.g., port 80) on the emulated switch through the gVisor stack.
-func (b *Bridge) DialSwitchTCP(ctx context.Context, port uint16) (net.Conn, error) {
-	conn, _, err := b.dialSwitchTCP(ctx, port)
-	return conn, err
-}
-
 func (b *Bridge) dialSwitchTCP(ctx context.Context, port uint16) (net.Conn, netip.Addr, error) {
 	// If the switch is in the middle of a DHCP handshake (configCache IP == 0.0.0.0),
 	// wait briefly for the built-in DHCP server to complete the lease.
@@ -803,76 +787,6 @@ func parseResponseStatusCode(statusLine []byte) (int, bool) {
 	return code, true
 }
 
-func readBoundedLine(br *bufio.Reader, limit int) ([]byte, error) {
-	var line []byte
-	for len(line) < limit {
-		b, err := br.ReadByte()
-		if err != nil {
-			return line, err
-		}
-		line = append(line, b)
-		if b == '\n' {
-			return line, nil
-		}
-	}
-	return line, errRequestTooLarge
-}
-
-func streamChunkedBody(swBR *bufio.Reader, dst io.Writer, writeFraming bool) bool {
-	for {
-		line, err := readBoundedLine(swBR, maxHTTPHeaderBytes)
-		if err != nil || !bytes.HasSuffix(line, []byte("\r\n")) {
-			return false
-		}
-		sizeSpec := line[:len(line)-2]
-		sizeHex, _, _ := bytes.Cut(sizeSpec, []byte(";"))
-		sizeHex = bytes.TrimRight(sizeHex, " \t")
-		if len(sizeHex) == 0 {
-			return false
-		}
-		chunkSize, perr := strconv.ParseInt(string(sizeHex), 16, 64)
-		if perr != nil || chunkSize < 0 {
-			return false
-		}
-		if writeFraming {
-			if _, werr := dst.Write(line); werr != nil {
-				return false
-			}
-		}
-		if chunkSize == 0 {
-			trailerBytes := 0
-			for {
-				tline, terr := readBoundedLine(swBR, maxHTTPHeaderBytes-trailerBytes)
-				if terr != nil || !bytes.HasSuffix(tline, []byte("\r\n")) {
-					return false
-				}
-				trailerBytes += len(tline)
-				if writeFraming {
-					if _, werr := dst.Write(tline); werr != nil {
-						return false
-					}
-				}
-				if string(tline) == "\r\n" {
-					return true
-				}
-			}
-		}
-		n, cerr := io.CopyN(dst, swBR, chunkSize)
-		if cerr != nil || n != chunkSize {
-			return false
-		}
-		var crlf [2]byte
-		if _, cerr := io.ReadFull(swBR, crlf[:]); cerr != nil || crlf[0] != '\r' || crlf[1] != '\n' {
-			return false
-		}
-		if writeFraming {
-			if _, werr := dst.Write(crlf[:]); werr != nil {
-				return false
-			}
-		}
-	}
-}
-
 func readHeaderBlock(br *bufio.Reader, limit int) (raw []byte, hasHeaders bool, err error) {
 	for {
 		if len(raw) >= limit {
@@ -963,7 +877,7 @@ func streamSwitchResponseWithCookie(swConn io.Reader, clientConn io.Writer, isIP
 
 	var kept [][]byte
 	var cl contentLengthState
-	var isChunked bool
+	var hasTE bool
 
 	for line := range bytes.SplitSeq(hdrLines, []byte("\r\n")) {
 		if len(line) == 0 {
@@ -983,15 +897,10 @@ func streamSwitchResponseWithCookie(swConn io.Reader, clientConn io.Writer, isIP
 			continue
 		}
 		if strings.EqualFold(trimmedName, "transfer-encoding") {
-			if !noBody && strings.Contains(strings.ToLower(val), "chunked") {
-				isChunked = true
-			}
-			if noBody || !clientIsHTTP11 {
+			if noBody {
 				continue
 			}
-		}
-		if !clientIsHTTP11 && strings.EqualFold(trimmedName, "trailer") {
-			continue
+			hasTE = true
 		}
 		if onSetCookie != nil && strings.EqualFold(trimmedName, "set-cookie") {
 			if cookieName := parseSetCookieName(val); cookieName != "" {
@@ -1043,22 +952,7 @@ func streamSwitchResponseWithCookie(swConn io.Reader, clientConn io.Writer, isIP
 		return writeHeaders(statusLine, extra...) == nil && canReuse
 	}
 
-	if isChunked {
-		if !clientIsHTTP11 {
-			if werr := writeHeaders(statusLine, "Connection: close"); werr != nil {
-				return false
-			}
-			streamChunkedBody(swBR, clientConn, false)
-			return false
-		}
-		canReuse := keepAlive
-		if werr := writeHeaders(statusLine, connHeader(canReuse)); werr != nil {
-			return false
-		}
-		return streamChunkedBody(swBR, clientConn, true) && canReuse
-	}
-
-	if hasCL && !badCL {
+	if hasCL && !badCL && !hasTE {
 		canReuse := keepAlive
 		if werr := writeHeaders(statusLine, fmt.Sprintf("Content-Length: %d", clVal), connHeader(canReuse)); werr != nil {
 			return false
@@ -1070,7 +964,7 @@ func streamSwitchResponseWithCookie(swConn io.Reader, clientConn io.Writer, isIP
 		return canReuse
 	}
 
-	if badCL {
+	if badCL || hasTE {
 		keepAlive = false
 	}
 

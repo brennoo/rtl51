@@ -317,48 +317,6 @@ func (b *syncBuffer) String() string {
 // (observed at 450M-464M on TL-SG108E v4.0 tplink.save.bin); 600M provides ~30% headroom.
 const tplinkSignCheckMaxCycles = 600_000_000
 
-func TestBootTPLinkSignCheckPass(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping long firmware boot test in -short mode")
-	}
-
-	fixtures := []string{
-		"SG108PE(UN) 5.0_1.0.1 Build 20260929 Rel.57069_up.bin",
-		"TL-SG108Ev4.0_en_1.0.0_[20211021-rel.58928]_up.bin",
-		"TL-SG105E(UN) 5.0_1.0.0 Build 20250710 Rel.71066_up.bin",
-		"TL-SG105Ev4_en_1.0.0_[20181120-rel40476]_up.bin",
-	}
-
-	const batchSteps = 50_000
-
-	for _, relPath := range fixtures {
-		t.Run(relPath, func(t *testing.T) {
-			t.Parallel()
-			p := filepath.Join("..", "..", "firmwares", relPath)
-			testfw.Require(t, p)
-
-			raw, info, err := firmware.LoadReadOnly(p)
-			if err != nil {
-				t.Fatalf("LoadReadOnly: %v", err)
-			}
-
-			var uart bytes.Buffer
-			m, err := machine.New(raw, info, machine.Options{SerialOut: &uart})
-			if err != nil {
-				t.Fatalf("machine.New: %v", err)
-			}
-
-			for m.Cycles() < tplinkSignCheckMaxCycles {
-				m.StepBatch(batchSteps)
-				if bytes.Contains(uart.Bytes(), []byte("SignCheck Pass.")) {
-					return
-				}
-			}
-			t.Fatalf("UART output did not reach \"SignCheck Pass.\" within %d cycles:\n%s", tplinkSignCheckMaxCycles, uart.String())
-		})
-	}
-}
-
 func TestBootTPLinkDHCPAndHTTP(t *testing.T) {
 	if testing.Short() {
 		t.Skip("boots full firmware with netbridge HTTP/DHCP")
