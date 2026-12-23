@@ -15,7 +15,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/brennoo/rtl51/internal/compatgen"
 	"github.com/brennoo/rtl51/pkg/chip"
 	"github.com/brennoo/rtl51/pkg/machine"
 )
@@ -234,14 +233,6 @@ func TestPackageImportDAG(t *testing.T) {
 			"pkg/fabric/rtl837x": true,
 			"pkg/fabric/rtl8367": true,
 		},
-		"internal/compatgen": {
-			"pkg/chip":     true,
-			"pkg/board":    true,
-			"pkg/firmware": true,
-		},
-		"internal/compatgen/cmd/compatgen": {
-			"internal/compatgen": true,
-		},
 		"internal/testfw": {},
 		"cmd/rtl51": {
 			"pkg/chip":      true,
@@ -313,7 +304,6 @@ func TestNoGlobalInitRegistries(t *testing.T) {
 	fset := token.NewFileSet()
 	dirs := []string{
 		"cmd",
-		"internal/compatgen",
 		"internal/conformance",
 		"internal/testfw",
 		"pkg/chip",
@@ -557,16 +547,11 @@ func TestSiliconVendorPurity(t *testing.T) {
 	}
 }
 
-func TestCompatibilityMatrixUpToDate(t *testing.T) {
+func TestCompatibilityMatrixLinks(t *testing.T) {
 	root := repoRoot(t)
 	compatPath := filepath.Join(root, "docs", "compatibility.md")
-	gotBytes, err := os.ReadFile(compatPath)
-	if err != nil {
-		t.Fatalf("read %s: %v (run `go generate ./internal/compatgen`)", compatPath, err)
-	}
-	want := compatgen.Render()
-	if string(gotBytes) != want {
-		t.Fatalf("docs/compatibility.md is out of date; run `go generate ./internal/compatgen`")
+	if _, err := os.Stat(compatPath); err != nil {
+		t.Fatalf("stat %s: %v", compatPath, err)
 	}
 	checkMarkdownRelativeLinks(t, compatPath)
 }
@@ -633,20 +618,9 @@ func TestChipFamilyCoverage(t *testing.T) {
 		if !slices.Contains(declared, fam) {
 			t.Errorf("chip.AllFamilies() returned undeclared family %q", fam)
 		}
-		spec, ok := chip.SpecForFamily(fam)
-		if !ok {
+		if _, ok := chip.SpecForFamily(fam); !ok {
 			t.Errorf("chip.SpecForFamily(%q) returned false", fam)
 			continue
-		}
-		for feat := range chip.AllFeatures() {
-			c, exists := spec.Caps.Get(feat.ID)
-			if !exists {
-				t.Errorf("family %q missing feature %q in Spec.Caps", fam, feat.ID)
-				continue
-			}
-			if !c.Status.Valid() {
-				t.Errorf("family %q feature %q has invalid status %q", fam, feat.ID, c.Status)
-			}
 		}
 		if desc, ok := machine.DescriptorForFamily(fam); !ok || desc.FabricCtor == nil {
 			t.Errorf("machine.DescriptorForFamily(%q) missing or has nil FabricCtor", fam)
@@ -673,7 +647,6 @@ type NetHost interface {
 	F()
 	G()
 	H()
-	I()
 }
 type BloatedNetHost interface {
 	PortIO
@@ -682,7 +655,6 @@ type BloatedNetHost interface {
 	G()
 	H()
 	I()
-	J()
 }
 `
 	fset := token.NewFileSet()
@@ -701,11 +673,11 @@ type BloatedNetHost interface {
 			ifaces[ts.Name.Name] = ts.Type.(*ast.InterfaceType)
 		}
 	}
-	if got := countInterfaceMethods(ifaces, "NetHost", make(map[string]bool)); got != 9 {
-		t.Fatalf("NetHost method count = %d, want 9", got)
+	if got := countInterfaceMethods(ifaces, "NetHost", make(map[string]bool)); got != 8 {
+		t.Fatalf("NetHost method count = %d, want 8", got)
 	}
-	if got := countInterfaceMethods(ifaces, "BloatedNetHost", make(map[string]bool)); got != 10 {
-		t.Fatalf("BloatedNetHost method count = %d, want 10 (> 9 budget)", got)
+	if got := countInterfaceMethods(ifaces, "BloatedNetHost", make(map[string]bool)); got != 9 {
+		t.Fatalf("BloatedNetHost method count = %d, want 9 (> 8 budget)", got)
 	}
 }
 

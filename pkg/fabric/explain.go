@@ -22,7 +22,6 @@ type EgressDecision struct {
 	Port   uint8  `json:"port"`
 	Tagged bool   `json:"tagged,omitzero"`
 	VID    uint16 `json:"vid,omitzero"`
-	Reason string `json:"reason,omitempty"`
 }
 
 // Explain captures the switchcore L2 pipeline decision for one forwarded, flooded, trapped, or dropped frame.
@@ -33,9 +32,7 @@ type Explain struct {
 	DA          string           `json:"da"`
 	SA          string           `json:"sa"`
 	OuterVID    uint16           `json:"outer_vid,omitzero"`
-	InnerVID    uint16           `json:"inner_vid,omitzero"`
 	Classified  uint16           `json:"classified_vid,omitzero"`
-	FID         uint8            `json:"fid,omitzero"`
 	Action      Action           `json:"action"`
 	DropReason  string           `json:"drop_reason,omitempty"`
 	TrapReason  string           `json:"trap_reason,omitempty"`

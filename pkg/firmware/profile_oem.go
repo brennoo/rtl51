@@ -53,10 +53,10 @@ func (oemProfile) PopulateInfo(data []byte, info *ImageInfo) {
 	info.SerialPassword = detectSerialPassword(data)
 	info.IP = detectRTL837xDefaultIP(data)
 
-	if info.Kind == ImageKindFullManaged && len(data) >= ConfigWebDumbOffset+2 {
+	if info.Kind == ImageKindFullManaged && len(data) >= configWebDumbOffset+2 {
 		info.MACOffset = ConfigMACOffset
 		info.MAC = bytes.Clone(data[ConfigMACOffset : ConfigMACOffset+6])
-		info.WebDumbMode = new([2]byte{data[ConfigWebDumbOffset], data[ConfigWebDumbOffset+1]})
+		info.WebDumbMode = new([2]byte{data[configWebDumbOffset], data[configWebDumbOffset+1]})
 		if ip, _, ok := readFlashConfigIP(oemConfigMagic, data, ConfigUserOffset, false, false); ok {
 			info.IP = net.IPv4(ip[0], ip[1], ip[2], ip[3])
 		}
@@ -66,7 +66,7 @@ func (oemProfile) PopulateInfo(data []byte, info *ImageInfo) {
 func (oemProfile) SeedExpandedNVRAM(full []byte, _ ImageInfo) error {
 	// Populate default MAC at 0x1FC000 and Hasivo factory PSE config (valid=1, bt_no=1, power_bank=100W) at 0x1FC028.
 	copy(full[ConfigMACOffset:ConfigMACOffset+6], []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF})
-	copy(full[ConfigHSPSEOffset:ConfigHSPSEOffset+9], []byte{0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x64})
+	copy(full[configHSPSEOffset:configHSPSEOffset+9], []byte{0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x64})
 	return nil
 }
 

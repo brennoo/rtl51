@@ -258,7 +258,7 @@ func inspectSignCheck(data []byte, container ContainerKind) *SignCheckInfo {
 		sig := data[tplinkSignOffset : tplinkSignOffset+tplinkSignLength]
 		sigPresent = slices.ContainsFunc(sig, func(b byte) bool { return b != 0xFF && b != 0x00 })
 		if len(blobs) > 0 {
-			sigVerified = verifyAnyPublicKeyBlob(blobs, DefaultUIDV1, sig)
+			sigVerified = verifyAnyPublicKeyBlob(blobs, defaultUIDV1, sig)
 		}
 	}
 	isUpdate := container == ContainerUpdate

@@ -53,9 +53,9 @@ func TestCPUTagRoundTrip(t *testing.T) {
 	if len(tagged) != len(eth)+8 {
 		t.Fatalf("len(tagged) = %d, want %d", len(tagged), len(eth)+8)
 	}
-	gotEth, tag, ok := ParseCPUTag(tagged)
+	gotEth, tag, ok := parseCPUTag(tagged)
 	if !ok {
-		t.Fatal("ParseCPUTag returned ok=false")
+		t.Fatal("parseCPUTag returned ok=false")
 	}
 	if !bytes.Equal(gotEth, eth) {
 		t.Fatalf("untagged eth mismatch")
@@ -63,8 +63,8 @@ func TestCPUTagRoundTrip(t *testing.T) {
 	if tag.Flags != 0x0080 || tag.PortMask != 0x0004 || !tag.Allow {
 		t.Fatalf("tag = %+v, want Flags=0x0080 PortMask=0x0004 Allow=true", tag)
 	}
-	if _, _, ok := ParseCPUTag(eth); ok {
-		t.Fatal("ParseCPUTag accepted untagged frame")
+	if _, _, ok := parseCPUTag(eth); ok {
+		t.Fatal("parseCPUTag accepted untagged frame")
 	}
 }
 
@@ -374,21 +374,21 @@ func TestIndependentChecksumOffloadsAndReason(t *testing.T) {
 
 	t.Run("ipv4_and_l4_split", func(t *testing.T) {
 		f1 := makeUDPIPv4Frame(srcMAC, dstMAC, 12)
-		ComputeIPv4Checksum(f1)
+		computeIPv4Checksum(f1)
 		if binary.BigEndian.Uint16(f1[14+10:14+12]) == 0 {
-			t.Fatal("ComputeIPv4Checksum did not populate IPv4 checksum")
+			t.Fatal("computeIPv4Checksum did not populate IPv4 checksum")
 		}
 		if binary.BigEndian.Uint16(f1[14+20+6:14+20+8]) != 0 {
-			t.Fatal("ComputeIPv4Checksum unexpectedly modified UDP checksum")
+			t.Fatal("computeIPv4Checksum unexpectedly modified UDP checksum")
 		}
 
 		f2 := makeUDPIPv4Frame(srcMAC, dstMAC, 12)
-		ComputeL4Checksum(f2)
+		computeL4Checksum(f2)
 		if binary.BigEndian.Uint16(f2[14+10:14+12]) != 0 {
-			t.Fatal("ComputeL4Checksum unexpectedly modified IPv4 checksum")
+			t.Fatal("computeL4Checksum unexpectedly modified IPv4 checksum")
 		}
 		if binary.BigEndian.Uint16(f2[14+20+6:14+20+8]) == 0 {
-			t.Fatal("ComputeL4Checksum did not populate UDP checksum")
+			t.Fatal("computeL4Checksum did not populate UDP checksum")
 		}
 	})
 
@@ -414,9 +414,9 @@ func TestIndependentChecksumOffloadsAndReason(t *testing.T) {
 		binary.BigEndian.PutUint16(udp[4:6], uint16(udpLen))
 		copy(udp[8:], payload)
 
-		ComputeL4Checksum(frame)
+		computeL4Checksum(frame)
 		if binary.BigEndian.Uint16(udp[6:8]) == 0 {
-			t.Fatal("ComputeL4Checksum did not populate IPv6 UDP checksum")
+			t.Fatal("computeL4Checksum did not populate IPv6 UDP checksum")
 		}
 		_, _, l3Err, l4Err := ClassifyRXFrame(frame, false, false)
 		if l3Err || l4Err {
@@ -430,9 +430,9 @@ func TestIndependentChecksumOffloadsAndReason(t *testing.T) {
 		if tagged[15] != 0x1F {
 			t.Fatalf("CPU tag reason = 0x%02X, want 0x1F", tagged[15])
 		}
-		untagged, tag, ok := ParseCPUTag(tagged)
+		untagged, tag, ok := parseCPUTag(tagged)
 		if !ok || !bytes.Equal(untagged, eth) || tag.Flags != 0x0020 || tag.PortMask != 0x0003 {
-			t.Fatalf("ParseCPUTag after reason = (%v, %+v)", ok, tag)
+			t.Fatalf("parseCPUTag after reason = (%v, %+v)", ok, tag)
 		}
 	})
 }
@@ -460,7 +460,7 @@ func TestClassifyRXFrame(t *testing.T) {
 
 	// IPv4 UDP with checksum 0 (disabled per RFC 768) must not set L4Err; bad L3/L4 must set bits.
 	udpNoCsum := makeUDPIPv4Frame(src, dst, 4)
-	ComputeIPv4Checksum(udpNoCsum)
+	computeIPv4Checksum(udpNoCsum)
 	if _, _, l3Err, l4Err = ClassifyRXFrame(udpNoCsum, false, false); l3Err || l4Err {
 		t.Fatalf("IPv4 UDP csum=0 flagged err (%v, %v)", l3Err, l4Err)
 	}
@@ -482,7 +482,7 @@ func TestClassifyRXFrame(t *testing.T) {
 	binary.BigEndian.PutUint16(fragTCP[20:22], 0x2001) // MF + offset 1
 	fragTCP[22] = 64
 	fragTCP[23] = 6
-	ComputeIPv4Checksum(fragTCP)
+	computeIPv4Checksum(fragTCP)
 	f1, f2, l3Err, l4Err = ClassifyRXFrame(fragTCP, false, false)
 	if l3Err || l4Err || f2&RXDescFrag == 0 || f2&RXDescL34FmtMask != RXDescL34TCP || f1&RXDescL4CsumErr != 0 {
 		t.Fatalf("fragmented TCP got f1=0x%02X f2=0x%02X l3=%v l4=%v", f1, f2, l3Err, l4Err)
@@ -517,13 +517,13 @@ func TestClassifyRXFrame(t *testing.T) {
 	overTotalV4 := makeUDPIPv4Frame(src, dst, 4)
 	ComputeChecksums(overTotalV4)
 	binary.BigEndian.PutUint16(overTotalV4[14+2:14+4], 200)
-	ComputeIPv4Checksum(overTotalV4)
+	computeIPv4Checksum(overTotalV4)
 	if f1, _, l3Err, _ := ClassifyRXFrame(overTotalV4, false, false); !l3Err || f1&RXDescL3CsumErr == 0 {
 		t.Fatalf("IPv4 totalLen > frame len: f1=0x%02X l3Err=%v", f1, l3Err)
 	}
 	underTotalV4 := makeUDPIPv4Frame(src, dst, 4)
 	binary.BigEndian.PutUint16(underTotalV4[14+2:14+4], 12)
-	ComputeIPv4Checksum(underTotalV4)
+	computeIPv4Checksum(underTotalV4)
 	if f1, _, l3Err, _ := ClassifyRXFrame(underTotalV4, false, false); !l3Err || f1&RXDescL3CsumErr == 0 {
 		t.Fatalf("IPv4 totalLen < ihl: f1=0x%02X l3Err=%v", f1, l3Err)
 	}
@@ -558,9 +558,9 @@ func TestComputeL4ChecksumSkipsFragments(t *testing.T) {
 		binary.BigEndian.PutUint16(f[14+6:14+8], tc.frag)
 		f[14+20+6], f[14+20+7] = 0x12, 0x34
 		before := bytes.Clone(f)
-		ComputeL4Checksum(f)
+		computeL4Checksum(f)
 		if !bytes.Equal(f, before) {
-			t.Fatalf("%s: ComputeL4Checksum modified fragmented payload: got % X, want % X", tc.name, f[14+20:], before[14+20:])
+			t.Fatalf("%s: computeL4Checksum modified fragmented payload: got % X, want % X", tc.name, f[14+20:], before[14+20:])
 		}
 	}
 }

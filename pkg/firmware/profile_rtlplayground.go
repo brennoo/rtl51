@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	RTLPlaygroundDefaultConfigOffset = 0x06f000
-	RTLPlaygroundConfigOffset        = 0x070000
-	RTLPlaygroundConfigLength        = 0x001000
+	rtlPlaygroundDefaultConfigOffset = 0x06f000
+	rtlPlaygroundConfigOffset        = 0x070000
+	rtlPlaygroundConfigLength        = 0x001000
 
 	rtlPlaygroundMachineSize = 162 // full SDCC struct machine through mac_flash_offset, flash_sio, mdi_cfg
 )
@@ -54,11 +54,11 @@ func isRTLPlayground(data []byte) bool {
 }
 
 func detectRTLPlaygroundIP(data []byte) net.IP {
-	for _, off := range []int{RTLPlaygroundConfigOffset, RTLPlaygroundDefaultConfigOffset} {
+	for _, off := range []int{rtlPlaygroundConfigOffset, rtlPlaygroundDefaultConfigOffset} {
 		if len(data) <= off {
 			continue
 		}
-		end := min(len(data), off+RTLPlaygroundConfigLength)
+		end := min(len(data), off+rtlPlaygroundConfigLength)
 		cfg := data[off:end]
 		if nul := bytes.IndexAny(cfg, "\x00\xff"); nul >= 0 {
 			cfg = cfg[:nul]

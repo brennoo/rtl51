@@ -138,8 +138,8 @@ func (t *UnsupportedTracker) Len() int {
 	return len(t.events)
 }
 
-// TotalHits returns the total occurrence count across all recorded unsupported events.
-func (t *UnsupportedTracker) TotalHits() uint64 {
+// totalHits returns the total occurrence count across all recorded unsupported events.
+func (t *UnsupportedTracker) totalHits() uint64 {
 	if t == nil {
 		return 0
 	}
@@ -184,7 +184,7 @@ func (t *UnsupportedTracker) FormatSummary() string {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "unsupported features observed (%d unique, %d total hits):\n", len(events), t.TotalHits())
+	fmt.Fprintf(&b, "unsupported features observed (%d unique, %d total hits):\n", len(events), t.totalHits())
 	for _, ev := range events {
 		fmt.Fprintf(&b, "  - %s\n", FormatUnsupportedEvent(ev))
 	}

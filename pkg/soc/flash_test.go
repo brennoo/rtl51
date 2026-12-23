@@ -3,7 +3,6 @@ package soc
 import (
 	"bytes"
 	"fmt"
-	"log"
 	"strings"
 	"testing"
 
@@ -285,15 +284,24 @@ func TestFlashBlockAndChipErase(t *testing.T) {
 	}
 }
 
-func TestFlashLogsUnhandledCommandOnce(t *testing.T) {
-	var out bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&out)
-	t.Cleanup(func() { log.SetOutput(prev) })
-
+func TestFlashReportsUnhandledCommandOnce(t *testing.T) {
 	fc := NewFlashController(FlashMedia{Data: bytes.Repeat([]byte{0xFF}, 0x80000)})
 	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
 	fc.AttachSFRs(cpu)
+
+	// Without an Unsupported reporter, unhandled commands are a safe no-op that preserve WEL.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x08, 0x99, 0, 0)
+	if fc.StatusReg&0x02 == 0 {
+		t.Fatal("unhandled command with nil Unsupported cleared WEL")
+	}
+	execFlashCmd(cpu, 0x08, SPICmdSectorErase, 0x30000, 0)
+	waitFlashReady(t, cpu)
+
+	var out strings.Builder
+	fc.Unsupported = NewUnsupportedTracker(func(ev UnsupportedEvent) {
+		fmt.Fprintf(&out, "%s\n", ev.Detail)
+	})
 
 	for _, tconf := range []byte{0x08, 0x09, 0x18, 0x19} {
 		for _, wel := range []bool{false, true, true} {
@@ -305,9 +313,9 @@ func TestFlashLogsUnhandledCommandOnce(t *testing.T) {
 				t.Fatalf("TCONF=0x%02X: unhandled command changed WEL to %v", tconf, got)
 			}
 		}
-		want := fmt.Sprintf("unhandled flash command: TCONF=0x%02X CMD=0x99", tconf)
+		want := fmt.Sprintf("TCONF=0x%02X CMD=0x99", tconf)
 		if n := strings.Count(out.String(), want); n != 1 {
-			t.Fatalf("%q logged %d times, want once: %q", want, n, out.String())
+			t.Fatalf("%q reported %d times, want once: %q", want, n, out.String())
 		}
 		execFlashCmd(cpu, 0x08, SPICmdSectorErase, 0x30000, 0)
 		waitFlashReady(t, cpu)

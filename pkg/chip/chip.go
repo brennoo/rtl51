@@ -159,11 +159,6 @@ var allSpecs = []Spec{
 	specRTL8367,
 }
 
-// AllSpecs yields the specification for every supported chip family without allocating.
-func AllSpecs() iter.Seq[Spec] {
-	return slices.Values(allSpecs)
-}
-
 // AllFamilies yields every supported chip family in canonical order without allocating.
 func AllFamilies() iter.Seq[Family] {
 	return func(yield func(Family) bool) {

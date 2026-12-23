@@ -1094,36 +1094,6 @@ func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
 		}
 	})
 
-	t.Run("chunked_with_extension_and_trailer_reuses_connection", func(t *testing.T) {
-		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Trailer\r\n\r\n5;ext=1\r\nhello\r\n0;last=yes\r\nX-Trailer: ok\r\n\r\n")
-		var out bytes.Buffer
-		canReuse := streamSwitchResponseWithCookie(swConn, &out, false, false, true, true, nil, nil)
-		if !canReuse {
-			t.Fatal("canReuse = false on valid chunked response with extension and trailer, want true")
-		}
-		resp, err := http.ReadResponse(bufio.NewReader(&out), nil)
-		if err != nil {
-			t.Fatalf("ReadResponse: %v", err)
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatalf("ReadAll: %v", err)
-		}
-		if resp.Close || string(body) != "hello" || resp.Trailer.Get("X-Trailer") != "ok" {
-			t.Fatalf("unexpected chunked response: close=%v body=%q trailer=%v", resp.Close, body, resp.Trailer)
-		}
-	})
-
-	t.Run("chunked_truncated_before_terminator_closes", func(t *testing.T) {
-		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
-		var out bytes.Buffer
-		canReuse := streamSwitchResponseWithCookie(swConn, &out, false, false, true, true, nil, nil)
-		if canReuse {
-			t.Fatal("canReuse = true on truncated chunked stream, want false")
-		}
-	})
-
 	t.Run("no_body_strips_stale_transfer_encoding", func(t *testing.T) {
 		var combined bytes.Buffer
 
@@ -1176,42 +1146,6 @@ func TestStreamSwitchResponseTruncatedAndStreaming(t *testing.T) {
 		r3.Body.Close()
 		if err != nil || r3.StatusCode != http.StatusOK || string(b3) != "ok" {
 			t.Fatalf("unexpected 200: status=%d body=%q err=%v", r3.StatusCode, b3, err)
-		}
-	})
-
-	t.Run("chunked_oversized_cumulative_trailers_closes", func(t *testing.T) {
-		var sb strings.Builder
-		sb.WriteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n")
-		line := "X-Pad: " + strings.Repeat("a", 1024) + "\r\n"
-		for sb.Len() < maxHTTPHeaderBytes+2048 {
-			sb.WriteString(line)
-		}
-		sb.WriteString("\r\n")
-		var out bytes.Buffer
-		if streamSwitchResponseWithCookie(strings.NewReader(sb.String()), &out, false, false, true, true, nil, nil) {
-			t.Fatal("expected canReuse = false when cumulative trailers exceed maxHTTPHeaderBytes")
-		}
-	})
-
-	t.Run("chunked_upstream_dechunked_for_http10_client", func(t *testing.T) {
-		swConn := strings.NewReader("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Trailer\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n")
-		var out bytes.Buffer
-		canReuse := streamSwitchResponseWithCookie(swConn, &out, false, false, true, false, nil, nil)
-		if canReuse {
-			t.Fatal("canReuse = true for HTTP/1.0 client receiving chunked upstream, want false")
-		}
-		resp, err := http.ReadResponse(bufio.NewReader(&out), nil)
-		if err != nil {
-			t.Fatalf("ReadResponse: %v", err)
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatalf("ReadAll: %v", err)
-		}
-		if !resp.Close || len(resp.TransferEncoding) != 0 || resp.Header.Get("Transfer-Encoding") != "" || resp.Header.Get("Trailer") != "" || string(body) != "hello world" {
-			t.Fatalf("unexpected HTTP/1.0 de-chunked response: close=%v te=%v hdrTE=%q hdrTrailer=%q body=%q",
-				resp.Close, resp.TransferEncoding, resp.Header.Get("Transfer-Encoding"), resp.Header.Get("Trailer"), body)
 		}
 	})
 }

@@ -33,9 +33,9 @@ func makeSyntheticTPLinkUpdate(t *testing.T, magic, reserved uint32, b3Extra []b
 func makeSyntheticTPLinkFullWithKey(t *testing.T, magic, reserved uint32, pub *rsa.PublicKey) []byte {
 	t.Helper()
 	upd := makeSyntheticTPLinkUpdate(t, magic, reserved, nil)
-	full, err := AssembleFullFlash(upd)
+	full, err := assembleFullFlash(upd)
 	if err != nil {
-		t.Fatalf("AssembleFullFlash: %v", err)
+		t.Fatalf("assembleFullFlash: %v", err)
 	}
 	encBlob, err := encodePublicKeyBlob([8]byte{0x06, 0x02, 0x00, 0x00, 0x00, 0xA4, 0x00, 0x00}, pub)
 	if err != nil {
@@ -278,18 +278,18 @@ func TestSignCheckKeyAndSignature(t *testing.T) {
 		t.Fatalf("decodePublicKeyBlob mismatch: ok=%v", ok)
 	}
 
-	sigLE, err := signSignCheckUID(priv, DefaultUIDV1)
+	sigLE, err := signSignCheckUID(priv, defaultUIDV1)
 	if err != nil {
 		t.Fatalf("signSignCheckUID: %v", err)
 	}
-	if !verifySignCheckSignature(decPub, DefaultUIDV1, sigLE[:]) {
+	if !verifySignCheckSignature(decPub, defaultUIDV1, sigLE[:]) {
 		t.Fatal("verifySignCheckSignature failed on valid UID signature")
 	}
 
 	// Cross-check against standard big-endian rsa.VerifyPKCS1v15 on uid_buf = uid64>>32 || uid64>>26.
 	sigBE := slices.Clone(sigLE[:])
 	slices.Reverse(sigBE)
-	uidBuf := signCheckUIDBuf(DefaultUIDV1)
+	uidBuf := signCheckUIDBuf(defaultUIDV1)
 	digest := sha1.Sum(uidBuf[:])
 	if err := rsa.VerifyPKCS1v15(&priv.PublicKey, crypto.SHA1, digest[:], sigBE); err != nil {
 		t.Fatalf("std rsa.VerifyPKCS1v15 failed: %v", err)
@@ -337,10 +337,10 @@ func TestSignCheckKeyAndSignature(t *testing.T) {
 		t.Fatalf("unexpected provisioned.Patches = %+v", provisioned.Patches)
 	}
 
-	// Re-running ProvisionFlash when the image already carries a valid signature for DefaultUIDV1 preserves it untouched.
+	// Re-running ProvisionFlash when the image already carries a valid signature for defaultUIDV1 preserves it untouched.
 	// Clear checksum validity first by copying data? No, exact byte-for-byte preservation even if already valid:
 	donorValid := slices.Clone(full)
-	donorSig, err := signSignCheckUID(donorPriv, DefaultUIDV1)
+	donorSig, err := signSignCheckUID(donorPriv, defaultUIDV1)
 	if err != nil {
 		t.Fatalf("signSignCheckUID(donor): %v", err)
 	}
@@ -373,7 +373,7 @@ func TestSignCheckKeyAndSignature(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateChecksum(twoBlob): %v", err)
 	}
-	secondSig, err := signSignCheckUID(secondKey, DefaultUIDV1)
+	secondSig, err := signSignCheckUID(secondKey, defaultUIDV1)
 	if err != nil {
 		t.Fatalf("signSignCheckUID(second): %v", err)
 	}
@@ -394,15 +394,15 @@ func TestSignCheckKeyAndSignature(t *testing.T) {
 		t.Fatalf("ProvisionFlash overwrote image valid against blobs[1]: patches=%v", twoBlobProv.Patches)
 	}
 
-	// OTPAlgoV2_1 must still provision DefaultUIDV2 + real OTP bytes and sign against DefaultUIDV2.
+	// OTPAlgoV2_1 must still provision defaultUIDV2 + real OTP bytes and sign against defaultUIDV2.
 	otpInfo := info
 	otpInfo.OTPAlgo = OTPAlgoV2_1
 	otpProv, err := ProvisionFlash(full, otpInfo)
 	if err != nil {
 		t.Fatalf("ProvisionFlash(OTPAlgoV2_1): %v", err)
 	}
-	if otpProv.UID != DefaultUIDV2 {
-		t.Fatalf("otpProv.UID = %x, want DefaultUIDV2 (%x)", otpProv.UID, DefaultUIDV2)
+	if otpProv.UID != defaultUIDV2 {
+		t.Fatalf("otpProv.UID = %x, want defaultUIDV2 (%x)", otpProv.UID, defaultUIDV2)
 	}
 	if bytes.Equal(otpProv.SecReg[0][:64], bytes.Repeat([]byte{0xFF}, 64)) {
 		t.Fatal("otpProv.SecReg[0][:64] remained erased 0xFF despite OTPAlgoV2_1")
@@ -411,8 +411,8 @@ func TestSignCheckKeyAndSignature(t *testing.T) {
 		t.Fatal("otpProv.SecRegZeroAlias = false, want true")
 	}
 	otpBlobs := findPublicKeyBlobs(otpProv.Data)
-	if len(otpBlobs) != 1 || !verifySignCheckSignature(otpBlobs[0].pub, DefaultUIDV2, otpProv.Data[0x1FC026:0x1FC0A6]) {
-		t.Fatal("OTPAlgoV2_1 SignCheck signature failed verification against DefaultUIDV2")
+	if len(otpBlobs) != 1 || !verifySignCheckSignature(otpBlobs[0].pub, defaultUIDV2, otpProv.Data[0x1FC026:0x1FC0A6]) {
+		t.Fatal("OTPAlgoV2_1 SignCheck signature failed verification against defaultUIDV2")
 	}
 	if len(otpProv.Patches) != 3 {
 		t.Fatalf("expected 3 patches for OTPAlgoV2_1 donor image, got %v", otpProv.Patches)

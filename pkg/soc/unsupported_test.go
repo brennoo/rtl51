@@ -20,7 +20,7 @@ func TestUnsupportedTrackerNilSafety(t *testing.T) {
 	if ev, ok := tracker.First(); ok {
 		t.Fatalf("nil First = (%+v, true), want false", ev)
 	}
-	if tracker.Len() != 0 || tracker.TotalHits() != 0 || tracker.FormatSummary() != "" {
+	if tracker.Len() != 0 || tracker.totalHits() != 0 || tracker.FormatSummary() != "" {
 		t.Fatal("nil UnsupportedTracker returned non-zero state")
 	}
 	tracker.Reset()
@@ -48,8 +48,8 @@ func TestUnsupportedTrackerDeduplicationSortingAndCallback(t *testing.T) {
 	if len(firstEvents) != 2 {
 		t.Fatalf("len(firstEvents) = %d, want 2", len(firstEvents))
 	}
-	if tracker.Len() != 2 || tracker.TotalHits() != 3 {
-		t.Fatalf("Len=%d TotalHits=%d, want (2, 3)", tracker.Len(), tracker.TotalHits())
+	if tracker.Len() != 2 || tracker.totalHits() != 3 {
+		t.Fatalf("Len=%d totalHits=%d, want (2, 3)", tracker.Len(), tracker.totalHits())
 	}
 
 	snap := tracker.Snapshot()
@@ -78,7 +78,7 @@ func TestUnsupportedTrackerDeduplicationSortingAndCallback(t *testing.T) {
 	}
 
 	tracker.Reset()
-	if tracker.Len() != 0 || tracker.TotalHits() != 0 || tracker.FormatSummary() != "" {
+	if tracker.Len() != 0 || tracker.totalHits() != 0 || tracker.FormatSummary() != "" {
 		t.Fatal("Reset did not clear events")
 	}
 	if _, ok := tracker.First(); ok {
@@ -115,8 +115,8 @@ func TestUnsupportedTrackerConcurrentRace(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if got := tracker.TotalHits(); got != 8*200 {
-		t.Fatalf("TotalHits = %d, want %d", got, 8*200)
+	if got := tracker.totalHits(); got != 8*200 {
+		t.Fatalf("totalHits = %d, want %d", got, 8*200)
 	}
 }
 

@@ -241,7 +241,7 @@ func TestNICCoreRingWrapDMA(t *testing.T) {
 		t.Fatalf("ReadRXDMA wrap+clamp got %x, want %x", xdata[0xFFFA:], wantRX)
 	}
 
-	// 2. WriteTXRingDMA wraps both across 64KB xdata end and TX ring end, then DrainTX unwraps.
+	// 2. writeTXRingDMA wraps both across 64KB xdata end and TX ring end, then DrainTX unwraps.
 	bcast := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 	src := [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
 	eth := makeTestFrame(bcast, src, 0x0806, 6) // 20B frame

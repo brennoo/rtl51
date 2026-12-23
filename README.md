@@ -105,7 +105,7 @@ Cable emulated switches together over localhost UDP and capture traffic across a
 | `pkg/machine` | Emulator wiring | Dynamic-clock `Machine` root, flag/board/silicon precedence, explicit chip-family dispatch |
 | `pkg/netbridge` | Host networking | User-space gVisor TCP/IP stack, Web UI HTTP proxy, localhost UDP port tunnels |
 
-**Compatibility Matrix:** See [`docs/compatibility.md`](docs/compatibility.md) (generated from `pkg/chip`, `pkg/board`, and `pkg/firmware`) for per-family silicon models, hardware/L2 feature support, board profiles, and firmware formats.
+**Compatibility Matrix:** See [`docs/compatibility.md`](docs/compatibility.md) for per-family silicon models, hardware/L2 feature support, board profiles, and firmware formats.
 
 **Not emulated:** sub-instruction bus/baud delays, RMON size-bucket counters (RTL837x only) & physical error counters, general hardware ACLs (only RTL837x rule 58 LACP and rule 60 BPDU traps), autonomous ASIC IGMP snooping, and QoS scheduling/storm control.
 

@@ -2,7 +2,6 @@ package board
 
 import (
 	"fmt"
-	"iter"
 	"slices"
 	"strconv"
 	"strings"
@@ -86,24 +85,4 @@ func DefaultForChip(family chip.Family, chipID uint32) (Profile, bool) {
 		}
 	}
 	return Profile{}, false
-}
-
-var builtinProfiles = []Profile{
-	HRUI8GT1SFP,
-	HRUI4GT2SFP,
-	HRUI4GT2XGT,
-	HRUI5GT,
-	TPLink5GT,
-	TPLink8GT,
-}
-
-// AllProfiles yields cloned copies of all built-in physical board profiles in canonical order.
-func AllProfiles() iter.Seq[Profile] {
-	return func(yield func(Profile) bool) {
-		for i := range builtinProfiles {
-			if !yield(builtinProfiles[i].Clone()) {
-				return
-			}
-		}
-	}
 }

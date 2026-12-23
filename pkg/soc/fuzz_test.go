@@ -16,10 +16,10 @@ func FuzzParseCPUTag(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		orig := bytes.Clone(raw)
-		out, tag, ok := ParseCPUTag(bytes.Clone(raw))
+		out, tag, ok := parseCPUTag(bytes.Clone(raw))
 		if !ok {
 			if len(raw) >= 22 && binary.BigEndian.Uint16(raw[12:14]) == RTLTagEtherType && raw[14] == RTLTagVersion {
-				t.Fatal("ParseCPUTag returned ok=false on valid tag header")
+				t.Fatal("parseCPUTag returned ok=false on valid tag header")
 			}
 			return
 		}
@@ -31,7 +31,7 @@ func FuzzParseCPUTag(f *testing.F) {
 			portWord |= 0x8000
 		}
 		retagged := FormatCPUTaggedFrame(out, tag.Flags, portWord)
-		out2, tag2, ok2 := ParseCPUTag(retagged)
+		out2, tag2, ok2 := parseCPUTag(retagged)
 		if !ok2 || tag2 != tag || !bytes.Equal(out2, out) {
 			t.Fatalf("round-trip mismatch: ok=%v tag=%+v want=%+v", ok2, tag2, tag)
 		}
@@ -74,7 +74,7 @@ func FuzzWriteTXRingDMA(f *testing.F) {
 		}
 		count = min(count, 255*8)
 
-		newHead, _ := WriteTXRingDMA(ring[:], txSlot, txHead, ringOff, xdata[:], addr, count)
+		newHead, _ := writeTXRingDMA(ring[:], txSlot, txHead, ringOff, xdata[:], addr, count)
 		if newHead >= slots {
 			t.Fatalf("newHead = %d >= %d", newHead, slots)
 		}

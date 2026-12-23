@@ -180,7 +180,7 @@ func TestPortLinkFramingAndPeerLearning(t *testing.T) {
 	defer scapyB.Close()
 
 	soc := newSyntheticSoC(t)
-	link := StartPacketLink(t.Context(), soc, 1, swConn, nil)
+	link := startPacketLink(t.Context(), soc, 1, swConn, nil)
 	defer link.Close()
 
 	// Undersize (<14B) and oversize (>1522B) datagrams are dropped and do not learn a peer.
@@ -217,7 +217,7 @@ func TestPortLinkFramingAndPeerLearning(t *testing.T) {
 
 	// Fixed peer ignores sender address changes.
 	fixedConn := hub.listen("127.0.0.1:10002")
-	fixedLink := StartPacketLink(t.Context(), soc, 3, fixedConn, scapyA.LocalAddr())
+	fixedLink := startPacketLink(t.Context(), soc, 3, fixedConn, scapyA.LocalAddr())
 	defer fixedLink.Close()
 	_, _ = scapyB.WriteTo(buildFrame(bcast, mac2, 0x0806, 46), fixedConn.LocalAddr())
 	time.Sleep(5 * time.Millisecond)
@@ -234,9 +234,9 @@ func TestTwoSwitchesTunnelARPAndHTTP(t *testing.T) {
 	// Join Switch A port 2 <-> Switch B port 2 via a PacketConn tunnel.
 	connA := hub.listen("127.0.0.1:30001")
 	connB := hub.listen("127.0.0.1:30002")
-	linkA := StartPacketLink(t.Context(), socA, 2, connA, connB.LocalAddr())
+	linkA := startPacketLink(t.Context(), socA, 2, connA, connB.LocalAddr())
 	defer linkA.Close()
-	linkB := StartPacketLink(t.Context(), socB, 2, connB, connA.LocalAddr())
+	linkB := startPacketLink(t.Context(), socB, 2, connB, connA.LocalAddr())
 	defer linkB.Close()
 
 	attA := socA.Attach(0) // host A on Switch A port 0
