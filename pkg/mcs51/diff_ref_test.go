@@ -1498,7 +1498,9 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 	})
 
 	totalSteps := 0
-	totalIRQs := 0
+	var irqByVec [6]int // VecExt0, VecTimer0, VecExt1, VecTimer1, VecSerial, VecTimer2
+	totalPreemptions := 0
+	totalRETIUnwinds := 0
 	totalSBUFWrites := 0
 	totalTIExpiries := 0
 
@@ -1598,7 +1600,25 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 			cpu.Step()
 			totalSteps++
 			if bits.OnesCount8(ref.irqActiveMask) > bits.OnesCount8(prevIRQMask) {
-				totalIRQs++
+				switch ref.pc {
+				case VecExt0:
+					irqByVec[0]++
+				case VecTimer0:
+					irqByVec[1]++
+				case VecExt1:
+					irqByVec[2]++
+				case VecTimer1:
+					irqByVec[3]++
+				case VecSerial:
+					irqByVec[4]++
+				case VecTimer2:
+					irqByVec[5]++
+				}
+				if prevIRQMask == irqPrioLow && ref.irqActiveMask == irqPrioLow|irqPrioHigh {
+					totalPreemptions++
+				}
+			} else if bits.OnesCount8(ref.irqActiveMask) < bits.OnesCount8(prevIRQMask) {
+				totalRETIUnwinds++
 			}
 			if !sbufWrote && prevRem > 0 && ref.serial0TXRemaining == 0 && (ref.sfr[SFR_SCON-0x80]&sconTI) != 0 {
 				totalTIExpiries++
@@ -1615,8 +1635,15 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 	if totalSteps < numPrograms*stepsPerProgram/2 {
 		t.Fatalf("too few executed steps: got=%d want>=%d", totalSteps, numPrograms*stepsPerProgram/2)
 	}
-	if totalIRQs == 0 || totalSBUFWrites == 0 || totalTIExpiries == 0 {
-		t.Fatalf("degenerate coverage: irqs=%d sbufWrites=%d tiExpiries=%d", totalIRQs, totalSBUFWrites, totalTIExpiries)
+	for i, n := range irqByVec {
+		if n == 0 {
+			t.Fatalf("degenerate coverage: vector index %d never fired (ex0=%d et0=%d ex1=%d et1=%d es0=%d et2=%d)",
+				i, irqByVec[0], irqByVec[1], irqByVec[2], irqByVec[3], irqByVec[4], irqByVec[5])
+		}
+	}
+	if totalPreemptions == 0 || totalRETIUnwinds == 0 || totalSBUFWrites == 0 || totalTIExpiries == 0 {
+		t.Fatalf("degenerate coverage: preemptions=%d retiUnwinds=%d sbufWrites=%d tiExpiries=%d",
+			totalPreemptions, totalRETIUnwinds, totalSBUFWrites, totalTIExpiries)
 	}
 }
 
@@ -1828,7 +1855,39 @@ func TestDifferentialSerial0TXAndTimerEdgeCases(t *testing.T) {
 		ref.sfr[SFR_SCON-0x80] = sconTI
 		ref.sfr[SFR_T2CON-0x80] = t2conTF2
 		syncState(cpu, ref)
-		runSteps(t, "priority_holdoff", cpu, ref, 20)
+		want := []struct {
+			pc        uint16
+			irqActive byte
+		}{
+			{codeBase + 3, 0},                         // step 0: MOV IE hold-off
+			{VecTimer0, irqPrioLow},                   // step 1: NOP -> ET0 Low wins natural order
+			{0x0080, irqPrioLow},                      // step 2: LJMP -> equal-priority Low sources wait
+			{0x0083, irqPrioLow},                      // step 3: MOV IP hold-off
+			{VecTimer1, irqPrioLow | irqPrioHigh},     // step 4: NOP -> ET1 High preempts ET0 ahead of ES0
+			{VecTimer1 + 1, irqPrioLow | irqPrioHigh}, // step 5: NOP -> equal-priority High ES0 waits
+			{0x0084, irqPrioLow},                      // step 6: RETI -> unwinds High + RETI hold-off
+			{codeBase + 4, 0},                         // step 7: RETI -> unwinds Low + RETI hold-off
+			{VecSerial, irqPrioHigh},                  // step 8: NOP -> ES0 High beats ET2 Low
+			{VecSerial + 2, irqPrioHigh},              // step 9: CLR TI
+			{codeBase + 5, 0},                         // step 10: RETI -> unwinds High + RETI hold-off
+			{VecTimer2, irqPrioLow},                   // step 11: NOP -> ET2 Low dispatches
+			{VecTimer2 + 2, irqPrioLow},               // step 12: CLR TF2
+			{codeBase + 6, 0},                         // step 13: RETI -> unwinds Low
+			{codeBase + 7, 0},                         // step 14: NOP -> quiet, no spurious re-entry
+		}
+		for step, w := range want {
+			div0 := ref.step()
+			cpu.Step()
+			assertRefEqual(t, "priority_holdoff step="+itoa(step), cpu, ref, div0)
+			if ref.pc != w.pc || ref.irqActiveMask != w.irqActive {
+				t.Fatalf("priority_holdoff step=%d: PC=0x%04X irqActive=0x%02X, want PC=0x%04X irqActive=0x%02X",
+					step, ref.pc, ref.irqActiveMask, w.pc, w.irqActive)
+			}
+		}
+		if (ref.sfr[SFR_TCON-0x80]&0xA0) != 0 || (ref.sfr[SFR_SCON-0x80]&sconTI) != 0 || (ref.sfr[SFR_T2CON-0x80]&t2conTF2) != 0 {
+			t.Fatalf("priority_holdoff flags not cleared: TCON=0x%02X SCON=0x%02X T2CON=0x%02X",
+				ref.sfr[SFR_TCON-0x80], ref.sfr[SFR_SCON-0x80], ref.sfr[SFR_T2CON-0x80])
+		}
 	})
 }
 
