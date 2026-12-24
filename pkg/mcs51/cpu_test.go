@@ -2763,166 +2763,6 @@ func TestExternalTimerCounterPinsAndGate(t *testing.T) {
 	}
 }
 
-func advanceOneCycleRef(c *CPU) uint16 {
-	var ovf uint16
-	tcon := c.SFR[SFR_TCON-0x80]
-	tmod := c.SFR[SFR_TMOD-0x80]
-	ckcon := c.SFR[SFR_CKCON-0x80]
-
-	c.clk12++
-	var div12 uint32
-	if c.clk12 >= cyclesPerClk12 {
-		c.clk12 -= cyclesPerClk12
-		div12 = 1
-	}
-
-	tick0 := div12
-	if ckcon&ckconT0M != 0 {
-		tick0 = 1
-	}
-	mode0 := tmod & 0x03
-	if tick0 > 0 {
-		if tcon&(1<<4) != 0 && tmod&tmodCounter0 == 0 && (tmod&tmodGate0 == 0 || !c.int0Low) {
-			switch mode0 {
-			case 0:
-				val := ((uint32(c.SFR[SFR_TH0-0x80]) << 5) | uint32(c.SFR[SFR_TL0-0x80]&0x1F)) + 1
-				if val == 0x2000 {
-					val = 0
-					c.SFR[SFR_TCON-0x80] |= 1 << 5
-					ovf |= irqBitTimer0
-				}
-				c.SFR[SFR_TL0-0x80] = (c.SFR[SFR_TL0-0x80] & 0xE0) | byte(val&0x1F)
-				c.SFR[SFR_TH0-0x80] = byte(val >> 5)
-			case 1:
-				val := ((uint32(c.SFR[SFR_TH0-0x80]) << 8) | uint32(c.SFR[SFR_TL0-0x80])) + 1
-				if val == 0x10000 {
-					val = 0
-					c.SFR[SFR_TCON-0x80] |= 1 << 5
-					ovf |= irqBitTimer0
-				}
-				c.SFR[SFR_TL0-0x80] = byte(val)
-				c.SFR[SFR_TH0-0x80] = byte(val >> 8)
-			case 2:
-				tl0 := c.SFR[SFR_TL0-0x80] + 1
-				if tl0 == 0 {
-					c.SFR[SFR_TCON-0x80] |= 1 << 5
-					ovf |= irqBitTimer0
-					tl0 = c.SFR[SFR_TH0-0x80]
-				}
-				c.SFR[SFR_TL0-0x80] = tl0
-			case 3:
-				tl0 := c.SFR[SFR_TL0-0x80] + 1
-				if tl0 == 0 {
-					c.SFR[SFR_TCON-0x80] |= 1 << 5
-					ovf |= irqBitTimer0
-				}
-				c.SFR[SFR_TL0-0x80] = tl0
-			}
-		}
-		if mode0 == 3 && (tcon&(1<<6)) != 0 {
-			th0 := c.SFR[SFR_TH0-0x80] + 1
-			if th0 == 0 {
-				c.SFR[SFR_TCON-0x80] |= 1 << 7
-				ovf |= irqBitTimer1
-			}
-			c.SFR[SFR_TH0-0x80] = th0
-		}
-	}
-
-	mode1 := (tmod >> 4) & 0x03
-	t1Runs := mode1 != 3 && tmod&tmodCounter1 == 0 && (mode0 == 3 || (tcon&(1<<6) != 0 && (tmod&tmodGate1 == 0 || !c.int1Low)))
-	tick1 := div12
-	if ckcon&ckconT1M != 0 {
-		tick1 = 1
-	}
-	if t1Runs && tick1 > 0 {
-		setsTF1 := mode0 != 3
-		switch mode1 {
-		case 0:
-			val := ((uint32(c.SFR[SFR_TH1-0x80]) << 5) | uint32(c.SFR[SFR_TL1-0x80]&0x1F)) + 1
-			if val == 0x2000 {
-				val = 0
-				if setsTF1 {
-					c.SFR[SFR_TCON-0x80] |= 1 << 7
-					ovf |= irqBitTimer1
-				}
-			}
-			c.SFR[SFR_TL1-0x80] = (c.SFR[SFR_TL1-0x80] & 0xE0) | byte(val&0x1F)
-			c.SFR[SFR_TH1-0x80] = byte(val >> 5)
-		case 1:
-			val := ((uint32(c.SFR[SFR_TH1-0x80]) << 8) | uint32(c.SFR[SFR_TL1-0x80])) + 1
-			if val == 0x10000 {
-				val = 0
-				if setsTF1 {
-					c.SFR[SFR_TCON-0x80] |= 1 << 7
-					ovf |= irqBitTimer1
-				}
-			}
-			c.SFR[SFR_TL1-0x80] = byte(val)
-			c.SFR[SFR_TH1-0x80] = byte(val >> 8)
-		case 2:
-			tl1 := c.SFR[SFR_TL1-0x80] + 1
-			if tl1 == 0 {
-				if setsTF1 {
-					c.SFR[SFR_TCON-0x80] |= 1 << 7
-					ovf |= irqBitTimer1
-				}
-				tl1 = c.SFR[SFR_TH1-0x80]
-			}
-			c.SFR[SFR_TL1-0x80] = tl1
-		}
-	}
-
-	t2con := c.SFR[SFR_T2CON-0x80]
-	t2Runs := t2con&t2conTR2 != 0 && t2con&t2conCounter == 0
-	baudGen := (t2con & t2conBaudGen) != 0
-	tick2 := div12
-	if baudGen {
-		tick2 = 2
-	} else if ckcon&ckconT2M != 0 {
-		tick2 = 1
-	}
-	if t2Runs && tick2 > 0 {
-		var reload uint32
-		if baudGen || t2con&t2conCapture == 0 {
-			reload = (uint32(c.SFR[SFR_RCAP2H-0x80]) << 8) | uint32(c.SFR[SFR_RCAP2L-0x80])
-		}
-		val := (uint32(c.SFR[SFR_TH2-0x80]) << 8) | uint32(c.SFR[SFR_TL2-0x80])
-		for range tick2 {
-			val++
-			if val == 0x10000 {
-				if !baudGen {
-					c.SFR[SFR_T2CON-0x80] |= t2conTF2
-					ovf |= irqBitTimer2
-				}
-				val = reload
-			}
-		}
-		c.SFR[SFR_TL2-0x80] = byte(val)
-		c.SFR[SFR_TH2-0x80] = byte(val >> 8)
-	}
-
-	if c.serial0TXRemaining > 0 {
-		txClockRuns := true
-		sconMode := c.SFR[SFR_SCON-0x80] >> 6
-		if sconMode == 1 || sconMode == 3 {
-			if t2con&t2conTCLK != 0 {
-				txClockRuns = t2Runs
-			} else {
-				txClockRuns = t1Runs
-			}
-		}
-		if txClockRuns {
-			c.serial0TXRemaining--
-			if c.serial0TXRemaining == 0 {
-				c.SFR[SFR_SCON-0x80] |= sconTI
-				ovf |= irqBitSerial
-			}
-		}
-	}
-	return ovf
-}
-
 func TestAdvanceTimersSinglePassMatchesSingleCycleReference(t *testing.T) {
 	type timerSeed struct {
 		name               string
@@ -2978,51 +2818,48 @@ func TestAdvanceTimersSinglePassMatchesSingleCycleReference(t *testing.T) {
 			for clk12 := range uint32(3) {
 				for _, cycles := range []uint32{1, 2, 3, 4, 5, 9} {
 					for _, serialRem := range []uint64{0, 1, 2, 4, 5, 8, 9} {
-						initCPU := func() *CPU {
-							c := newFlatCPU(nil)
-							c.clk12 = clk12
-							c.SFR[SFR_CKCON-0x80] = ckcon
-							c.SFR[SFR_TMOD-0x80] = seed.tmod
-							c.SFR[SFR_TCON-0x80] = seed.tcon
-							c.SFR[SFR_T2CON-0x80] = seed.t2con
-							c.SFR[SFR_TL0-0x80] = seed.tl0
-							c.SFR[SFR_TH0-0x80] = seed.th0
-							c.SFR[SFR_TL1-0x80] = seed.tl1
-							c.SFR[SFR_TH1-0x80] = seed.th1
-							c.SFR[SFR_TL2-0x80] = seed.tl2
-							c.SFR[SFR_TH2-0x80] = seed.th2
-							c.SFR[SFR_RCAP2L-0x80] = seed.rcap2l
-							c.SFR[SFR_RCAP2H-0x80] = seed.rcap2h
-							c.SFR[SFR_SCON-0x80] = seed.scon
-							if seed.serialRem > 0 || serialRem == 0 {
-								c.serial0TXRemaining = serialRem
-							}
-							return c
+						ref := newRef8051(nil)
+						ref.clk12 = clk12
+						ref.sfr[SFR_CKCON-0x80] = ckcon
+						ref.sfr[SFR_TMOD-0x80] = seed.tmod
+						ref.sfr[SFR_TCON-0x80] = seed.tcon
+						ref.sfr[SFR_T2CON-0x80] = seed.t2con
+						ref.sfr[SFR_TL0-0x80] = seed.tl0
+						ref.sfr[SFR_TH0-0x80] = seed.th0
+						ref.sfr[SFR_TL1-0x80] = seed.tl1
+						ref.sfr[SFR_TH1-0x80] = seed.th1
+						ref.sfr[SFR_TL2-0x80] = seed.tl2
+						ref.sfr[SFR_TH2-0x80] = seed.th2
+						ref.sfr[SFR_RCAP2L-0x80] = seed.rcap2l
+						ref.sfr[SFR_RCAP2H-0x80] = seed.rcap2h
+						ref.sfr[SFR_SCON-0x80] = seed.scon
+						if seed.serialRem > 0 || serialRem == 0 {
+							ref.serial0TXRemaining = serialRem
 						}
 
-						gotCPU := initCPU()
+						gotCPU := newFlatCPU(nil)
+						syncState(gotCPU, ref)
 						gotEarly := gotCPU.advanceTimers(cycles, true)
 
-						refCPU := initCPU()
 						var wantEarly uint16
 						for range cycles - 1 {
-							wantEarly |= advanceOneCycleRef(refCPU)
+							wantEarly |= ref.advanceOneCycle(false)
 						}
-						advanceOneCycleRef(refCPU)
+						ref.advanceOneCycle(false)
 
 						if gotEarly != wantEarly {
 							t.Fatalf("%s ckcon=0x%02X clk12=%d cyc=%d rem=%d: earlyFlags=0x%04X, want 0x%04X",
 								seed.name, ckcon, clk12, cycles, serialRem, gotEarly, wantEarly)
 						}
-						if gotCPU.clk12 != refCPU.clk12 || gotCPU.serial0TXRemaining != refCPU.serial0TXRemaining {
+						if gotCPU.clk12 != ref.clk12 || gotCPU.serial0TXRemaining != ref.serial0TXRemaining {
 							t.Fatalf("%s ckcon=0x%02X clk12=%d cyc=%d rem=%d: state clk12=%d/%d rem=%d/%d",
 								seed.name, ckcon, clk12, cycles, serialRem,
-								gotCPU.clk12, refCPU.clk12, gotCPU.serial0TXRemaining, refCPU.serial0TXRemaining)
+								gotCPU.clk12, ref.clk12, gotCPU.serial0TXRemaining, ref.serial0TXRemaining)
 						}
 						for _, sfr := range sfrWatch {
-							if gotCPU.RawSFR(sfr) != refCPU.RawSFR(sfr) {
+							if gotCPU.RawSFR(sfr) != ref.sfr[sfr-0x80] {
 								t.Fatalf("%s ckcon=0x%02X clk12=%d cyc=%d rem=%d SFR 0x%02X: got=0x%02X, want 0x%02X",
-									seed.name, ckcon, clk12, cycles, serialRem, sfr, gotCPU.RawSFR(sfr), refCPU.RawSFR(sfr))
+									seed.name, ckcon, clk12, cycles, serialRem, sfr, gotCPU.RawSFR(sfr), ref.sfr[sfr-0x80])
 							}
 						}
 					}

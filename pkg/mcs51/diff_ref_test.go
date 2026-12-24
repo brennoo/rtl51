@@ -12,14 +12,28 @@ import (
 // It intentionally uses a different decoding structure (class/mode dispatch + textbook bit-level ALU
 // helpers) so bugs in opcodes.go or cpu.go cannot be mirrored silently.
 type ref8051 struct {
-	pc        uint16
-	cycles    uint64
-	iram      [256]byte
-	sfr       [128]byte
-	xdata     [65536]byte
-	rom       *[65536]byte
-	wroteX    bool
-	lastXAddr uint16
+	pc                 uint16
+	cycles             uint64
+	iram               [256]byte
+	sfr                [128]byte
+	xdata              [65536]byte
+	rom                *[65536]byte
+	wroteX             bool
+	lastXAddr          uint16
+	clk12              uint32
+	serial0TXRemaining uint64
+	serial0TXSkipStep  bool
+	inStep             bool
+	irqActiveMask      byte
+	irqInhibit         bool
+	int0Low            bool
+	int1Low            bool
+	onSBUFWrite        func(r *ref8051, val byte)
+}
+
+func (r *ref8051) startSerial0TX(cycles uint64) {
+	r.serial0TXRemaining = cycles
+	r.serial0TXSkipStep = cycles > 0 && r.inStep
 }
 
 func newRef8051(rom *[65536]byte) *ref8051 {
@@ -80,12 +94,19 @@ func (r *ref8051) wrDirect(addr, val byte) {
 		return
 	}
 	v := r.normSFR(addr, val)
+	if addr == SFR_SBUF && r.onSBUFWrite != nil {
+		r.onSBUFWrite(r, v)
+		return
+	}
 	if addr == SFR_PSW {
 		v = (v &^ PSW_P) | r.parity()
 	}
 	r.sfr[addr-0x80] = v
 	if addr == SFR_ACC {
 		r.sfr[SFR_PSW-0x80] = (r.sfr[SFR_PSW-0x80] &^ PSW_P) | r.parity()
+	}
+	if addr == SFR_IE || addr == SFR_IP {
+		r.irqInhibit = true
 	}
 }
 
@@ -269,9 +290,309 @@ func (r *ref8051) refCycleLen(op byte) uint64 {
 	return 1
 }
 
+func (r *ref8051) advanceOneCycle(skipSerialTX bool) uint16 {
+	var ovf uint16
+	tcon := r.sfr[SFR_TCON-0x80]
+	tmod := r.sfr[SFR_TMOD-0x80]
+	ckcon := r.sfr[SFR_CKCON-0x80]
+
+	r.clk12++
+	var div12 uint32
+	if r.clk12 >= cyclesPerClk12 {
+		r.clk12 -= cyclesPerClk12
+		div12 = 1
+	}
+
+	tick0 := div12
+	if ckcon&ckconT0M != 0 {
+		tick0 = 1
+	}
+	mode0 := tmod & 0x03
+	if tick0 > 0 {
+		if tcon&(1<<4) != 0 && tmod&tmodCounter0 == 0 && (tmod&tmodGate0 == 0 || !r.int0Low) {
+			switch mode0 {
+			case 0:
+				val := ((uint32(r.sfr[SFR_TH0-0x80]) << 5) | uint32(r.sfr[SFR_TL0-0x80]&0x1F)) + 1
+				if val == 0x2000 {
+					val = 0
+					r.sfr[SFR_TCON-0x80] |= 1 << 5
+					ovf |= irqBitTimer0
+				}
+				r.sfr[SFR_TL0-0x80] = (r.sfr[SFR_TL0-0x80] & 0xE0) | byte(val&0x1F)
+				r.sfr[SFR_TH0-0x80] = byte(val >> 5)
+			case 1:
+				val := ((uint32(r.sfr[SFR_TH0-0x80]) << 8) | uint32(r.sfr[SFR_TL0-0x80])) + 1
+				if val == 0x10000 {
+					val = 0
+					r.sfr[SFR_TCON-0x80] |= 1 << 5
+					ovf |= irqBitTimer0
+				}
+				r.sfr[SFR_TL0-0x80] = byte(val)
+				r.sfr[SFR_TH0-0x80] = byte(val >> 8)
+			case 2:
+				tl0 := r.sfr[SFR_TL0-0x80] + 1
+				if tl0 == 0 {
+					r.sfr[SFR_TCON-0x80] |= 1 << 5
+					ovf |= irqBitTimer0
+					tl0 = r.sfr[SFR_TH0-0x80]
+				}
+				r.sfr[SFR_TL0-0x80] = tl0
+			case 3:
+				tl0 := r.sfr[SFR_TL0-0x80] + 1
+				if tl0 == 0 {
+					r.sfr[SFR_TCON-0x80] |= 1 << 5
+					ovf |= irqBitTimer0
+				}
+				r.sfr[SFR_TL0-0x80] = tl0
+			}
+		}
+		if mode0 == 3 && (tcon&(1<<6)) != 0 {
+			th0 := r.sfr[SFR_TH0-0x80] + 1
+			if th0 == 0 {
+				r.sfr[SFR_TCON-0x80] |= 1 << 7
+				ovf |= irqBitTimer1
+			}
+			r.sfr[SFR_TH0-0x80] = th0
+		}
+	}
+
+	mode1 := (tmod >> 4) & 0x03
+	t1Runs := mode1 != 3 && tmod&tmodCounter1 == 0 && (mode0 == 3 || (tcon&(1<<6) != 0 && (tmod&tmodGate1 == 0 || !r.int1Low)))
+	tick1 := div12
+	if ckcon&ckconT1M != 0 {
+		tick1 = 1
+	}
+	if t1Runs && tick1 > 0 {
+		setsTF1 := mode0 != 3
+		switch mode1 {
+		case 0:
+			val := ((uint32(r.sfr[SFR_TH1-0x80]) << 5) | uint32(r.sfr[SFR_TL1-0x80]&0x1F)) + 1
+			if val == 0x2000 {
+				val = 0
+				if setsTF1 {
+					r.sfr[SFR_TCON-0x80] |= 1 << 7
+					ovf |= irqBitTimer1
+				}
+			}
+			r.sfr[SFR_TL1-0x80] = (r.sfr[SFR_TL1-0x80] & 0xE0) | byte(val&0x1F)
+			r.sfr[SFR_TH1-0x80] = byte(val >> 5)
+		case 1:
+			val := ((uint32(r.sfr[SFR_TH1-0x80]) << 8) | uint32(r.sfr[SFR_TL1-0x80])) + 1
+			if val == 0x10000 {
+				val = 0
+				if setsTF1 {
+					r.sfr[SFR_TCON-0x80] |= 1 << 7
+					ovf |= irqBitTimer1
+				}
+			}
+			r.sfr[SFR_TL1-0x80] = byte(val)
+			r.sfr[SFR_TH1-0x80] = byte(val >> 8)
+		case 2:
+			tl1 := r.sfr[SFR_TL1-0x80] + 1
+			if tl1 == 0 {
+				if setsTF1 {
+					r.sfr[SFR_TCON-0x80] |= 1 << 7
+					ovf |= irqBitTimer1
+				}
+				tl1 = r.sfr[SFR_TH1-0x80]
+			}
+			r.sfr[SFR_TL1-0x80] = tl1
+		}
+	}
+
+	t2con := r.sfr[SFR_T2CON-0x80]
+	t2Runs := t2con&t2conTR2 != 0 && t2con&t2conCounter == 0
+	baudGen := (t2con & t2conBaudGen) != 0
+	tick2 := div12
+	if baudGen {
+		tick2 = 2
+	} else if ckcon&ckconT2M != 0 {
+		tick2 = 1
+	}
+	if t2Runs && tick2 > 0 {
+		var reload uint32
+		if baudGen || t2con&t2conCapture == 0 {
+			reload = (uint32(r.sfr[SFR_RCAP2H-0x80]) << 8) | uint32(r.sfr[SFR_RCAP2L-0x80])
+		}
+		val := (uint32(r.sfr[SFR_TH2-0x80]) << 8) | uint32(r.sfr[SFR_TL2-0x80])
+		for range tick2 {
+			val++
+			if val == 0x10000 {
+				if !baudGen {
+					r.sfr[SFR_T2CON-0x80] |= t2conTF2
+					ovf |= irqBitTimer2
+				}
+				val = reload
+			}
+		}
+		r.sfr[SFR_TL2-0x80] = byte(val)
+		r.sfr[SFR_TH2-0x80] = byte(val >> 8)
+	}
+
+	if !skipSerialTX && r.serial0TXRemaining > 0 {
+		txClockRuns := true
+		sconMode := r.sfr[SFR_SCON-0x80] >> 6
+		if sconMode == 1 || sconMode == 3 {
+			if t2con&t2conTCLK != 0 {
+				txClockRuns = t2Runs
+			} else {
+				txClockRuns = t1Runs
+			}
+		}
+		if txClockRuns {
+			r.serial0TXRemaining--
+			if r.serial0TXRemaining == 0 {
+				r.sfr[SFR_SCON-0x80] |= sconTI
+				ovf |= irqBitSerial
+			}
+		}
+	}
+	return ovf
+}
+
+func (r *ref8051) dispatchableIRQMask() uint16 {
+	if (r.sfr[SFR_IE-0x80]&0x80) == 0 || (r.irqActiveMask&irqPrioHigh) != 0 {
+		return 0
+	}
+	en := r.sfr[SFR_IE-0x80] & 0x3F // EX0, ET0, EX1, ET1, ES0, ET2 (excludes ES1 and extended IRQs)
+	if r.irqActiveMask != 0 {       // irqPrioLow active: only high-priority sources may preempt
+		en &= r.sfr[SFR_IP-0x80]
+	}
+	return uint16(en) << 1
+}
+
+func (r *ref8051) pendingIRQMaskFor(enMask uint16) uint16 {
+	if enMask == 0 {
+		return 0
+	}
+	var mask uint16
+	tcon := r.sfr[SFR_TCON-0x80]
+	if tcon&(1<<1) != 0 {
+		mask |= irqBitExt0
+	}
+	if tcon&(1<<5) != 0 {
+		mask |= irqBitTimer0
+	}
+	if tcon&(1<<3) != 0 {
+		mask |= irqBitExt1
+	}
+	if tcon&(1<<7) != 0 {
+		mask |= irqBitTimer1
+	}
+	if r.sfr[SFR_SCON-0x80]&(sconRI|sconTI) != 0 {
+		mask |= irqBitSerial
+	}
+	if r.sfr[SFR_T2CON-0x80]&(t2conTF2|t2conEXF2) != 0 {
+		mask |= irqBitTimer2
+	}
+	return mask & enMask
+}
+
+func (r *ref8051) stepTimersAndInterrupts(cycles uint32, preFlags, enMask uint16) {
+	if cycles == 0 {
+		return
+	}
+	skipSerialTX := r.serial0TXSkipStep
+	r.serial0TXSkipStep = false
+	if r.irqInhibit || enMask == 0 {
+		for range cycles {
+			r.advanceOneCycle(skipSerialTX)
+		}
+		return
+	}
+	if preFlags != 0 {
+		preFlags = r.pendingIRQMaskFor(preFlags)
+	}
+	var earlyFlags uint16
+	for i := range cycles {
+		ovf := r.advanceOneCycle(skipSerialTX)
+		if i+1 < cycles {
+			earlyFlags |= ovf
+		}
+	}
+	if candidates := preFlags | (earlyFlags & enMask); candidates != 0 {
+		r.checkInterruptsMask(candidates)
+	}
+}
+
+func (r *ref8051) checkInterruptsMask(detected uint16) {
+	if detected == 0 || (r.sfr[SFR_IE-0x80]&0x80) == 0 || (r.irqActiveMask&irqPrioHigh) != 0 {
+		return
+	}
+	ie := r.sfr[SFR_IE-0x80] & 0x3F
+	ip := r.sfr[SFR_IP-0x80]
+	if r.tryDispatchPriorityLevel(ie, ip, detected, irqPrioHigh) {
+		return
+	}
+	if r.irqActiveMask == 0 {
+		r.tryDispatchPriorityLevel(ie, ^ip, detected, irqPrioLow)
+	}
+}
+
+func (r *ref8051) tryDispatchPriorityLevel(ie, prioMask byte, detected uint16, prioBit byte) bool {
+	mask := ie & prioMask
+	tcon := r.sfr[SFR_TCON-0x80]
+	if (mask&(1<<0)) != 0 && (detected&irqBitExt0) != 0 && (tcon&(1<<1)) != 0 {
+		if (tcon&0x01) != 0 || !r.int0Low {
+			r.sfr[SFR_TCON-0x80] &^= 1 << 1
+		}
+		r.dispatchISR(VecExt0, prioBit)
+		return true
+	}
+	if (mask&(1<<1)) != 0 && (detected&irqBitTimer0) != 0 && (tcon&(1<<5)) != 0 {
+		r.sfr[SFR_TCON-0x80] &^= 1 << 5
+		r.dispatchISR(VecTimer0, prioBit)
+		return true
+	}
+	if (mask&(1<<2)) != 0 && (detected&irqBitExt1) != 0 && (tcon&(1<<3)) != 0 {
+		if (tcon&0x04) != 0 || !r.int1Low {
+			r.sfr[SFR_TCON-0x80] &^= 1 << 3
+		}
+		r.dispatchISR(VecExt1, prioBit)
+		return true
+	}
+	if (mask&(1<<3)) != 0 && (detected&irqBitTimer1) != 0 && (tcon&(1<<7)) != 0 {
+		r.sfr[SFR_TCON-0x80] &^= 1 << 7
+		r.dispatchISR(VecTimer1, prioBit)
+		return true
+	}
+	if (mask&(1<<4)) != 0 && (detected&irqBitSerial) != 0 && (r.sfr[SFR_SCON-0x80]&(sconRI|sconTI)) != 0 {
+		r.dispatchISR(VecSerial, prioBit)
+		return true
+	}
+	if (mask&(1<<5)) != 0 && (detected&irqBitTimer2) != 0 && (r.sfr[SFR_T2CON-0x80]&(t2conTF2|t2conEXF2)) != 0 {
+		r.dispatchISR(VecTimer2, prioBit)
+		return true
+	}
+	return false
+}
+
+func (r *ref8051) dispatchISR(vec uint16, prioBit byte) {
+	r.irqActiveMask |= prioBit
+	r.push(byte(r.pc))
+	r.push(byte(r.pc >> 8))
+	r.pc = vec
+	r.cycles += vectorCycles
+	for range vectorCycles {
+		r.advanceOneCycle(false)
+	}
+}
+
 func (r *ref8051) step() bool {
+	r.irqInhibit = false
+	enMask := r.dispatchableIRQMask()
+	preFlags := r.pendingIRQMaskFor(enMask)
 	op := r.fetch()
-	r.cycles += r.refCycleLen(op)
+	cyc := r.refCycleLen(op)
+	r.inStep = true
+	divByZero := r.execOpcode(op)
+	r.inStep = false
+	r.cycles += cyc
+	r.stepTimersAndInterrupts(uint32(cyc), preFlags, enMask)
+	return divByZero
+}
+
+func (r *ref8051) execOpcode(op byte) bool {
 	hi := op >> 4
 	lo := op & 0x0F
 
@@ -388,9 +709,15 @@ func (r *ref8051) step() bool {
 				r.pc = uint16(int32(r.pc) + int32(rel))
 			}
 		case 2: // RETI
+			r.irqInhibit = true
 			h := r.pop()
 			l := r.pop()
 			r.pc = (uint16(h) << 8) | uint16(l)
+			if (r.irqActiveMask & irqPrioHigh) != 0 {
+				r.irqActiveMask &^= irqPrioHigh
+			} else {
+				r.irqActiveMask &^= irqPrioLow
+			}
 		case 3: // RLC A
 			a := r.sfr[SFR_ACC-0x80]
 			c := (r.sfr[SFR_PSW-0x80] & PSW_CY) != 0
@@ -704,6 +1031,9 @@ var diffWatchedSFRs = []byte{
 	SFR_DPL, SFR_DPH, SFR_DPL1, SFR_DPH1, SFR_DPS,
 	SFR_MPAGE, SFR_P0, SFR_P1, SFR_P2, SFR_P3,
 	SFR_CKCON, SFR_PSBANK,
+	SFR_TCON, SFR_TMOD, SFR_TL0, SFR_TL1, SFR_TH0, SFR_TH1,
+	SFR_SCON, SFR_SBUF, SFR_IE, SFR_IP,
+	SFR_T2CON, SFR_RCAP2L, SFR_RCAP2H, SFR_TL2, SFR_TH2,
 }
 
 func assertRefEqual(t *testing.T, label string, c *CPU, r *ref8051, divByZero bool) {
@@ -713,6 +1043,21 @@ func assertRefEqual(t *testing.T, label string, c *CPU, r *ref8051, divByZero bo
 	}
 	if c.Cycles != r.cycles {
 		t.Fatalf("%s: Cycles got=%d ref=%d", label, c.Cycles, r.cycles)
+	}
+	if c.clk12 != r.clk12 {
+		t.Fatalf("%s: clk12 got=%d ref=%d", label, c.clk12, r.clk12)
+	}
+	if c.serial0TXRemaining != r.serial0TXRemaining {
+		t.Fatalf("%s: serial0TXRemaining got=%d ref=%d", label, c.serial0TXRemaining, r.serial0TXRemaining)
+	}
+	if c.serial0TXSkipStep != r.serial0TXSkipStep {
+		t.Fatalf("%s: serial0TXSkipStep got=%v ref=%v", label, c.serial0TXSkipStep, r.serial0TXSkipStep)
+	}
+	if c.irqActiveMask != r.irqActiveMask {
+		t.Fatalf("%s: irqActiveMask got=0x%02X ref=0x%02X", label, c.irqActiveMask, r.irqActiveMask)
+	}
+	if c.irqInhibit != r.irqInhibit {
+		t.Fatalf("%s: irqInhibit got=%v ref=%v", label, c.irqInhibit, r.irqInhibit)
 	}
 	if divByZero {
 		// Architectural DIV AB with B=0 leaves A and B undefined; verify CY=0, OV=1,
@@ -771,6 +1116,13 @@ func syncState(c *CPU, r *ref8051) {
 	c.IRAM = r.iram
 	c.SFR = r.sfr
 	c.XDATA = r.xdata
+	c.clk12 = r.clk12
+	c.serial0TXRemaining = r.serial0TXRemaining
+	c.serial0TXSkipStep = r.serial0TXSkipStep
+	c.irqActiveMask = r.irqActiveMask
+	c.irqInhibit = r.irqInhibit
+	c.int0Low = r.int0Low
+	c.int1Low = r.int1Low
 }
 
 func isModeledDiffSFR(addr byte) bool {
@@ -778,7 +1130,10 @@ func isModeledDiffSFR(addr byte) bool {
 	case SFR_ACC, SFR_B, SFR_PSW, SFR_SP,
 		SFR_DPL, SFR_DPH, SFR_DPL1, SFR_DPH1, SFR_DPS,
 		SFR_MPAGE, SFR_P0, SFR_P1, SFR_P2, SFR_P3,
-		SFR_CKCON, SFR_PSBANK:
+		SFR_CKCON, SFR_PSBANK,
+		SFR_TCON, SFR_TMOD, SFR_TL0, SFR_TL1, SFR_TH0, SFR_TH1,
+		SFR_SCON, SFR_SBUF, SFR_IE, SFR_IP,
+		SFR_T2CON, SFR_RCAP2L, SFR_RCAP2H, SFR_TL2, SFR_TH2:
 		return true
 	}
 	return false
@@ -881,6 +1236,9 @@ func TestDifferentialAll256Opcodes(t *testing.T) {
 		{SFR_PSW, 0x81},
 		{SFR_SP, 0xFF},
 		{0xD0, 0x04},
+		{SFR_TCON, 0x50},
+		{SFR_IE, 0x82},
+		{SFR_IP, 0x02},
 	}
 
 	for _, st := range edgeStates {
@@ -900,21 +1258,17 @@ func TestDifferentialAll256Opcodes(t *testing.T) {
 				rom[ref.pc+1] = ops[0]
 				rom[ref.pc+2] = ops[1]
 
-				// Avoid targeting timer/IE/PCON control SFRs where ref8051 omits timers/IRQ/stop mode.
-				if ops[0] >= 0x80 && ops[0] != SFR_ACC && ops[0] != SFR_B && ops[0] != SFR_PSW && ops[0] != SFR_SP &&
-					ops[0] != SFR_DPL && ops[0] != SFR_DPH && ops[0] != SFR_DPL1 && ops[0] != SFR_DPH1 &&
-					ops[0] != SFR_DPS && ops[0] != SFR_MPAGE && ops[0] != SFR_P0 && ops[0] != SFR_P1 &&
-					ops[0] != SFR_P2 && ops[0] != SFR_P3 {
+				// Avoid targeting unmodeled SFRs (PCON, EIE/EIP/EXIF/EICON, Serial 1, unmapped slots).
+				if ops[0] >= 0x80 && !isModeledDiffSFR(ops[0]) {
 					continue
 				}
 				// For 0x85 (MOV dst, src), skip when dst is an unmodeled SFR.
-				if op == 0x85 && ops[1] >= 0x80 && ops[1] != SFR_ACC && ops[1] != SFR_PSW && ops[1] != SFR_SP && ops[1] != SFR_P1 {
+				if op == 0x85 && ops[1] >= 0x80 && !isModeledDiffSFR(ops[1]) {
 					continue
 				}
-				// For bit ops, restrict SFR bit targets to ACC/PSW/P0/P1/P2/P3.
+				// For bit ops, restrict SFR bit targets to modeled bit-addressable SFRs.
 				if (op == 0x10 || op == 0x20 || op == 0x30 || op == 0x72 || op == 0x82 || op == 0x92 || op == 0xA0 || op == 0xA2 || op == 0xB0 || op == 0xB2 || op == 0xC2 || op == 0xD2) && ops[0] >= 0x80 {
-					base := ops[0] & 0xF8
-					if base != SFR_ACC && base != SFR_PSW && base != SFR_P0 && base != SFR_P1 && base != SFR_P2 && base != SFR_P3 && base != SFR_B {
+					if !isModeledDiffSFR(ops[0] & 0xF8) {
 						continue
 					}
 				}
@@ -937,6 +1291,7 @@ func byteHex(b byte) string {
 }
 
 type randomProgConfig struct {
+	startPC     int
 	region      int
 	safeSFRs    []byte
 	safeBitSFRs []byte
@@ -944,7 +1299,7 @@ type randomProgConfig struct {
 	forbidA5    bool // skip undefined opcode 0xA5 for uCsim version independence
 }
 
-// generateAlignedRandomProgram lays out aligned instructions across all opcodes in [0, cfg.region),
+// generateAlignedRandomProgram lays out aligned instructions across all opcodes in [cfg.startPC, cfg.region),
 // terminates the stream with an LJMP sentinel back to the first instruction, and patches all
 // LJMP/LCALL, AJMP/ACALL, and relative branch targets onto valid instruction boundaries.
 func generateAlignedRandomProgram(rng *rand.Rand, rom *[65536]byte, cfg randomProgConfig) []uint16 {
@@ -969,8 +1324,8 @@ func generateAlignedRandomProgram(rng *rand.Rand, rom *[65536]byte, cfg randomPr
 	var instPCs []uint16
 	var blockPCs [8][]uint16
 
-	// Pass 1: lay out aligned instructions in [0, cfg.region).
-	pc := 0
+	// Pass 1: lay out aligned instructions in [cfg.startPC, cfg.region).
+	pc := cfg.startPC
 	for pc <= cfg.region-6 {
 		op := byte(rng.IntN(256))
 		if cfg.forbidA5 && op == 0xA5 {
@@ -1059,6 +1414,59 @@ func generateAlignedRandomProgram(rng *rand.Rand, rom *[65536]byte, cfg randomPr
 	return instPCs
 }
 
+func diffSBUFDuration(val byte) uint64 {
+	if val&0x1F == 0 {
+		return 0
+	}
+	return 1 + uint64(val&0x0F)
+}
+
+func emitDiffVectorStubs(rng *rand.Rand, rom *[65536]byte, isrBase int, cfg randomProgConfig) {
+	vecs := []uint16{VecExt0, VecTimer0, VecExt1, VecTimer1, VecSerial, VecTimer2}
+	for i := range 0x40 {
+		rom[i] = 0x00 // NOP
+	}
+	for i := isrBase; i < 2048; i++ {
+		rom[i] = 0x32 // RETI
+	}
+	pos := isrBase
+	for _, vec := range vecs {
+		rom[vec] = 0x02 // LJMP isr
+		rom[vec+1] = byte(pos >> 8)
+		rom[vec+2] = byte(pos)
+		bodyLen := 1 + rng.IntN(3)
+		for range bodyLen {
+			switch rng.IntN(6) {
+			case 0:
+				rom[pos] = 0x00 // NOP
+				pos++
+			case 1:
+				rom[pos] = 0x04 // INC A
+				pos++
+			case 2:
+				rom[pos] = 0x05 // INC direct
+				rom[pos+1] = cfg.safeSFRs[rng.IntN(len(cfg.safeSFRs))]
+				pos += 2
+			case 3:
+				rom[pos] = 0xC2 // CLR bit
+				rom[pos+1] = cfg.safeBitSFRs[rng.IntN(len(cfg.safeBitSFRs))] | byte(rng.IntN(8))
+				pos += 2
+			case 4:
+				rom[pos] = 0xD2 // SETB bit
+				rom[pos+1] = cfg.safeBitSFRs[rng.IntN(len(cfg.safeBitSFRs))] | byte(rng.IntN(8))
+				pos += 2
+			default:
+				rom[pos] = 0x75 // MOV direct, #imm
+				rom[pos+1] = cfg.safeSFRs[rng.IntN(len(cfg.safeSFRs))]
+				rom[pos+2] = byte(rng.IntN(256))
+				pos += 3
+			}
+		}
+		rom[pos] = 0x32 // RETI
+		pos++
+	}
+}
+
 func TestDifferentialRandomPrograms(t *testing.T) {
 	numPrograms := 3000
 	if testing.Short() {
@@ -1066,27 +1474,59 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 	}
 	const stepsPerProgram = 64
 	const progRegion = 2048 // 0x0000..0x07FF covers all eight 256-byte AJMP/ACALL blocks
+	const isrBase = 0x07A0
 
-	cfg := randomProgConfig{
-		region: progRegion,
-		safeSFRs: []byte{
-			SFR_ACC, SFR_B, SFR_PSW, SFR_SP,
-			SFR_DPL, SFR_DPH, SFR_DPL1, SFR_DPH1, SFR_DPS,
-			SFR_MPAGE, SFR_P0, SFR_P1, SFR_P2, SFR_P3,
-			SFR_CKCON, SFR_PSBANK,
-		},
-		safeBitSFRs: []byte{SFR_P0, SFR_P1, SFR_P2, SFR_P3, SFR_PSW, SFR_ACC, SFR_B},
+	baseSafeSFRs := []byte{
+		SFR_ACC, SFR_B, SFR_PSW, SFR_SP,
+		SFR_DPL, SFR_DPH, SFR_DPL1, SFR_DPH1, SFR_DPS,
+		SFR_MPAGE, SFR_P0, SFR_P1, SFR_P2, SFR_P3,
+		SFR_CKCON, SFR_PSBANK,
+		SFR_TCON, SFR_TMOD, SFR_TL0, SFR_TL1, SFR_TH0, SFR_TH1,
+		SFR_SCON, SFR_SBUF, SFR_IE, SFR_IP,
+		SFR_T2CON, SFR_RCAP2L, SFR_RCAP2H, SFR_TL2, SFR_TH2,
+	}
+	baseSafeBitSFRs := []byte{
+		SFR_P0, SFR_P1, SFR_P2, SFR_P3, SFR_PSW, SFR_ACC, SFR_B,
+		SFR_TCON, SFR_SCON, SFR_IE, SFR_IP, SFR_T2CON,
 	}
 
 	rng := rand.New(rand.NewPCG(0x8051_2026, 0xD8051_0001))
 	rom := new([65536]byte)
 	cpu := NewCPU(func(pc uint16) byte { return rom[pc] })
+	cpu.SetSFRHooks(SFR_SBUF, nil, func(c *CPU, addr, val byte) {
+		c.StartSerial0TX(diffSBUFDuration(val))
+	})
+
 	totalSteps := 0
+	var irqByVec [6]int // VecExt0, VecTimer0, VecExt1, VecTimer1, VecSerial, VecTimer2
+	totalPreemptions := 0
+	totalRETIUnwinds := 0
+	totalSBUFWrites := 0
+	totalTIExpiries := 0
 
 	for prog := range numPrograms {
+		irqBiased := prog%2 == 1
+		cfg := randomProgConfig{
+			region:      progRegion,
+			safeSFRs:    baseSafeSFRs,
+			safeBitSFRs: baseSafeBitSFRs,
+		}
+		if irqBiased {
+			cfg.startPC = 0x0040
+			cfg.region = isrBase
+		}
 		instPCs := generateAlignedRandomProgram(rng, rom, cfg)
+		if irqBiased {
+			emitDiffVectorStubs(rng, rom, isrBase, cfg)
+		}
 
+		sbufWrote := false
 		ref := newRef8051(rom)
+		ref.onSBUFWrite = func(r *ref8051, val byte) {
+			sbufWrote = true
+			totalSBUFWrites++
+			r.startSerial0TX(diffSBUFDuration(val))
+		}
 		ref.pc = instPCs[rng.IntN(len(instPCs)-1)]
 		ref.sfr[SFR_ACC-0x80] = byte(rng.IntN(256))
 		ref.sfr[SFR_B-0x80] = byte(rng.IntN(256))
@@ -1098,7 +1538,40 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 		ref.sfr[SFR_DPH1-0x80] = byte(rng.IntN(8))
 		ref.sfr[SFR_DPS-0x80] = byte(rng.IntN(2))
 		ref.sfr[SFR_MPAGE-0x80] = byte(rng.IntN(8))
-		ref.sfr[SFR_CKCON-0x80] = byte(rng.IntN(8)) // stretch bits 0..7 only
+		ref.clk12 = uint32(rng.IntN(cyclesPerClk12))
+		ref.sfr[SFR_CKCON-0x80] = byte(rng.IntN(64)) // stretch + T0M/T1M/T2M
+		ref.sfr[SFR_TMOD-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_TCON-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_T2CON-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_SCON-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_SBUF-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_IE-0x80] = byte(rng.IntN(256)) & 0xBF // exclude ES1
+		ref.sfr[SFR_IP-0x80] = ipReset | (byte(rng.IntN(256)) & 0x3F)
+		ref.sfr[SFR_TL0-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_TH0-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_TL1-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_TH1-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_TL2-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_TH2-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_RCAP2L-0x80] = byte(rng.IntN(256))
+		ref.sfr[SFR_RCAP2H-0x80] = byte(rng.IntN(256))
+		ref.serial0TXRemaining = uint64(rng.IntN(16))
+		ref.int0Low = rng.IntN(4) == 0
+		ref.int1Low = rng.IntN(4) == 0
+		if irqBiased {
+			ref.sfr[SFR_TCON-0x80] |= 0x50 // TR0 | TR1
+			ref.sfr[SFR_T2CON-0x80] |= t2conTR2
+			ref.sfr[SFR_IE-0x80] |= 0x80 | byte(rng.IntN(0x40)) // EA + enabled standard sources
+			ref.sfr[SFR_TL0-0x80] = 0xF0 | byte(rng.IntN(16))
+			ref.sfr[SFR_TH0-0x80] = 0xF0 | byte(rng.IntN(16))
+			ref.sfr[SFR_TL1-0x80] = 0xF0 | byte(rng.IntN(16))
+			ref.sfr[SFR_TH1-0x80] = 0xF0 | byte(rng.IntN(16))
+			ref.sfr[SFR_TL2-0x80] = 0xF0 | byte(rng.IntN(16))
+			ref.sfr[SFR_TH2-0x80] = 0xFF
+			ref.sfr[SFR_RCAP2L-0x80] = 0xF0 | byte(rng.IntN(16))
+			ref.sfr[SFR_RCAP2H-0x80] = 0xFF
+			ref.serial0TXRemaining = uint64(1 + rng.IntN(8))
+		}
 		for i := range 256 {
 			ref.iram[i] = byte(rng.IntN(256))
 		}
@@ -1115,6 +1588,9 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 			}
 
 			prevPC := ref.pc
+			prevIRQMask := ref.irqActiveMask
+			prevRem := ref.serial0TXRemaining
+			sbufWrote = false
 			op := rom[prevPC]
 			op1 := rom[prevPC+1]
 			op2 := rom[prevPC+2]
@@ -1123,6 +1599,30 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 			div0 := ref.step()
 			cpu.Step()
 			totalSteps++
+			if bits.OnesCount8(ref.irqActiveMask) > bits.OnesCount8(prevIRQMask) {
+				switch ref.pc {
+				case VecExt0:
+					irqByVec[0]++
+				case VecTimer0:
+					irqByVec[1]++
+				case VecExt1:
+					irqByVec[2]++
+				case VecTimer1:
+					irqByVec[3]++
+				case VecSerial:
+					irqByVec[4]++
+				case VecTimer2:
+					irqByVec[5]++
+				}
+				if prevIRQMask == irqPrioLow && ref.irqActiveMask == irqPrioLow|irqPrioHigh {
+					totalPreemptions++
+				}
+			} else if bits.OnesCount8(ref.irqActiveMask) < bits.OnesCount8(prevIRQMask) {
+				totalRETIUnwinds++
+			}
+			if !sbufWrote && prevRem > 0 && ref.serial0TXRemaining == 0 && (ref.sfr[SFR_SCON-0x80]&sconTI) != 0 {
+				totalTIExpiries++
+			}
 			if div0 {
 				assertRefEqual(t, label, cpu, ref, true)
 				break
@@ -1135,6 +1635,260 @@ func TestDifferentialRandomPrograms(t *testing.T) {
 	if totalSteps < numPrograms*stepsPerProgram/2 {
 		t.Fatalf("too few executed steps: got=%d want>=%d", totalSteps, numPrograms*stepsPerProgram/2)
 	}
+	for i, n := range irqByVec {
+		if n == 0 {
+			t.Fatalf("degenerate coverage: vector index %d never fired (ex0=%d et0=%d ex1=%d et1=%d es0=%d et2=%d)",
+				i, irqByVec[0], irqByVec[1], irqByVec[2], irqByVec[3], irqByVec[4], irqByVec[5])
+		}
+	}
+	if totalPreemptions == 0 || totalRETIUnwinds == 0 || totalSBUFWrites == 0 || totalTIExpiries == 0 {
+		t.Fatalf("degenerate coverage: preemptions=%d retiUnwinds=%d sbufWrites=%d tiExpiries=%d",
+			totalPreemptions, totalRETIUnwinds, totalSBUFWrites, totalTIExpiries)
+	}
+}
+
+func TestDifferentialSerial0TXAndTimerEdgeCases(t *testing.T) {
+	const codeBase = 0x0040
+	newPair := func(code []byte, sbufDur func(byte) uint64) (*CPU, *ref8051) {
+		rom := new([65536]byte)
+		copy(rom[codeBase:], code)
+		for _, vec := range []uint16{VecExt0, VecTimer0, VecExt1, VecTimer1, VecSerial, VecTimer2} {
+			rom[vec] = 0x32 // RETI
+		}
+		cpu := NewCPU(func(pc uint16) byte { return rom[pc] })
+		ref := newRef8051(rom)
+		ref.pc = codeBase
+		if sbufDur != nil {
+			cpu.SetSFRHooks(SFR_SBUF, nil, func(c *CPU, addr, val byte) {
+				c.StartSerial0TX(sbufDur(val))
+			})
+			ref.onSBUFWrite = func(r *ref8051, val byte) {
+				r.startSerial0TX(sbufDur(val))
+			}
+		}
+		return cpu, ref
+	}
+	runSteps := func(t *testing.T, name string, cpu *CPU, ref *ref8051, n int) {
+		t.Helper()
+		for step := range n {
+			div0 := ref.step()
+			cpu.Step()
+			assertRefEqual(t, name+" step="+itoa(step), cpu, ref, div0)
+		}
+	}
+
+	t.Run("sbuf_write_with_stopped_timer1_and_timer2", func(t *testing.T) {
+		// MOV SBUF, #5; NOP; SETB TR1; NOP*8
+		code := []byte{
+			0x75, SFR_SBUF, 0x05,
+			0x00,
+			0xD2, 0x8E, // SETB TR1
+		}
+		cpu, ref := newPair(code, func(v byte) uint64 { return uint64(v) })
+		ref.sfr[SFR_SCON-0x80] = 0x50 // Mode 1, T1 baud
+		ref.sfr[SFR_TMOD-0x80] = 0x20 // T1 Mode 2, TR1=0
+		syncState(cpu, ref)
+		runSteps(t, "t1_stopped", cpu, ref, 2)
+		if ref.serial0TXRemaining != 5 || (ref.sfr[SFR_SCON-0x80]&sconTI) != 0 {
+			t.Fatalf("t1_stopped after MOV SBUF + NOP: rem=%d SCON=0x%02X, want rem=5 TI=0",
+				ref.serial0TXRemaining, ref.sfr[SFR_SCON-0x80])
+		}
+		runSteps(t, "t1_started", cpu, ref, 4)
+		if ref.serial0TXRemaining != 0 || (ref.sfr[SFR_SCON-0x80]&sconTI) == 0 {
+			t.Fatalf("t1_stopped after SETB TR1 + 3 NOP: rem=%d SCON=0x%02X, want rem=0 TI=1",
+				ref.serial0TXRemaining, ref.sfr[SFR_SCON-0x80])
+		}
+
+		// MOV SBUF, #5; NOP; SETB TR2; NOP*8
+		code2 := []byte{
+			0x75, SFR_SBUF, 0x05,
+			0x00,
+			0xD2, 0xCA, // SETB TR2
+		}
+		cpu2, ref2 := newPair(code2, func(v byte) uint64 { return uint64(v) })
+		ref2.sfr[SFR_SCON-0x80] = 0x50  // Mode 1
+		ref2.sfr[SFR_T2CON-0x80] = 0x30 // RCLK|TCLK, TR2=0
+		syncState(cpu2, ref2)
+		runSteps(t, "t2_stopped", cpu2, ref2, 2)
+		if ref2.serial0TXRemaining != 5 || (ref2.sfr[SFR_SCON-0x80]&sconTI) != 0 {
+			t.Fatalf("t2_stopped after MOV SBUF + NOP: rem=%d SCON=0x%02X, want rem=5 TI=0",
+				ref2.serial0TXRemaining, ref2.sfr[SFR_SCON-0x80])
+		}
+		runSteps(t, "t2_started", cpu2, ref2, 4)
+		if ref2.serial0TXRemaining != 0 || (ref2.sfr[SFR_SCON-0x80]&sconTI) == 0 {
+			t.Fatalf("t2_stopped after SETB TR2 + 3 NOP: rem=%d SCON=0x%02X, want rem=0 TI=1",
+				ref2.serial0TXRemaining, ref2.sfr[SFR_SCON-0x80])
+		}
+	})
+
+	t.Run("sbuf_write_gate1_frozen_vs_running", func(t *testing.T) {
+		for _, int1Low := range []bool{true, false} {
+			code := []byte{0x75, SFR_SBUF, 0x04} // MOV SBUF, #4 followed by NOPs
+			cpu, ref := newPair(code, func(v byte) uint64 { return uint64(v) })
+			ref.sfr[SFR_SCON-0x80] = 0x50
+			ref.sfr[SFR_TMOD-0x80] = 0xA0 // GATE1 | Mode 2
+			ref.sfr[SFR_TCON-0x80] = 0x40 // TR1=1
+			ref.int1Low = int1Low
+			name := "gate1_high"
+			if int1Low {
+				name = "gate1_low"
+			}
+			syncState(cpu, ref)
+			runSteps(t, name, cpu, ref, 10)
+			if int1Low {
+				if ref.serial0TXRemaining != 4 || (ref.sfr[SFR_SCON-0x80]&sconTI) != 0 {
+					t.Fatalf("%s: rem=%d SCON=0x%02X, want rem=4 TI=0",
+						name, ref.serial0TXRemaining, ref.sfr[SFR_SCON-0x80])
+				}
+			} else if ref.serial0TXRemaining != 0 || (ref.sfr[SFR_SCON-0x80]&sconTI) == 0 {
+				t.Fatalf("%s: rem=%d SCON=0x%02X, want rem=0 TI=1",
+					name, ref.serial0TXRemaining, ref.sfr[SFR_SCON-0x80])
+			}
+		}
+	})
+
+	t.Run("sbuf_write_while_et0_pending_decrements_in_vector_lcall", func(t *testing.T) {
+		code := []byte{0x75, SFR_SBUF, 0x06} // MOV SBUF, #6 -> vector to VecTimer0 (4 cycles)
+		cpu, ref := newPair(code, func(v byte) uint64 { return uint64(v) })
+		ref.sfr[SFR_SCON-0x80] = 0x00 // Mode 0: always ticks
+		ref.sfr[SFR_IE-0x80] = 0x82   // EA | ET0
+		ref.sfr[SFR_TCON-0x80] = 0x20 // TF0 already pending
+		syncState(cpu, ref)
+		// Step 0: MOV SBUF, #6 (3 cycles, TX skipped) + vector LCALL (4 cycles, TX 6 -> 2).
+		ref.step()
+		cpu.Step()
+		assertRefEqual(t, "sbuf_pending_et0 step=0", cpu, ref, false)
+		if ref.pc != VecTimer0 || ref.serial0TXRemaining != 2 || (ref.sfr[SFR_SCON-0x80]&sconTI) != 0 {
+			t.Fatalf("after MOV SBUF + vector LCALL: PC=0x%04X rem=%d SCON=0x%02X, want PC=0x%04X rem=2 SCON=0x00",
+				ref.pc, ref.serial0TXRemaining, ref.sfr[SFR_SCON-0x80], VecTimer0)
+		}
+		// Step 1: RETI at VecTimer0 (4 cycles, TX 2 -> 0, sets TI).
+		ref.step()
+		cpu.Step()
+		assertRefEqual(t, "sbuf_pending_et0 step=1", cpu, ref, false)
+		if ref.serial0TXRemaining != 0 || (ref.sfr[SFR_SCON-0x80]&sconTI) == 0 {
+			t.Fatalf("after RETI: rem=%d SCON=0x%02X, want rem=0 TI=1",
+				ref.serial0TXRemaining, ref.sfr[SFR_SCON-0x80])
+		}
+	})
+
+	t.Run("clr_tf0_and_clr_ti_vs_early_and_final_overflow", func(t *testing.T) {
+		// CLR TF0 (2 cycles) with TF0 already set and overflow on cycle 1 vs cycle 2.
+		for _, tl0 := range []byte{0xFF, 0xFE} {
+			code := []byte{0xC2, 0x8D, 0x00, 0x00} // CLR TF0; NOP; NOP
+			cpu, ref := newPair(code, nil)
+			ref.sfr[SFR_CKCON-0x80] = ckconReset | ckconT0M
+			ref.sfr[SFR_TMOD-0x80] = 0x01
+			ref.sfr[SFR_TH0-0x80] = 0xFF
+			ref.sfr[SFR_TL0-0x80] = tl0
+			ref.sfr[SFR_TCON-0x80] = 0x30 // TR0 | TF0
+			ref.sfr[SFR_IE-0x80] = 0x82   // EA | ET0
+			name := "clr_tf0_tl0_" + byteHex(tl0)
+			syncState(cpu, ref)
+			runSteps(t, name, cpu, ref, 1)
+			if tl0 == 0xFF {
+				if ref.pc != VecTimer0 {
+					t.Fatalf("%s step=0: PC=0x%04X, want VecTimer0 (0x%04X)", name, ref.pc, VecTimer0)
+				}
+				runSteps(t, name+"_unwind", cpu, ref, 3)
+			} else {
+				if ref.pc != codeBase+2 || (ref.sfr[SFR_TCON-0x80]&(1<<5)) == 0 {
+					t.Fatalf("%s step=0: PC=0x%04X TCON=0x%02X, want PC=0x%04X TF0=1",
+						name, ref.pc, ref.sfr[SFR_TCON-0x80], codeBase+2)
+				}
+				runSteps(t, name+"_next", cpu, ref, 1)
+				if ref.pc != VecTimer0 {
+					t.Fatalf("%s step=1: PC=0x%04X, want VecTimer0 (0x%04X)", name, ref.pc, VecTimer0)
+				}
+				runSteps(t, name+"_unwind", cpu, ref, 2)
+			}
+		}
+
+		// CLR TI (2 cycles) with TI already set and TX expiry on cycle 1 vs cycle 2.
+		for _, rem := range []uint64{1, 2} {
+			code := []byte{0xC2, 0x99, 0x00, 0x00} // CLR TI; NOP; NOP
+			cpu, ref := newPair(code, nil)
+			ref.sfr[SFR_SCON-0x80] = sconTI
+			ref.sfr[SFR_IE-0x80] = 0x90 // EA | ES0
+			ref.serial0TXRemaining = rem
+			name := "clr_ti_rem_" + itoa(int(rem))
+			syncState(cpu, ref)
+			runSteps(t, name, cpu, ref, 1)
+			if rem == 1 {
+				if ref.pc != VecSerial {
+					t.Fatalf("%s step=0: PC=0x%04X, want VecSerial (0x%04X)", name, ref.pc, VecSerial)
+				}
+				runSteps(t, name+"_unwind", cpu, ref, 3)
+			} else {
+				if ref.pc != codeBase+2 || (ref.sfr[SFR_SCON-0x80]&sconTI) == 0 {
+					t.Fatalf("%s step=0: PC=0x%04X SCON=0x%02X, want PC=0x%04X TI=1",
+						name, ref.pc, ref.sfr[SFR_SCON-0x80], codeBase+2)
+				}
+				runSteps(t, name+"_next", cpu, ref, 1)
+				if ref.pc != VecSerial {
+					t.Fatalf("%s step=1: PC=0x%04X, want VecSerial (0x%04X)", name, ref.pc, VecSerial)
+				}
+				runSteps(t, name+"_unwind", cpu, ref, 2)
+			}
+		}
+	})
+
+	t.Run("two_level_priority_preemption_equal_wait_and_holdoff", func(t *testing.T) {
+		rom := new([65536]byte)
+		// Main: MOV IE, #0xBE (EA|ET2|ES0|ET1|EX1|ET0); NOP; NOP
+		copy(rom[codeBase:], []byte{0x75, SFR_IE, 0xBE, 0x00, 0x00})
+		// Low-prio ET0 ISR at 0x000B: LJMP 0x0080
+		copy(rom[VecTimer0:], []byte{0x02, 0x00, 0x80})
+		// At 0x0080: MOV IP, #0x18 (PT1|PS0 high); NOP; RETI
+		copy(rom[0x0080:], []byte{0x75, SFR_IP, 0x18, 0x00, 0x32})
+		// High-prio ET1 ISR at 0x001B: NOP; RETI
+		copy(rom[VecTimer1:], []byte{0x00, 0x32})
+		// High-prio ES0 ISR at 0x0023: CLR TI; RETI
+		copy(rom[VecSerial:], []byte{0xC2, 0x99, 0x32})
+		// Low-prio ET2 ISR at 0x002B: CLR TF2; RETI
+		copy(rom[VecTimer2:], []byte{0xC2, 0xCF, 0x32})
+
+		cpu := NewCPU(func(pc uint16) byte { return rom[pc] })
+		ref := newRef8051(rom)
+		ref.pc = codeBase
+		ref.sfr[SFR_TCON-0x80] = 0xA0 // TF1 | TF0
+		ref.sfr[SFR_SCON-0x80] = sconTI
+		ref.sfr[SFR_T2CON-0x80] = t2conTF2
+		syncState(cpu, ref)
+		want := []struct {
+			pc        uint16
+			irqActive byte
+		}{
+			{codeBase + 3, 0},                         // step 0: MOV IE hold-off
+			{VecTimer0, irqPrioLow},                   // step 1: NOP -> ET0 Low wins natural order
+			{0x0080, irqPrioLow},                      // step 2: LJMP -> equal-priority Low sources wait
+			{0x0083, irqPrioLow},                      // step 3: MOV IP hold-off
+			{VecTimer1, irqPrioLow | irqPrioHigh},     // step 4: NOP -> ET1 High preempts ET0 ahead of ES0
+			{VecTimer1 + 1, irqPrioLow | irqPrioHigh}, // step 5: NOP -> equal-priority High ES0 waits
+			{0x0084, irqPrioLow},                      // step 6: RETI -> unwinds High + RETI hold-off
+			{codeBase + 4, 0},                         // step 7: RETI -> unwinds Low + RETI hold-off
+			{VecSerial, irqPrioHigh},                  // step 8: NOP -> ES0 High beats ET2 Low
+			{VecSerial + 2, irqPrioHigh},              // step 9: CLR TI
+			{codeBase + 5, 0},                         // step 10: RETI -> unwinds High + RETI hold-off
+			{VecTimer2, irqPrioLow},                   // step 11: NOP -> ET2 Low dispatches
+			{VecTimer2 + 2, irqPrioLow},               // step 12: CLR TF2
+			{codeBase + 6, 0},                         // step 13: RETI -> unwinds Low
+			{codeBase + 7, 0},                         // step 14: NOP -> quiet, no spurious re-entry
+		}
+		for step, w := range want {
+			div0 := ref.step()
+			cpu.Step()
+			assertRefEqual(t, "priority_holdoff step="+itoa(step), cpu, ref, div0)
+			if ref.pc != w.pc || ref.irqActiveMask != w.irqActive {
+				t.Fatalf("priority_holdoff step=%d: PC=0x%04X irqActive=0x%02X, want PC=0x%04X irqActive=0x%02X",
+					step, ref.pc, ref.irqActiveMask, w.pc, w.irqActive)
+			}
+		}
+		if (ref.sfr[SFR_TCON-0x80]&0xA0) != 0 || (ref.sfr[SFR_SCON-0x80]&sconTI) != 0 || (ref.sfr[SFR_T2CON-0x80]&t2conTF2) != 0 {
+			t.Fatalf("priority_holdoff flags not cleared: TCON=0x%02X SCON=0x%02X T2CON=0x%02X",
+				ref.sfr[SFR_TCON-0x80], ref.sfr[SFR_SCON-0x80], ref.sfr[SFR_T2CON-0x80])
+		}
+	})
 }
 
 func itoa(n int) string {
