@@ -434,4 +434,121 @@ func TestUARTConsoleTXPreservedWhenTimerInitiallyStopped(t *testing.T) {
 			t.Fatalf("unsupported baud mode did not fall back to immediate TI: SCON=0x%02X", cpu.RawSFR(mcs51.SFR_SCON))
 		}
 	})
+
+	t1Mode2Setup := func(c *mcs51.CPU, tmod byte) {
+		c.WriteDirect(mcs51.SFR_SCON, 0x50)
+		c.WriteDirect(mcs51.SFR_TMOD, tmod)
+		c.WriteDirect(mcs51.SFR_TH1, 0xFF)
+		c.WriteDirect(mcs51.SFR_CKCON, 0x10) // T1M=1
+		c.WriteDirect(mcs51.SFR_PCON, 0x80)  // SMOD0=1 -> 160 cycles
+	}
+	t2Mode1Setup := func(c *mcs51.CPU, t2con byte) {
+		c.WriteDirect(mcs51.SFR_SCON, 0x50)
+		c.WriteDirect(mcs51.SFR_T2CON, t2con)
+		c.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
+		c.WriteDirect(mcs51.SFR_RCAP2L, 0xFF) // 80 cycles
+	}
+
+	stepCases := []struct {
+		name        string
+		code        []byte
+		setup       func(*mcs51.CPU)
+		pauseSteps  int
+		resume      func(*mcs51.CPU)
+		wantFirstDT uint32
+		wantFirstPC uint16
+		wantCycles  int
+	}{
+		{
+			name:        "step_mov_sbuf_imm_timer2_stopped_then_started",
+			code:        []byte{0x75, mcs51.SFR_SBUF, 'A'},
+			setup:       func(c *mcs51.CPU) { t2Mode1Setup(c, 0x30) },
+			pauseSteps:  50,
+			resume:      func(c *mcs51.CPU) { c.WriteDirect(mcs51.SFR_T2CON, 0x34) },
+			wantFirstDT: 3,
+			wantFirstPC: 3,
+			wantCycles:  80,
+		},
+		{
+			// Unlike TestUARTConsoleTXTimingModes (which writes SBUF via WriteDirect outside Step),
+			// this uniquely verifies serial0TXSkipStep is consumed cleanly under Step() with TR2=1.
+			name:        "step_mov_sbuf_imm_timer2_already_running",
+			code:        []byte{0x75, mcs51.SFR_SBUF, 'A'},
+			setup:       func(c *mcs51.CPU) { t2Mode1Setup(c, 0x34) },
+			wantFirstDT: 3,
+			wantFirstPC: 3,
+			wantCycles:  80,
+		},
+		{
+			name:        "step_mov_sbuf_a_timer1_stopped_then_started",
+			code:        []byte{0xF5, mcs51.SFR_SBUF},
+			setup:       func(c *mcs51.CPU) { t1Mode2Setup(c, 0x20); c.SetA('B') },
+			pauseSteps:  50,
+			resume:      func(c *mcs51.CPU) { c.WriteDirect(mcs51.SFR_TCON, 0x40) },
+			wantFirstDT: 2,
+			wantFirstPC: 2,
+			wantCycles:  160,
+		},
+		{
+			name: "step_mov_sbuf_imm_timer1_gate1_low_then_high",
+			code: []byte{0x75, mcs51.SFR_SBUF, 'G'},
+			setup: func(c *mcs51.CPU) {
+				t1Mode2Setup(c, 0xA0) // GATE1=1
+				c.WriteDirect(mcs51.SFR_TCON, 0x40)
+				c.SetINT1Pin(false)
+			},
+			pauseSteps:  50,
+			resume:      func(c *mcs51.CPU) { c.SetINT1Pin(true) },
+			wantFirstDT: 3,
+			wantFirstPC: 3,
+			wantCycles:  160,
+		},
+		{
+			// MOV SBUF consumes skipStep (0 TX cycles), then immediate 4-cycle LCALL ticks 80 -> 76.
+			name: "step_mov_sbuf_with_pending_et0_vector_counts_lcall_cycles",
+			code: []byte{0x75, mcs51.SFR_SBUF, 'V'},
+			setup: func(c *mcs51.CPU) {
+				t2Mode1Setup(c, 0x34)
+				c.WriteDirect(mcs51.SFR_IE, 0x82) // EA=1, ET0=1
+				c.SetRawSFR(mcs51.SFR_TCON, 0x20) // TF0=1 pending
+			},
+			wantFirstDT: 7,
+			wantFirstPC: mcs51.VecTimer0,
+			wantCycles:  76,
+		},
+	}
+
+	for _, tc := range stepCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var code [256]byte
+			copy(code[0x00:], tc.code)
+			cpu := mcs51.NewCPU(func(pc uint16) byte { return code[pc] })
+			uart := NewUARTConsole(nil)
+			uart.AttachCPU(cpu)
+			tc.setup(cpu)
+
+			if dt := cpu.Step(); dt != tc.wantFirstDT || cpu.PC != tc.wantFirstPC {
+				t.Fatalf("first Step(): dt=%d PC=0x%04X; want dt=%d PC=0x%04X", dt, cpu.PC, tc.wantFirstDT, tc.wantFirstPC)
+			}
+			for range tc.pauseSteps {
+				cpu.Step()
+				if cpu.RawSFR(mcs51.SFR_SCON)&0x02 != 0 {
+					t.Fatalf("TI asserted while paused: SCON=0x%02X", cpu.RawSFR(mcs51.SFR_SCON))
+				}
+			}
+			if tc.resume != nil {
+				tc.resume(cpu)
+			}
+			for i := range tc.wantCycles - 1 {
+				cpu.Step()
+				if cpu.RawSFR(mcs51.SFR_SCON)&0x02 != 0 {
+					t.Fatalf("TI asserted early on cycle %d of %d", i+1, tc.wantCycles)
+				}
+			}
+			cpu.Step()
+			if cpu.RawSFR(mcs51.SFR_SCON)&0x02 == 0 {
+				t.Fatalf("TI not asserted on cycle %d", tc.wantCycles)
+			}
+		})
+	}
 }

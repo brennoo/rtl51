@@ -87,6 +87,7 @@ Operating modes selected by `M1:M0`:
 
 - With no simulated edges via `PulseT0` / `PulseT1`, external counters hold their value. In Timer 0 Mode 3, `C/T0` selects the clock for `TL0`; `TH0` uses the internal clock while `TR1 = 1`.
 - `int0_n` / `int1_n` default to idle-high until driven via `SetINT0Pin` / `SetINT1Pin` (or `soc.PumpEX0IRQ`).
+- **Instruction-atomic timer stepping boundary (*Inferred* — emulator approximation):** `CPU.Step()` executes the opcode before calling `advanceTimers(cyc, ...)`, so timer-mutating instructions (`MOV TLn/THn`, `SETB`/`CLR TRn`, `MOV TCON`, `MOV TMOD`, `MOV CKCON`, `MOV T2CON`, `MOV RCAP2L/H`) step timers across the full instruction's cycle count using post-instruction register values rather than modeling sub-instruction SFR write timing. By contrast, `SBUF` writes arm `serial0TXSkipStep` so UART0 TX begins counting on the first cycle after the `SBUF`-writing instruction.
 
 ---
 

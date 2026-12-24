@@ -9,13 +9,13 @@ func PumpEX0IRQ(cpu *mcs51.CPU, pending bool, prevPending *bool, tracer *Tracer,
 	if cpu == nil {
 		return
 	}
+	tcon := cpu.RawSFR(mcs51.SFR_TCON)
 	cpu.SetINT0Pin(!pending)
 	wasPending := false
 	if prevPending != nil {
 		wasPending = *prevPending
 		*prevPending = pending
 	}
-	tcon := cpu.RawSFR(mcs51.SFR_TCON)
 	edgeMode := (tcon & 0x01) != 0
 	if target == "" {
 		target = "ex0"
