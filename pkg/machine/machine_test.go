@@ -626,6 +626,421 @@ func TestRTL837xEX0LinkInterruptManagedVsUnmanaged(t *testing.T) {
 	})
 }
 
+func TestStepBatchMultiSourceIRQArbitration(t *testing.T) {
+	const (
+		mainLoopAddr = 0x0080
+		isrEX0Addr   = 0x0100
+		isrET0Addr   = 0x0180
+		isrEX1Addr   = 0x01C0
+		isrES0Addr   = 0x0240
+
+		logBase byte = 0x50
+
+		slotEX0TCONBefore byte = 0x30
+		slotEX0TCONAfter  byte = 0x31
+		slotEX0SCON       byte = 0x32
+		slotET0TCON       byte = 0x33
+		slotEX1TCONBefore byte = 0x34
+		slotEX1TCONAfter  byte = 0x35
+		slotES0SCONBefore byte = 0x36
+		slotES0SBUF       byte = 0x37
+		slotES0SCONAfter  byte = 0x38
+		slotES0TCON       byte = 0x39
+
+		tagEX0Enter byte = 0x10
+		tagEX0Exit  byte = 0x11
+		tagET0Enter byte = 0x20
+		tagET0Exit  byte = 0x21
+		tagEX1Enter byte = 0x30
+		tagEX1Exit  byte = 0x31
+		tagES0Enter byte = 0x40
+		tagES0Exit  byte = 0x41
+
+		tconIE0 byte = 1 << 1
+		tconIE1 byte = 1 << 3
+		tconTR0 byte = 1 << 4
+		tconTF0 byte = 1 << 5
+		sconRI  byte = 1 << 0
+	)
+
+	type familySpec struct {
+		name           string
+		info           firmware.ImageInfo
+		enablePeriphs  func(m *Machine)
+		emitClearEX0   func(emit func(...byte))
+		emitClearEX1   func(emit func(...byte))
+		verifyCleanEnd func(t *testing.T, m *Machine)
+	}
+
+	writeReg32 := func(emit func(...byte), reg uint16, val uint32) {
+		emit(
+			0x75, soc.SFR_REG_ADDRH, byte(reg>>8),
+			0x75, soc.SFR_REG_ADDRL, byte(reg),
+			0x75, soc.SFR_DATA_24, byte(val>>24),
+			0x75, soc.SFR_DATA_16, byte(val>>16),
+			0x75, soc.SFR_DATA_8, byte(val>>8),
+			0x75, soc.SFR_DATA_0, byte(val),
+			0x75, soc.SFR_EXEC_GO, soc.ExecWriteReg,
+		)
+	}
+	writeReg16 := func(emit func(...byte), reg, val uint16) {
+		emit(
+			0x75, soc.SFR_REG_ADDRH, byte(reg>>8),
+			0x75, soc.SFR_REG_ADDRL, byte(reg),
+			0x75, soc.SFR_REG_WR_H, byte(val>>8),
+			0x75, soc.SFR_REG_WR_L, byte(val),
+			0x75, soc.SFR_EXEC_GO, soc.ExecWriteReg,
+		)
+	}
+
+	families := []familySpec{
+		{
+			name: "rtl837x",
+			info: firmware.ImageInfo{
+				Kind:           firmware.ImageKindFullUnmanaged,
+				ChipFamily:     chip.FamilyRTL837x,
+				ExpectedChipID: chip.IDRTL8373,
+			},
+			enablePeriphs: func(m *Machine) {
+				a := m.Fabric.(*rtl837x.Fabric).ASIC
+				a.VLANTable[0] = (1 << 1) | (1 << rtl837x.CPUPort)
+				a.WriteReg(rtl837x.RegIntrGlbCtrl, 0x42)
+				a.WriteReg(rtl837x.RegIntrLinkMask, rtl837x.IntrLinkPortMsk)
+				a.Regs[rtl837x.RegNICRXCtrl] |= rtl837x.NICRXCtrlEnBit
+				a.WriteReg(rtl837x.RegNICIntMsk, rtl837x.NICIntRXIE)
+			},
+			emitClearEX0: func(emit func(...byte)) {
+				writeReg32(emit, rtl837x.RegIntrLinkSts, rtl837x.IntrLinkPortMsk)
+			},
+			emitClearEX1: func(emit func(...byte)) {
+				writeReg32(emit, rtl837x.RegNICIntSts, rtl837x.NICIntRXIS)
+				writeReg32(emit, rtl837x.RegNICRXCmd, 1)
+			},
+			verifyCleanEnd: func(t *testing.T, m *Machine) {
+				t.Helper()
+				f := m.Fabric.(*rtl837x.Fabric)
+				a := f.ASIC
+				if a.EX0Pending() {
+					t.Fatal("RTL837x EX0Pending() = true after ISR")
+				}
+				if got := a.ReadReg(rtl837x.RegIntrLinkSts); got != 0 {
+					t.Fatalf("RTL837x RegIntrLinkSts = 0x%X, want 0", got)
+				}
+				if got := f.NIC.Core().RXQueueLen(); got != 0 {
+					t.Fatalf("RTL837x RXQueueLen = %d, want 0", got)
+				}
+				if got := a.ReadReg(rtl837x.RegNICIntSts); got != 0 {
+					t.Fatalf("RTL837x RegNICIntSts = 0x%X, want 0", got)
+				}
+			},
+		},
+		{
+			name: "rtl8367",
+			info: firmware.ImageInfo{
+				Profile:        firmware.ProfileTPLinkEasySmart,
+				Kind:           firmware.ImageKindFullManaged,
+				ChipFamily:     chip.FamilyRTL8367,
+				ExpectedChipID: uint32(chip.IDRTL8370B),
+			},
+			enablePeriphs: func(m *Machine) {
+				a := m.Fabric.(*rtl8367.Fabric).ASIC
+				a.WriteReg16(rtl8367.RegIntrCtrl, rtl8367.IntrLinkChangeBit)
+				a.WriteReg16(rtl8367.RegNICIMR, rtl8367.NICIntRXIE)
+			},
+			emitClearEX0: func(emit func(...byte)) {
+				writeReg16(emit, rtl8367.RegIntrStatus, rtl8367.IntrLinkChangeBit)
+			},
+			emitClearEX1: func(emit func(...byte)) {
+				writeReg16(emit, rtl8367.RegNICIMS, rtl8367.NICIntRXIS)
+				writeReg16(emit, rtl8367.RegNICRXCMDR, 1)
+			},
+			verifyCleanEnd: func(t *testing.T, m *Machine) {
+				t.Helper()
+				f := m.Fabric.(*rtl8367.Fabric)
+				a := f.ASIC
+				if a.EX0Pending() {
+					t.Fatal("RTL8367 EX0Pending() = true after ISR")
+				}
+				if got := a.ReadReg16(rtl8367.RegIntrStatus); got != 0 {
+					t.Fatalf("RTL8367 RegIntrStatus = 0x%04X, want 0", got)
+				}
+				if got := f.NIC.Core().RXQueueLen(); got != 0 {
+					t.Fatalf("RTL8367 RXQueueLen = %d, want 0", got)
+				}
+				if got := a.ReadReg16(rtl8367.RegNICIMS); got != 0 {
+					t.Fatalf("RTL8367 RegNICIMS = 0x%04X, want 0", got)
+				}
+			},
+		},
+	}
+
+	// Scenarios cover natural priority, high-priority simultaneous win, and edge-mode preemption.
+	scenarios := []struct {
+		name      string
+		ip        byte
+		it0       bool // TCON.0 (IT0): false = level-sensitive, true = edge-sensitive
+		t0Init    uint16
+		wantOrder []byte
+	}{
+		{
+			name:   "natural_priority_level_ex0",
+			ip:     0x00,
+			it0:    false,
+			t0Init: 0xFFFE,
+			wantOrder: []byte{
+				tagEX0Enter, tagEX0Exit,
+				tagET0Enter, tagET0Exit,
+				tagEX1Enter, tagEX1Exit,
+				tagES0Enter, tagES0Exit,
+			},
+		},
+		{
+			name:   "high_priority_es0_wins_simultaneous",
+			ip:     0x10, // PS0 = 1
+			it0:    false,
+			t0Init: 0xFFFE,
+			wantOrder: []byte{
+				tagES0Enter, tagES0Exit,
+				tagEX0Enter, tagEX0Exit,
+				tagET0Enter, tagET0Exit,
+				tagEX1Enter, tagEX1Exit,
+			},
+		},
+		{
+			name: "high_priority_et0_preempts_edge_ex0",
+			ip:   0x02, // PT0 = 1
+			it0:  true,
+			// 16-cycle window (SJMP 3 + LCALL 4 + LJMP 4 + MOV @R0 2 + INC R0 1 + 2 of MOV slotEX0TCONBefore, TCON);
+			// must stay shorter than isrEX0's total cycle count so ET0 overflows and preempts mid-ISR.
+			t0Init: 0xFFF0,
+			wantOrder: []byte{
+				tagEX0Enter,
+				tagET0Enter, tagET0Exit,
+				tagEX0Exit,
+				tagEX1Enter, tagEX1Exit,
+				tagES0Enter, tagES0Exit,
+			},
+		},
+	}
+
+	bcastARP := make([]byte, 60)
+	copy(bcastARP[0:6], []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF})
+	copy(bcastARP[6:12], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01})
+	binary.BigEndian.PutUint16(bcastARP[12:14], 0x0806)
+
+	buildImage := func(fam familySpec, ip byte, it0 bool) []byte {
+		raw := bytes.Repeat([]byte{0xFF}, 0x80000)
+		raw[0], raw[1] = 0x00, 0x40
+		put := func(addr uint16, code []byte) {
+			copy(raw[2+int(addr):], code)
+		}
+		put(0x0000, []byte{0x02, 0x00, 0x60}) // LJMP init
+		put(mcs51.VecExt0, []byte{0x02, byte(isrEX0Addr >> 8), byte(isrEX0Addr & 0xFF)})
+		put(mcs51.VecTimer0, []byte{0x02, byte(isrET0Addr >> 8), byte(isrET0Addr & 0xFF)})
+		put(mcs51.VecExt1, []byte{0x02, byte(isrEX1Addr >> 8), byte(isrEX1Addr & 0xFF)})
+		put(mcs51.VecSerial, []byte{0x02, byte(isrES0Addr >> 8), byte(isrES0Addr & 0xFF)})
+
+		tconInit := byte(0x00)
+		if it0 {
+			tconInit = 0x01 // IT0 = 1 (edge-sensitive)
+		}
+		initCode := []byte{
+			0x78, logBase, // MOV R0, #logBase
+			0x75, mcs51.SFR_SCON, 0x50, // Mode 1, REN=1
+			0x75, mcs51.SFR_CKCON, 0x09, // T0M=1 (clk/4)
+			0x75, mcs51.SFR_TMOD, 0x01, // Timer 0 Mode 1 (16-bit)
+			0x75, mcs51.SFR_TCON, tconInit,
+			0x75, mcs51.SFR_IP, ip,
+			0x75, mcs51.SFR_IE, 0x97, // EA=1, ES0=1, EX1=1, ET0=1, EX0=1
+		}
+		put(0x0060, initCode)
+		if 0x0060+len(initCode) > mainLoopAddr {
+			t.Fatalf("initCode overlaps mainLoopAddr: end=0x%X", 0x0060+len(initCode))
+		}
+		put(mainLoopAddr, []byte{0x80, 0xFE}) // mainLoop: SJMP $
+		// Pad between initCode end and mainLoopAddr with NOPs so warm-up reaches mainLoopAddr.
+		for addr := 0x0060 + len(initCode); addr < mainLoopAddr; addr++ {
+			raw[2+addr] = 0x00
+		}
+
+		// isrEX0: log enter, snapshot TCON & SCON, clear switchcore link status, NOP, snapshot TCON, log exit, RETI.
+		var isrEX0 []byte
+		emitEX0 := func(b ...byte) { isrEX0 = append(isrEX0, b...) }
+		emitEX0(
+			0x76, tagEX0Enter, // MOV @R0, #tagEX0Enter (2 cyc)
+			0x08,                                    // INC R0 (1 cyc)
+			0x85, mcs51.SFR_TCON, slotEX0TCONBefore, // MOV slotEX0TCONBefore, TCON (3 cyc; preemption point in edge test)
+			0x85, mcs51.SFR_SCON, slotEX0SCON,
+		)
+		fam.emitClearEX0(emitEX0)
+		emitEX0(
+			0x00, // NOP (gives PumpEX0IRQ a step boundary to release level-sensitive IE0)
+			0x85, mcs51.SFR_TCON, slotEX0TCONAfter,
+			0x76, tagEX0Exit,
+			0x08,
+			0x32, // RETI
+		)
+		put(isrEX0Addr, isrEX0)
+		if isrEX0Addr+len(isrEX0) > isrET0Addr {
+			t.Fatalf("isrEX0 overlaps isrET0Addr: end=0x%X", isrEX0Addr+len(isrEX0))
+		}
+
+		// isrET0: log enter, snapshot TCON, CLR TR0, log exit, RETI.
+		put(isrET0Addr, []byte{
+			0x76, tagET0Enter,
+			0x08,
+			0x85, mcs51.SFR_TCON, slotET0TCON,
+			0xC2, 0x8C, // CLR TR0 (TCON.4)
+			0x76, tagET0Exit,
+			0x08,
+			0x32, // RETI
+		})
+
+		// isrEX1: log enter, snapshot TCON, clear NIC RXIS + ack RX + CLR IE1, NOP, snapshot TCON, log exit, RETI.
+		var isrEX1 []byte
+		emitEX1 := func(b ...byte) { isrEX1 = append(isrEX1, b...) }
+		emitEX1(
+			0x76, tagEX1Enter,
+			0x08,
+			0x85, mcs51.SFR_TCON, slotEX1TCONBefore,
+		)
+		fam.emitClearEX1(emitEX1)
+		emitEX1(
+			0xC2, 0x8B, // CLR IE1 (TCON.3)
+			0x00, // NOP (verifies PumpIRQ does not re-assert IE1)
+			0x85, mcs51.SFR_TCON, slotEX1TCONAfter,
+			0x76, tagEX1Exit,
+			0x08,
+			0x32, // RETI
+		)
+		put(isrEX1Addr, isrEX1)
+		if isrEX1Addr+len(isrEX1) > isrES0Addr {
+			t.Fatalf("isrEX1 overlaps isrES0Addr: end=0x%X", isrEX1Addr+len(isrEX1))
+		}
+
+		// isrES0: log enter, snapshot SCON, SBUF, TCON, CLR RI, snapshot SCON, log exit, RETI.
+		put(isrES0Addr, []byte{
+			0x76, tagES0Enter,
+			0x08,
+			0x85, mcs51.SFR_SCON, slotES0SCONBefore,
+			0x85, mcs51.SFR_SBUF, slotES0SBUF,
+			0x85, mcs51.SFR_TCON, slotES0TCON,
+			0xC2, 0x98, // CLR RI (SCON.0)
+			0x85, mcs51.SFR_SCON, slotES0SCONAfter,
+			0x76, tagES0Exit,
+			0x08,
+			0x32, // RETI
+		})
+		return raw
+	}
+
+	for _, fam := range families {
+		for _, tc := range scenarios {
+			t.Run(fam.name+"/"+tc.name, func(t *testing.T) {
+				m, err := New(buildImage(fam, tc.ip, tc.it0), fam.info, Options{})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				fam.enablePeriphs(m)
+
+				m.StepBatch(64)
+				if m.CPU.PC != mainLoopAddr || m.CPU.R(0) != logBase {
+					t.Fatalf("warm-up state: PC=0x%04X R0=0x%02X, want PC=0x%04X R0=0x%02X",
+						m.CPU.PC, m.CPU.R(0), mainLoopAddr, logBase)
+				}
+
+				m.CPU.SetRawSFR(mcs51.SFR_TH0, byte(tc.t0Init>>8))
+				m.CPU.SetRawSFR(mcs51.SFR_TL0, byte(tc.t0Init))
+				m.CPU.SetRawSFR(mcs51.SFR_TCON, m.CPU.RawSFR(mcs51.SFR_TCON)|tconTR0)
+				m.Attach(1)
+				m.IngressFrame(1, bcastARP)
+				m.SendSerial([]byte{'X'})
+
+				m.StepBatch(256)
+
+				gotCount := int(m.CPU.R(0) - logBase)
+				if gotCount != len(tc.wantOrder) {
+					t.Fatalf("event count = %d (log=% X), want %d (% X) [PC=0x%04X TCON=0x%02X SCON=0x%02X]",
+						gotCount, m.CPU.IRAM[logBase:logBase+byte(max(gotCount, 0))], len(tc.wantOrder), tc.wantOrder,
+						m.CPU.PC, m.CPU.RawSFR(mcs51.SFR_TCON), m.CPU.RawSFR(mcs51.SFR_SCON))
+				}
+				gotOrder := m.CPU.IRAM[logBase : logBase+byte(len(tc.wantOrder))]
+				if !slices.Equal(gotOrder, tc.wantOrder) {
+					t.Fatalf("ISR order = % X, want % X", gotOrder, tc.wantOrder)
+				}
+
+				ex0Before := m.CPU.IRAM[slotEX0TCONBefore]
+				ex0After := m.CPU.IRAM[slotEX0TCONAfter]
+				ex0SCON := m.CPU.IRAM[slotEX0SCON]
+				et0TCON := m.CPU.IRAM[slotET0TCON]
+				ex1Before := m.CPU.IRAM[slotEX1TCONBefore]
+				ex1After := m.CPU.IRAM[slotEX1TCONAfter]
+				es0Before := m.CPU.IRAM[slotES0SCONBefore]
+				es0SBUF := m.CPU.IRAM[slotES0SBUF]
+				es0After := m.CPU.IRAM[slotES0SCONAfter]
+				es0TCON := m.CPU.IRAM[slotES0TCON]
+
+				switch tc.name {
+				case "natural_priority_level_ex0":
+					if ex0Before&tconIE0 == 0 || ex0Before&tconTF0 == 0 || ex0Before&tconIE1 == 0 || ex0SCON&sconRI == 0 {
+						t.Fatalf("natural EX0 entry flags: TCON=0x%02X SCON=0x%02X, want IE0=1 TF0=1 IE1=1 RI=1", ex0Before, ex0SCON)
+					}
+					if ex0After&tconIE0 != 0 {
+						t.Fatalf("natural EX0 post-W1C TCON=0x%02X, want IE0 cleared", ex0After)
+					}
+				case "high_priority_es0_wins_simultaneous":
+					if es0TCON&tconIE0 == 0 || es0TCON&tconTF0 == 0 || es0TCON&tconIE1 == 0 {
+						t.Fatalf("high ES0 entry TCON=0x%02X, want IE0=1 TF0=1 IE1=1 kept pending", es0TCON)
+					}
+					if ex0Before&tconIE0 == 0 || ex0Before&tconTF0 == 0 || ex0Before&tconIE1 == 0 || ex0SCON&sconRI != 0 {
+						t.Fatalf("level EX0 entry after ES0: TCON=0x%02X SCON=0x%02X, want IE0=1 TF0=1 IE1=1 RI=0", ex0Before, ex0SCON)
+					}
+					if ex0After&tconIE0 != 0 {
+						t.Fatalf("level EX0 post-W1C TCON=0x%02X, want IE0 cleared", ex0After)
+					}
+				case "high_priority_et0_preempts_edge_ex0":
+					if ex0Before&tconIE0 != 0 || ex0Before&tconTF0 != 0 || ex0Before&tconIE1 == 0 || ex0SCON&sconRI == 0 {
+						t.Fatalf("edge EX0 entry flags: TCON=0x%02X SCON=0x%02X, want IE0=0 TF0=0 IE1=1 RI=1", ex0Before, ex0SCON)
+					}
+					if ex0After&tconIE0 != 0 {
+						t.Fatalf("edge EX0 post-W1C TCON=0x%02X, want IE0=0", ex0After)
+					}
+				}
+
+				if et0TCON&tconTF0 != 0 || et0TCON&tconIE1 == 0 {
+					t.Fatalf("ET0 entry TCON=0x%02X, want TF0=0 IE1=1", et0TCON)
+				}
+				if ex1Before&tconIE1 == 0 {
+					t.Fatalf("EX1 entry TCON=0x%02X, want IE1=1 (re-asserted by NIC.PumpIRQ)", ex1Before)
+				}
+				if ex1After&tconIE1 != 0 {
+					t.Fatalf("EX1 post-ack TCON=0x%02X, want IE1=0", ex1After)
+				}
+				if es0Before&sconRI == 0 || es0SBUF != 'X' {
+					t.Fatalf("ES0 entry SCON=0x%02X SBUF=0x%02X, want RI=1 SBUF='X'", es0Before, es0SBUF)
+				}
+				if es0After&sconRI != 0 {
+					t.Fatalf("ES0 post-CLR RI SCON=0x%02X, want RI=0", es0After)
+				}
+
+				fam.verifyCleanEnd(t, m)
+
+				// Confirm no spurious re-entry or dangling IRQ flags on subsequent batches.
+				m.StepBatch(64)
+				if got := m.CPU.R(0); got != logBase+byte(len(tc.wantOrder)) {
+					t.Fatalf("spurious re-entry after quiet batch: R0=0x%02X, want 0x%02X", got, logBase+byte(len(tc.wantOrder)))
+				}
+				if got := m.CPU.RawSFR(mcs51.SFR_TCON) & (tconTF0 | tconIE1 | tconIE0); got != 0 {
+					t.Fatalf("dangling TCON flags = 0x%02X, want 0", got)
+				}
+				if got := m.CPU.RawSFR(mcs51.SFR_SCON) & 0x03; got != 0 {
+					t.Fatalf("dangling SCON flags = 0x%02X, want 0", got)
+				}
+			})
+		}
+	}
+}
+
 func TestExpandedUpdateForwardsAllModeledInterruptVectors(t *testing.T) {
 	// Build a standalone OEM update image whose runtime vectors at CODE 0x1003..0x105B
 	// each write a distinct marker into IRAM[0x30] and clear/return via RETI.
