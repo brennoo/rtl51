@@ -977,15 +977,15 @@ func TestInterruptLatency(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				rom := make([]byte, 0x100)
-				copy(rom[0x80:], []byte{0x00, 0x00})             // NOP; NOP
-				copy(rom[VecExt0:], []byte{0x00, 0x32})          // NOP; RETI
-				copy(rom[VecTimer0:], []byte{0x05, 0x31, 0x32})  // INC 0x31; RETI
+				copy(rom[0x80:], []byte{0x00, 0x00})            // NOP; NOP
+				copy(rom[VecExt0:], []byte{0x00, 0x32})         // NOP; RETI
+				copy(rom[VecTimer0:], []byte{0x05, 0x31, 0x32}) // INC 0x31; RETI
 				c := newFlatCPU(rom)
 				c.PC = 0x80
 				c.SetRawSFR(SFR_CKCON, ckconT0M|0x01)
 				c.SetRawSFR(SFR_TMOD, 0x01)
 				c.SetRawSFR(SFR_TH0, 0xFF)
-				c.SetRawSFR(SFR_TL0, 0xFD) // 1 (NOP) + 2 (of 4-cycle LCALL) overflows; ends at 0x0002
+				c.SetRawSFR(SFR_TL0, 0xFD)  // 1 (NOP) + 2 (of 4-cycle LCALL) overflows; ends at 0x0002
 				c.SetRawSFR(SFR_TCON, 0x12) // TR0=1, IE0=1
 				c.SetRawSFR(SFR_IE, 0x83)   // EA | ET0 | EX0
 				if tc.pt0 {
@@ -2442,9 +2442,9 @@ func TestNaturalAndEqualPriorityInterruptArbitration(t *testing.T) {
 
 	t.Run("equal_high_priority_non_preemption", func(t *testing.T) {
 		r := make([]byte, 0x40)
-		copy(r[0x00:], []byte{0x80, 0xFE})                // SJMP $
-		copy(r[VecExt0:], []byte{0x05, 0x30, 0x32})       // INC 0x30; RETI
-		copy(r[VecExt1:], []byte{0x00, 0x32})             // NOP; RETI
+		copy(r[0x00:], []byte{0x80, 0xFE})          // SJMP $
+		copy(r[VecExt0:], []byte{0x05, 0x30, 0x32}) // INC 0x30; RETI
+		copy(r[VecExt1:], []byte{0x00, 0x32})       // NOP; RETI
 		c := newFlatCPU(r)
 		c.WriteDirect(SFR_IP, 0x05) // PX1=1, PX0=1
 		c.WriteDirect(SFR_IE, 0x85) // EA | EX1 | EX0
@@ -2470,11 +2470,11 @@ func TestNaturalAndEqualPriorityInterruptArbitration(t *testing.T) {
 
 	t.Run("reti_high_to_low_with_pending_high_and_low", func(t *testing.T) {
 		r := make([]byte, 0x40)
-		copy(r[0x00:], []byte{0x80, 0xFE})                // SJMP $
-		copy(r[VecExt0:], []byte{0x00, 0x00, 0x32})       // Low EX0: NOP; NOP; RETI
-		copy(r[VecTimer0:], []byte{0x05, 0x30, 0x32})     // Low ET0: INC 0x30; RETI
-		copy(r[VecExt1:], []byte{0x32})                   // High EX1: RETI
-		copy(r[VecTimer1:], []byte{0x05, 0x31, 0x32})     // High ET1: INC 0x31; RETI
+		copy(r[0x00:], []byte{0x80, 0xFE})            // SJMP $
+		copy(r[VecExt0:], []byte{0x00, 0x00, 0x32})   // Low EX0: NOP; NOP; RETI
+		copy(r[VecTimer0:], []byte{0x05, 0x30, 0x32}) // Low ET0: INC 0x30; RETI
+		copy(r[VecExt1:], []byte{0x32})               // High EX1: RETI
+		copy(r[VecTimer1:], []byte{0x05, 0x31, 0x32}) // High ET1: INC 0x31; RETI
 		c := newFlatCPU(r)
 		c.WriteDirect(SFR_IP, 0x0C) // PT1=1, PX1=1
 		c.WriteDirect(SFR_IE, 0x8F) // EA | ET1 | EX1 | ET0 | EX0
