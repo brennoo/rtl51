@@ -490,26 +490,43 @@ func TestTimer2OverflowModes(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		mode      byte
+		ckcon     byte
+		rcap2     uint16
+		code      []byte
 		start     uint16
 		steps     int
 		wantCount uint16
 		wantTF2   bool
 	}{
-		{"capture wraps", 0x01, 0xFFFF, 1, 0x0000, true},
-		{"capture continues from zero", 0x01, 0xFFFF, 2, 0x0001, true},
-		{"auto-reload uses latch", 0x00, 0xFFFF, 1, 0xFFF0, true},
-		{"receive baud clock overrides capture", 0x21, 0xFFFE, 1, 0xFFF0, false},
-		{"transmit baud clock overrides capture", 0x11, 0xFFFE, 1, 0xFFF0, false},
+		{name: "capture wraps", mode: 0x01, start: 0xFFFF, steps: 1, wantCount: 0x0000, wantTF2: true},
+		{name: "capture continues from zero", mode: 0x01, start: 0xFFFF, steps: 2, wantCount: 0x0001, wantTF2: true},
+		{name: "auto-reload uses latch", mode: 0x00, start: 0xFFFF, steps: 1, wantCount: 0xFFF0, wantTF2: true},
+		{name: "receive baud clock overrides capture", mode: 0x21, start: 0xFFFE, steps: 1, wantCount: 0xFFF0, wantTF2: false},
+		{name: "transmit baud clock overrides capture", mode: 0x11, start: 0xFFFE, steps: 1, wantCount: 0xFFF0, wantTF2: false},
+		{name: "baud_gen_0x34_ignores_T2M_0", mode: 0x30, ckcon: 0x01, start: 0xFFFE, steps: 2, wantCount: 0xFFF2, wantTF2: false},
+		{name: "baud_gen_0x34_ignores_T2M_1", mode: 0x30, ckcon: ckconT2M | 0x01, start: 0xFFFE, steps: 2, wantCount: 0xFFF2, wantTF2: false},
+		{name: "baud_gen_0x34_multi_overflow_single_step", mode: 0x30, ckcon: 0x01, rcap2: 0xFFFE, start: 0xFFFE, code: []byte{0xA4}, steps: 1, wantCount: 0xFFFE, wantTF2: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const reload = 0xFFF0
-			cpu := newFlatCPU(make([]byte, tc.steps)) // One machine cycle per NOP.
-			cpu.SetRawSFR(SFR_CKCON, ckconT2M|0x01)
+			reload := tc.rcap2
+			if reload == 0 {
+				reload = 0xFFF0
+			}
+			ckcon := tc.ckcon
+			if ckcon == 0 {
+				ckcon = ckconT2M | 0x01
+			}
+			code := tc.code
+			if code == nil {
+				code = make([]byte, tc.steps) // One machine cycle per NOP.
+			}
+			cpu := newFlatCPU(code)
+			cpu.SetRawSFR(SFR_CKCON, ckcon)
 			cpu.SetRawSFR(SFR_T2CON, tc.mode|0x04) // TR2
 			cpu.SetRawSFR(SFR_TH2, byte(tc.start>>8))
 			cpu.SetRawSFR(SFR_TL2, byte(tc.start))
-			cpu.SetRawSFR(SFR_RCAP2H, reload>>8)
-			cpu.SetRawSFR(SFR_RCAP2L, reload&0xFF)
+			cpu.SetRawSFR(SFR_RCAP2H, byte(reload>>8))
+			cpu.SetRawSFR(SFR_RCAP2L, byte(reload))
 
 			for range tc.steps {
 				cpu.Step()
@@ -897,6 +914,125 @@ func TestInterruptLatency(t *testing.T) {
 			t.Fatalf("direct follow-up after final-cycle overflow: PC=0x%04X Cycles=%d", c3.PC, c3.Cycles)
 		}
 	})
+
+	t.Run("movx_stretch_early_vs_final_and_reti_max_latency", func(t *testing.T) {
+		for _, stretch := range []byte{0, 1, 7} {
+			cyc := uint32(movxBaseCycles) + uint32(stretch)
+			// Early overflow on cycle cyc-1 vectors immediately at the end of MOVX.
+			ce := newIRQTestCPU(0xE0, 0x00) // MOVX A, @DPTR; NOP
+			ce.SetRawSFR(SFR_CKCON, ckconT0M|stretch)
+			ce.SetRawSFR(SFR_IE, 0x82)
+			ce.SetRawSFR(SFR_TMOD, 0x01)
+			ce.SetRawSFR(SFR_TH0, 0xFF)
+			ce.SetRawSFR(SFR_TL0, byte(0x100-(cyc-1)))
+			ce.SetRawSFR(SFR_TCON, 0x10)
+			if dt := ce.Step(); dt != cyc+vectorCycles || ce.PC != VecTimer0 {
+				t.Fatalf("MOVX stretch=%d early overflow: dt=%d PC=0x%04X; want dt=%d PC=0x%04X",
+					stretch, dt, ce.PC, cyc+vectorCycles, VecTimer0)
+			}
+
+			// Final-cycle overflow on cycle cyc defers vectoring to the following NOP.
+			cf := newIRQTestCPU(0xE0, 0x00)
+			cf.SetRawSFR(SFR_CKCON, ckconT0M|stretch)
+			cf.SetRawSFR(SFR_IE, 0x82)
+			cf.SetRawSFR(SFR_TMOD, 0x01)
+			cf.SetRawSFR(SFR_TH0, 0xFF)
+			cf.SetRawSFR(SFR_TL0, byte(0x100-cyc))
+			cf.SetRawSFR(SFR_TCON, 0x10)
+			if dt := cf.Step(); dt != cyc || cf.PC != 0x81 || cf.RawSFR(SFR_TCON)&0x20 == 0 {
+				t.Fatalf("MOVX stretch=%d final overflow: dt=%d PC=0x%04X TCON=0x%02X; want dt=%d PC=0x0081 TF0=1",
+					stretch, dt, cf.PC, cf.RawSFR(SFR_TCON), cyc)
+			}
+			if dt := cf.Step(); dt != 1+vectorCycles || cf.PC != VecTimer0 {
+				t.Fatalf("NOP after MOVX stretch=%d final overflow: dt=%d PC=0x%04X; want dt=%d PC=0x%04X",
+					stretch, dt, cf.PC, 1+vectorCycles, VecTimer0)
+			}
+		}
+
+		// Max latency RETI (4) + MOVX stretch=7 (9) + vector LCALL (4) = 17 cycles.
+		cm := newIRQTestCPU(0xE0, 0x00)
+		cm.PC = 0x80
+		cm.PushPC()
+		cm.PC = VecExt0 + 2 // RETI
+		cm.irqActiveMask = irqPrioLow
+		cm.SetRawSFR(SFR_CKCON, 0x07)
+		cm.SetRawSFR(SFR_IE, 0x82)
+		cm.SetRawSFR(SFR_TCON, 0x20)
+		if dt := cm.Step(); dt != 4 || cm.PC != 0x80 {
+			t.Fatalf("RETI before MOVX: dt=%d PC=0x%04X; want dt=4 PC=0x0080", dt, cm.PC)
+		}
+		if dt := cm.Step(); dt != 9+vectorCycles || cm.PC != VecTimer0 || cm.Cycles != 17 {
+			t.Fatalf("MOVX stretch=7 after RETI: dt=%d PC=0x%04X Cycles=%d; want dt=13 PC=0x%04X Cycles=17",
+				dt, cm.PC, cm.Cycles, VecTimer0)
+		}
+	})
+
+	t.Run("timer_overflow_during_vector_lcall", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			pt0  bool
+		}{
+			{"low_prio_waits_for_reti_plus_1", false},
+			{"high_prio_preempts_first_isr_instr", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rom := make([]byte, 0x100)
+				copy(rom[0x80:], []byte{0x00, 0x00})             // NOP; NOP
+				copy(rom[VecExt0:], []byte{0x00, 0x32})          // NOP; RETI
+				copy(rom[VecTimer0:], []byte{0x05, 0x31, 0x32})  // INC 0x31; RETI
+				c := newFlatCPU(rom)
+				c.PC = 0x80
+				c.SetRawSFR(SFR_CKCON, ckconT0M|0x01)
+				c.SetRawSFR(SFR_TMOD, 0x01)
+				c.SetRawSFR(SFR_TH0, 0xFF)
+				c.SetRawSFR(SFR_TL0, 0xFD) // 1 (NOP) + 2 (of 4-cycle LCALL) overflows; ends at 0x0002
+				c.SetRawSFR(SFR_TCON, 0x12) // TR0=1, IE0=1
+				c.SetRawSFR(SFR_IE, 0x83)   // EA | ET0 | EX0
+				if tc.pt0 {
+					c.SetRawSFR(SFR_IP, 0x02) // PT0=1
+				}
+
+				if dt := c.Step(); dt != 1+vectorCycles || c.PC != VecExt0 || c.RawSFR(SFR_TCON)&0x20 == 0 {
+					t.Fatalf("vector LCALL step: dt=%d PC=0x%04X TCON=0x%02X; want dt=5 PC=0x%04X TF0=1",
+						dt, c.PC, c.RawSFR(SFR_TCON), VecExt0)
+				}
+				if got := (uint16(c.RawSFR(SFR_TH0)) << 8) | uint16(c.RawSFR(SFR_TL0)); got != 0x0002 {
+					t.Fatalf("TH0:TL0 after vector LCALL = 0x%04X, want 0x0002", got)
+				}
+
+				if tc.pt0 {
+					if dt := c.Step(); dt != 1+vectorCycles || c.PC != VecTimer0 || c.irqActiveMask != (irqPrioLow|irqPrioHigh) {
+						t.Fatalf("high-prio ET0 preemption: dt=%d PC=0x%04X active=0x%02X", dt, c.PC, c.irqActiveMask)
+					}
+					c.Step() // INC 0x31
+					c.Step() // RETI -> VecExt0+1
+					if c.PC != VecExt0+1 || c.irqActiveMask != irqPrioLow {
+						t.Fatalf("after ET0 RETI: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
+					}
+					c.Step() // RETI -> 0x81
+					if c.PC != 0x81 || c.irqActiveMask != 0 || c.IRAM[0x31] != 1 {
+						t.Fatalf("after EX0 RETI: PC=0x%04X active=0x%02X [0x31]=%d", c.PC, c.irqActiveMask, c.IRAM[0x31])
+					}
+				} else {
+					if dt := c.Step(); dt != 1 || c.PC != VecExt0+1 || c.RawSFR(SFR_TCON)&0x20 == 0 {
+						t.Fatalf("low-prio ET0 preempted EX0: dt=%d PC=0x%04X TCON=0x%02X", dt, c.PC, c.RawSFR(SFR_TCON))
+					}
+					c.Step() // RETI -> 0x81 (hold-off)
+					if c.PC != 0x81 || c.irqActiveMask != 0 {
+						t.Fatalf("after EX0 RETI: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
+					}
+					if dt := c.Step(); dt != 1+vectorCycles || c.PC != VecTimer0 {
+						t.Fatalf("NOP after EX0 RETI: dt=%d PC=0x%04X; want dt=5 PC=0x%04X", dt, c.PC, VecTimer0)
+					}
+					c.Step() // INC 0x31
+					c.Step() // RETI -> 0x82
+					if c.PC != 0x82 || c.IRAM[0x31] != 1 {
+						t.Fatalf("after ET0 RETI: PC=0x%04X [0x31]=%d", c.PC, c.IRAM[0x31])
+					}
+				}
+			})
+		}
+	})
 }
 
 func TestExternalInterrupts(t *testing.T) {
@@ -1172,6 +1308,177 @@ func TestIdleModePCONWakesOnInterrupt(t *testing.T) {
 	if cpu.IRAM[0x31] != 1 || cpu.IRAM[0x30] != 1 {
 		t.Fatalf("post-wakeup counts: ISR[0x31]=%d main[0x30]=%d, want 1, 1", cpu.IRAM[0x31], cpu.IRAM[0x30])
 	}
+
+	t.Run("firmware_wakeup_sources", func(t *testing.T) {
+		const mainAddr = 0x0030
+		newIdleCPU := func(vec uint16, main []byte) *CPU {
+			r := make([]byte, 0x60)
+			copy(r[mainAddr:], main)
+			copy(r[vec:], []byte{0x05, 0x31, 0x32}) // INC 0x31; RETI
+			c := newFlatCPU(r)
+			c.PC = mainAddr
+			return c
+		}
+		baseMain := []byte{
+			0x43, SFR_PCON, 0x01, // ORL PCON, #1
+			0x05, 0x30, // INC 0x30
+			0x80, 0xFE, // SJMP $
+		}
+
+		t.Run("ex0_level_pin_held", func(t *testing.T) {
+			c := newIdleCPU(VecExt0, baseMain)
+			c.SetRawSFR(SFR_IE, 0x81) // EA | EX0
+			c.Step()                  // ORL PCON, #1
+			for range 3 {
+				c.Step()
+				if c.PC != mainAddr+3 || c.RawSFR(SFR_PCON)&pconIdle == 0 {
+					t.Fatalf("did not stay idle: PC=0x%04X PCON=0x%02X", c.PC, c.RawSFR(SFR_PCON))
+				}
+			}
+			c.SetINT0Pin(false) // IT0=0 -> asserts IE0
+			c.Step()
+			if c.PC != VecExt0 || c.RawSFR(SFR_PCON)&pconIdle != 0 || c.RawSFR(SFR_TCON)&0x02 == 0 {
+				t.Fatalf("EX0 level wakeup: PC=0x%04X PCON=0x%02X TCON=0x%02X", c.PC, c.RawSFR(SFR_PCON), c.RawSFR(SFR_TCON))
+			}
+			c.SetINT0Pin(true) // release pin -> clears IE0
+			for range 3 {
+				c.Step()
+			}
+			if c.IRAM[0x31] != 1 || c.IRAM[0x30] != 1 {
+				t.Fatalf("counts: ISR=%d main=%d, want 1, 1", c.IRAM[0x31], c.IRAM[0x30])
+			}
+		})
+
+		t.Run("ex1_edge_latched", func(t *testing.T) {
+			c := newIdleCPU(VecExt1, baseMain)
+			c.SetRawSFR(SFR_IE, 0x84)   // EA | EX1
+			c.SetRawSFR(SFR_TCON, 0x04) // IT1=1
+			c.Step()                    // ORL PCON, #1
+			for range 3 {
+				c.Step()
+				if c.PC != mainAddr+3 || c.RawSFR(SFR_PCON)&pconIdle == 0 {
+					t.Fatalf("did not stay idle: PC=0x%04X PCON=0x%02X", c.PC, c.RawSFR(SFR_PCON))
+				}
+			}
+			c.SetRawSFR(SFR_TCON, 0x0C) // IE1=1
+			c.Step()
+			if c.PC != VecExt1 || c.RawSFR(SFR_PCON)&pconIdle != 0 || c.RawSFR(SFR_TCON)&0x08 != 0 {
+				t.Fatalf("EX1 edge wakeup: PC=0x%04X PCON=0x%02X TCON=0x%02X", c.PC, c.RawSFR(SFR_PCON), c.RawSFR(SFR_TCON))
+			}
+			for range 3 {
+				c.Step()
+			}
+			if c.IRAM[0x31] != 1 || c.IRAM[0x30] != 1 {
+				t.Fatalf("counts: ISR=%d main=%d, want 1, 1", c.IRAM[0x31], c.IRAM[0x30])
+			}
+		})
+
+		t.Run("et0_clk12_default", func(t *testing.T) {
+			c := newIdleCPU(VecTimer0, baseMain)
+			c.SetRawSFR(SFR_CKCON, ckconReset) // clk/12
+			c.SetRawSFR(SFR_TMOD, 0x01)
+			c.SetRawSFR(SFR_TH0, 0xFF)
+			c.SetRawSFR(SFR_TL0, 0xFE) // 2 clk/12 ticks = 6 cycles
+			c.SetRawSFR(SFR_TCON, 0x10)
+			c.SetRawSFR(SFR_IE, 0x82)
+			c.Step() // ORL PCON, #1 (3 cycles -> 1st tick, TL0=0xFF, clk12=0)
+			if c.RawSFR(SFR_TL0) != 0xFF || c.RawSFR(SFR_PCON)&pconIdle == 0 {
+				t.Fatalf("after ORL: TL0=0x%02X PCON=0x%02X", c.RawSFR(SFR_TL0), c.RawSFR(SFR_PCON))
+			}
+			for i := range 2 {
+				c.Step()
+				if c.RawSFR(SFR_TCON)&0x20 != 0 || c.RawSFR(SFR_PCON)&pconIdle == 0 {
+					t.Fatalf("idle cycle %d woke early: TCON=0x%02X PCON=0x%02X", i+1, c.RawSFR(SFR_TCON), c.RawSFR(SFR_PCON))
+				}
+			}
+			c.Step() // 3rd idle cycle overflows TF0; detected on next cycle
+			if c.RawSFR(SFR_TCON)&0x20 == 0 || c.RawSFR(SFR_PCON)&pconIdle == 0 {
+				t.Fatalf("overflow cycle: TCON=0x%02X PCON=0x%02X; want TF0=1 IDLE=1", c.RawSFR(SFR_TCON), c.RawSFR(SFR_PCON))
+			}
+			if dt := c.Step(); dt != 1+vectorCycles || c.PC != VecTimer0 || c.RawSFR(SFR_PCON)&pconIdle != 0 {
+				t.Fatalf("wakeup cycle: dt=%d PC=0x%04X PCON=0x%02X; want dt=5 PC=0x%04X IDLE=0",
+					dt, c.PC, c.RawSFR(SFR_PCON), VecTimer0)
+			}
+		})
+
+		t.Run("et1_overflow", func(t *testing.T) {
+			c := newIdleCPU(VecTimer1, baseMain)
+			c.SetRawSFR(SFR_CKCON, ckconT1M|0x01)
+			c.SetRawSFR(SFR_TMOD, 0x10)
+			c.SetRawSFR(SFR_TH1, 0xFF)
+			c.SetRawSFR(SFR_TL1, 0xFB) // 5 cycles: 3 in ORL + 2 in Idle
+			c.SetRawSFR(SFR_TCON, 0x40)
+			c.SetRawSFR(SFR_IE, 0x88)
+			c.Step() // ORL PCON, #1 -> 0xFFFE
+			c.Step() // Idle #1 -> 0xFFFF
+			if c.RawSFR(SFR_TCON)&0x80 != 0 || c.RawSFR(SFR_PCON)&pconIdle == 0 {
+				t.Fatalf("Idle #1: TCON=0x%02X PCON=0x%02X", c.RawSFR(SFR_TCON), c.RawSFR(SFR_PCON))
+			}
+			c.Step() // Idle #2 -> 0x0000, TF1=1, still Idle
+			if c.RawSFR(SFR_TCON)&0x80 == 0 || c.RawSFR(SFR_PCON)&pconIdle == 0 {
+				t.Fatalf("Idle #2 overflow: TCON=0x%02X PCON=0x%02X", c.RawSFR(SFR_TCON), c.RawSFR(SFR_PCON))
+			}
+			if dt := c.Step(); dt != 1+vectorCycles || c.PC != VecTimer1 || c.RawSFR(SFR_PCON)&pconIdle != 0 {
+				t.Fatalf("Idle #3 wakeup: dt=%d PC=0x%04X PCON=0x%02X", dt, c.PC, c.RawSFR(SFR_PCON))
+			}
+		})
+
+		t.Run("orl_pcon_early_vs_final_overflow", func(t *testing.T) {
+			// Early overflow on cycle 2 of 3-cycle ORL PCON, #1 wakes immediately.
+			ce := newIdleCPU(VecTimer0, baseMain)
+			ce.SetRawSFR(SFR_CKCON, ckconT0M|0x01)
+			ce.SetRawSFR(SFR_TMOD, 0x01)
+			ce.SetRawSFR(SFR_TH0, 0xFF)
+			ce.SetRawSFR(SFR_TL0, 0xFE)
+			ce.SetRawSFR(SFR_TCON, 0x10)
+			ce.SetRawSFR(SFR_IE, 0x82)
+			if dt := ce.Step(); dt != 3+vectorCycles || ce.PC != VecTimer0 || ce.RawSFR(SFR_PCON)&pconIdle != 0 {
+				t.Fatalf("early overflow during ORL PCON,#1: dt=%d PC=0x%04X PCON=0x%02X",
+					dt, ce.PC, ce.RawSFR(SFR_PCON))
+			}
+
+			// Final-cycle overflow on cycle 3 enters Idle for 1 cycle, then wakes.
+			cf := newIdleCPU(VecTimer0, baseMain)
+			cf.SetRawSFR(SFR_CKCON, ckconT0M|0x01)
+			cf.SetRawSFR(SFR_TMOD, 0x01)
+			cf.SetRawSFR(SFR_TH0, 0xFF)
+			cf.SetRawSFR(SFR_TL0, 0xFD)
+			cf.SetRawSFR(SFR_TCON, 0x10)
+			cf.SetRawSFR(SFR_IE, 0x82)
+			if dt := cf.Step(); dt != 3 || cf.PC != mainAddr+3 || cf.RawSFR(SFR_PCON)&pconIdle == 0 || cf.RawSFR(SFR_TCON)&0x20 == 0 {
+				t.Fatalf("final overflow during ORL PCON,#1: dt=%d PC=0x%04X PCON=0x%02X TCON=0x%02X",
+					dt, cf.PC, cf.RawSFR(SFR_PCON), cf.RawSFR(SFR_TCON))
+			}
+			if dt := cf.Step(); dt != 1+vectorCycles || cf.PC != VecTimer0 || cf.RawSFR(SFR_PCON)&pconIdle != 0 {
+				t.Fatalf("wakeup after final overflow: dt=%d PC=0x%04X PCON=0x%02X",
+					dt, cf.PC, cf.RawSFR(SFR_PCON))
+			}
+		})
+
+		t.Run("setb_ea_holdoff_then_orl_pcon_pending_irq", func(t *testing.T) {
+			main := []byte{
+				0xD2, 0xAF, // SETB EA (2 cycles, hold-off)
+				0x43, SFR_PCON, 0x01, // ORL PCON, #1 (3 cycles, samples preFlags TF0)
+				0x05, 0x30, // INC 0x30
+			}
+			c := newIdleCPU(VecTimer0, main)
+			c.SetRawSFR(SFR_IE, 0x02)   // ET0=1, EA=0
+			c.SetRawSFR(SFR_TCON, 0x20) // TF0=1 already pending
+			if dt := c.Step(); dt != 2 || c.PC != mainAddr+2 {
+				t.Fatalf("SETB EA: dt=%d PC=0x%04X; want dt=2 PC=0x%04X", dt, c.PC, mainAddr+2)
+			}
+			if dt := c.Step(); dt != 3+vectorCycles || c.PC != VecTimer0 || c.RawSFR(SFR_PCON)&pconIdle != 0 {
+				t.Fatalf("ORL PCON,#1 with pending TF0: dt=%d PC=0x%04X PCON=0x%02X",
+					dt, c.PC, c.RawSFR(SFR_PCON))
+			}
+			for range 3 {
+				c.Step()
+			}
+			if c.IRAM[0x31] != 1 || c.IRAM[0x30] != 1 {
+				t.Fatalf("counts: ISR=%d main=%d, want 1, 1", c.IRAM[0x31], c.IRAM[0x30])
+			}
+		})
+	})
 }
 
 func TestSerialTXInterruptLevelTriggered(t *testing.T) {
@@ -1284,6 +1591,35 @@ func TestSerialTXInterruptLevelTriggered(t *testing.T) {
 		}
 		if c.RawSFR(SFR_SCON)&sconTI != 0 {
 			t.Fatalf("TX countdown survived CPU.Reset(): SCON=0x%02X", c.RawSFR(SFR_SCON))
+		}
+
+		// Timer 2 baud-gen (T2CON=0x34): TX stays paused in Idle while TR2=0 and wakes Idle after TR2=1.
+		c2 := newIRQTestCPU(0x43, SFR_PCON, pconIdle, 0x00)
+		c2.SetRawSFR(SFR_IE, 0x90)
+		c2.SetRawSFR(SFR_SCON, 0x50)
+		c2.SetRawSFR(SFR_T2CON, 0x30) // RCLK|TCLK, TR2=0
+		c2.Step()                     // enters Idle Mode
+		c2.StartSerial0TX(3)
+		for range 5 {
+			c2.Step()
+			if c2.RawSFR(SFR_SCON)&sconTI != 0 || c2.RawSFR(SFR_PCON)&pconIdle == 0 {
+				t.Fatalf("T2 TX advanced in Idle with TR2=0: SCON=0x%02X PCON=0x%02X", c2.RawSFR(SFR_SCON), c2.RawSFR(SFR_PCON))
+			}
+		}
+		c2.SetRawSFR(SFR_T2CON, 0x34) // TR2=1
+		for range 2 {
+			c2.Step()
+			if c2.RawSFR(SFR_SCON)&sconTI != 0 || c2.RawSFR(SFR_PCON)&pconIdle == 0 {
+				t.Fatalf("T2 TX woke Idle prematurely: SCON=0x%02X PCON=0x%02X", c2.RawSFR(SFR_SCON), c2.RawSFR(SFR_PCON))
+			}
+		}
+		c2.Step() // 3rd Idle cycle completes TX -> TI=1; sampled on next Idle cycle
+		if c2.RawSFR(SFR_SCON)&sconTI == 0 || c2.RawSFR(SFR_PCON)&pconIdle == 0 {
+			t.Fatalf("T2 TX expected TI=1 IDLE=1: SCON=0x%02X PCON=0x%02X", c2.RawSFR(SFR_SCON), c2.RawSFR(SFR_PCON))
+		}
+		c2.Step() // detects TI=1 -> wakes Idle and vectors
+		if c2.PC != VecSerial || c2.RawSFR(SFR_PCON)&pconIdle != 0 {
+			t.Fatalf("T2 TX did not wake Idle: PC=0x%04X PCON=0x%02X", c2.PC, c2.RawSFR(SFR_PCON))
 		}
 	})
 }
@@ -2103,6 +2439,83 @@ func TestNaturalAndEqualPriorityInterruptArbitration(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("equal_high_priority_non_preemption", func(t *testing.T) {
+		r := make([]byte, 0x40)
+		copy(r[0x00:], []byte{0x80, 0xFE})                // SJMP $
+		copy(r[VecExt0:], []byte{0x05, 0x30, 0x32})       // INC 0x30; RETI
+		copy(r[VecExt1:], []byte{0x00, 0x32})             // NOP; RETI
+		c := newFlatCPU(r)
+		c.WriteDirect(SFR_IP, 0x05) // PX1=1, PX0=1
+		c.WriteDirect(SFR_IE, 0x85) // EA | EX1 | EX0
+		c.SetRawSFR(SFR_TCON, 0x08) // IE1=1
+		c.Step()
+		if c.PC != VecExt1 || c.irqActiveMask != irqPrioHigh {
+			t.Fatalf("entered High EX1: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
+		}
+		c.SetRawSFR(SFR_TCON, 0x02) // assert higher-natural-priority High EX0
+		c.Step()                    // NOP in EX1: must not preempt
+		if c.PC != VecExt1+1 || c.irqActiveMask != irqPrioHigh {
+			t.Fatalf("High EX0 preempted equal-priority High EX1: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
+		}
+		c.Step() // RETI -> 0x0000 with hold-off
+		if c.PC != 0x0000 || c.irqActiveMask != 0 {
+			t.Fatalf("after EX1 RETI: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
+		}
+		c.Step() // SJMP $ -> vectors to VecExt0
+		if c.PC != VecExt0 {
+			t.Fatalf("after post-RETI instruction PC=0x%04X, want VecExt0", c.PC)
+		}
+	})
+
+	t.Run("reti_high_to_low_with_pending_high_and_low", func(t *testing.T) {
+		r := make([]byte, 0x40)
+		copy(r[0x00:], []byte{0x80, 0xFE})                // SJMP $
+		copy(r[VecExt0:], []byte{0x00, 0x00, 0x32})       // Low EX0: NOP; NOP; RETI
+		copy(r[VecTimer0:], []byte{0x05, 0x30, 0x32})     // Low ET0: INC 0x30; RETI
+		copy(r[VecExt1:], []byte{0x32})                   // High EX1: RETI
+		copy(r[VecTimer1:], []byte{0x05, 0x31, 0x32})     // High ET1: INC 0x31; RETI
+		c := newFlatCPU(r)
+		c.WriteDirect(SFR_IP, 0x0C) // PT1=1, PX1=1
+		c.WriteDirect(SFR_IE, 0x8F) // EA | ET1 | EX1 | ET0 | EX0
+		c.SetRawSFR(SFR_TCON, 0x02) // IE0=1
+		c.Step()                    // SJMP $ -> Low VecExt0
+		if c.PC != VecExt0 || c.irqActiveMask != irqPrioLow {
+			t.Fatalf("step 1: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
+		}
+		c.SetRawSFR(SFR_TCON, 0x08) // IE1=1
+		c.Step()                    // NOP at VecExt0 -> preempts into High VecExt1
+		if c.PC != VecExt1 || c.irqActiveMask != (irqPrioLow|irqPrioHigh) {
+			t.Fatalf("step 2: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
+		}
+		c.SetRawSFR(SFR_TCON, 0xA0) // TF1=1 (High) and TF0=1 (Low)
+		c.Step()                    // RETI at VecExt1 -> VecExt0+1 with hold-off
+		if c.PC != VecExt0+1 || c.irqActiveMask != irqPrioLow {
+			t.Fatalf("step 3 RETI hold-off: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
+		}
+		c.Step() // NOP at VecExt0+1 -> High ET1 preempts resumed Low EX0
+		if c.PC != VecTimer1 || c.irqActiveMask != (irqPrioLow|irqPrioHigh) || c.RawSFR(SFR_TCON)&0x20 == 0 {
+			t.Fatalf("step 4: PC=0x%04X active=0x%02X TCON=0x%02X", c.PC, c.irqActiveMask, c.RawSFR(SFR_TCON))
+		}
+		c.Step() // INC 0x31
+		c.Step() // RETI -> VecExt0+2 (RETI)
+		if c.PC != VecExt0+2 || c.irqActiveMask != irqPrioLow {
+			t.Fatalf("step 6: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
+		}
+		c.Step() // RETI at VecExt0+2 -> 0x0000 with hold-off
+		if c.PC != 0x0000 || c.irqActiveMask != 0 || c.RawSFR(SFR_TCON)&0x20 == 0 {
+			t.Fatalf("step 7: PC=0x%04X active=0x%02X TCON=0x%02X", c.PC, c.irqActiveMask, c.RawSFR(SFR_TCON))
+		}
+		c.Step() // SJMP $ -> Low ET0
+		if c.PC != VecTimer0 {
+			t.Fatalf("step 8: PC=0x%04X, want VecTimer0", c.PC)
+		}
+		c.Step() // INC 0x30
+		c.Step() // RETI -> 0x0000
+		if c.IRAM[0x31] != 1 || c.IRAM[0x30] != 1 || c.irqActiveMask != 0 {
+			t.Fatalf("final: [0x31]=%d [0x30]=%d active=0x%02X", c.IRAM[0x31], c.IRAM[0x30], c.irqActiveMask)
+		}
+	})
 }
 
 func TestCPUOnUnsupported(t *testing.T) {
@@ -2871,24 +3284,31 @@ func TestAdvanceTimersSinglePassMatchesSingleCycleReference(t *testing.T) {
 
 func TestInterruptLatencyClk12PrescalerAndMasking(t *testing.T) {
 	// 1. Verify 5-cycle interrupt latency under clk/12 (CKCON=0x01) across clk12 phases 0..2
-	// for 2-cycle (MOV A, #0), 3-cycle (SJMP $+2), and 5-cycle (MUL AB) instructions.
+	// for 2-cycle (MOV A, #0), 3-cycle (SJMP $+2), 4-cycle (LJMP), 5-cycle (MUL AB), and 9-cycle (MOVX stretch 7).
 	instrs := []struct {
 		name   string
 		code   []byte
 		cycles uint32
+		ckcon  byte
 	}{
 		{name: "MOV_A_imm_2cyc", code: []byte{0x74, 0x00, 0x00}, cycles: 2},
 		{name: "SJMP_3cyc", code: []byte{0x80, 0x00, 0x00}, cycles: 3},
+		{name: "LJMP_4cyc", code: []byte{0x02, 0x00, 0x83, 0x00}, cycles: 4},
 		{name: "MUL_AB_5cyc", code: []byte{0xA4, 0x00}, cycles: 5},
+		{name: "MOVX_stretch7_9cyc", code: []byte{0xE0, 0x00}, cycles: 9, ckcon: 0x07},
 	}
 
 	for _, ins := range instrs {
+		ckcon := ins.ckcon
+		if ckcon == 0 {
+			ckcon = ckconReset
+		}
 		for clk12 := range uint32(3) {
 			cpu := newIRQTestCPU(ins.code...)
 			cpu.clk12 = clk12
-			cpu.SetRawSFR(SFR_CKCON, ckconReset) // clk/12
-			cpu.SetRawSFR(SFR_IE, 0x82)          // EA=1, ET0=1
-			cpu.SetRawSFR(SFR_TMOD, 0x01)        // Timer 0 Mode 1
+			cpu.SetRawSFR(SFR_CKCON, ckcon) // clk/12
+			cpu.SetRawSFR(SFR_IE, 0x82)     // EA=1, ET0=1
+			cpu.SetRawSFR(SFR_TMOD, 0x01)   // Timer 0 Mode 1
 			cpu.SetRawSFR(SFR_TH0, 0xFF)
 			cpu.SetRawSFR(SFR_TL0, 0xFF) // overflows on first clk/12 tick
 			cpu.SetRawSFR(SFR_TCON, 0x10)
@@ -2897,17 +3317,23 @@ func TestInterruptLatencyClk12PrescalerAndMasking(t *testing.T) {
 			cyclesToOverflow := cyclesPerClk12 - clk12
 			dt := cpu.Step()
 
+			var totalCycles uint32
+			var wantCount uint16
 			switch {
 			case ticksAfter == 0:
 				if dt != ins.cycles || cpu.PC == VecTimer0 || cpu.RawSFR(SFR_TCON)&(1<<5) != 0 {
 					t.Fatalf("%s clk12=%d: unexpected overflow/vector dt=%d PC=0x%04X TCON=0x%02X",
 						ins.name, clk12, dt, cpu.PC, cpu.RawSFR(SFR_TCON))
 				}
+				totalCycles = ins.cycles
+				wantCount = 0xFFFF
 			case cyclesToOverflow < ins.cycles:
 				if dt != ins.cycles+vectorCycles || cpu.PC != VecTimer0 {
 					t.Fatalf("%s clk12=%d: early clk/12 overflow dt=%d PC=0x%04X, want dt=%d PC=0x%04X",
 						ins.name, clk12, dt, cpu.PC, ins.cycles+vectorCycles, VecTimer0)
 				}
+				totalCycles = ins.cycles + vectorCycles
+				wantCount = uint16((clk12+totalCycles)/cyclesPerClk12 - 1)
 			default: // overflow happened on the final cycle -> 1-cycle detect occurs on the next NOP
 				if dt != ins.cycles || cpu.PC == VecTimer0 || cpu.RawSFR(SFR_TCON)&(1<<5) == 0 {
 					t.Fatalf("%s clk12=%d: last-cycle overflow should defer vector: dt=%d PC=0x%04X TCON=0x%02X",
@@ -2918,6 +3344,14 @@ func TestInterruptLatencyClk12PrescalerAndMasking(t *testing.T) {
 					t.Fatalf("%s clk12=%d: follow-up NOP dt=%d PC=0x%04X, want dt=%d PC=0x%04X",
 						ins.name, clk12, dt2, cpu.PC, 1+vectorCycles, VecTimer0)
 				}
+				totalCycles = ins.cycles + 1 + vectorCycles
+				wantCount = uint16((clk12+totalCycles)/cyclesPerClk12 - 1)
+			}
+			wantClk12 := (clk12 + totalCycles) % cyclesPerClk12
+			gotCount := (uint16(cpu.RawSFR(SFR_TH0)) << 8) | uint16(cpu.RawSFR(SFR_TL0))
+			if cpu.clk12 != wantClk12 || gotCount != wantCount {
+				t.Fatalf("%s clk12=%d: clk12=%d TH0:TL0=0x%04X, want clk12=%d TH0:TL0=0x%04X",
+					ins.name, clk12, cpu.clk12, gotCount, wantClk12, wantCount)
 			}
 		}
 	}
@@ -2965,6 +3399,145 @@ func TestInterruptLatencyClk12PrescalerAndMasking(t *testing.T) {
 	if dt := cpu.Step(); dt != 1+vectorCycles || cpu.PC != VecPFI {
 		t.Fatalf("PFI with EA=0: dt=%d PC=0x%04X, want dt=%d PC=0x%04X", dt, cpu.PC, 1+vectorCycles, VecPFI)
 	}
+
+	t.Run("simultaneous_and_staggered_overflows", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			run  func(t *testing.T)
+		}{
+			{
+				name: "t0_and_t1_simultaneous_clk12_equal_prio",
+				run: func(t *testing.T) {
+					c := newIRQTestCPU(0xA4, 0x00) // MUL AB (5 cycles); NOP
+					c.SetRawSFR(SFR_CKCON, ckconReset)
+					c.SetRawSFR(SFR_TMOD, 0x11)
+					c.SetRawSFR(SFR_TH0, 0xFF)
+					c.SetRawSFR(SFR_TL0, 0xFF)
+					c.SetRawSFR(SFR_TH1, 0xFF)
+					c.SetRawSFR(SFR_TL1, 0xFF)
+					c.SetRawSFR(SFR_TCON, 0x50)
+					c.SetRawSFR(SFR_IE, 0x8A)
+					if dt := c.Step(); dt != 5+vectorCycles || c.PC != VecTimer0 || c.RawSFR(SFR_TCON)&0xA0 != 0x80 {
+						t.Fatalf("first vector: dt=%d PC=0x%04X TCON=0x%02X; want VecTimer0 with TF0=0 TF1=1", dt, c.PC, c.RawSFR(SFR_TCON))
+					}
+					c.Step() // INC 0x31
+					c.Step() // RETI -> 0x81
+					if dt := c.Step(); dt != 1+vectorCycles || c.PC != VecTimer1 || c.RawSFR(SFR_TCON)&0x80 != 0 {
+						t.Fatalf("second vector: dt=%d PC=0x%04X TCON=0x%02X; want VecTimer1 with TF1=0", dt, c.PC, c.RawSFR(SFR_TCON))
+					}
+				},
+			},
+			{
+				name: "t0_and_t1_simultaneous_clk12_high_t1_wins",
+				run: func(t *testing.T) {
+					c := newIRQTestCPU(0xA4, 0x00)
+					c.SetRawSFR(SFR_CKCON, ckconReset)
+					c.SetRawSFR(SFR_TMOD, 0x11)
+					c.SetRawSFR(SFR_TH0, 0xFF)
+					c.SetRawSFR(SFR_TL0, 0xFF)
+					c.SetRawSFR(SFR_TH1, 0xFF)
+					c.SetRawSFR(SFR_TL1, 0xFF)
+					c.SetRawSFR(SFR_TCON, 0x50)
+					c.SetRawSFR(SFR_IE, 0x8A)
+					c.SetRawSFR(SFR_IP, 0x08) // PT1=1
+					if dt := c.Step(); dt != 5+vectorCycles || c.PC != VecTimer1 || c.RawSFR(SFR_TCON)&0xA0 != 0x20 {
+						t.Fatalf("first vector: dt=%d PC=0x%04X TCON=0x%02X; want VecTimer1 with TF1=0 TF0=1", dt, c.PC, c.RawSFR(SFR_TCON))
+					}
+					c.Step() // INC 0x33
+					c.Step() // RETI -> 0x81
+					if dt := c.Step(); dt != 1+vectorCycles || c.PC != VecTimer0 || c.RawSFR(SFR_TCON)&0x20 != 0 {
+						t.Fatalf("second vector: dt=%d PC=0x%04X TCON=0x%02X; want VecTimer0 with TF0=0", dt, c.PC, c.RawSFR(SFR_TCON))
+					}
+				},
+			},
+			{
+				name: "staggered_early_t1_beats_final_t0_equal_prio",
+				run: func(t *testing.T) {
+					c := newIRQTestCPU(0xA4, 0x00)
+					c.SetRawSFR(SFR_CKCON, ckconT0M|ckconT1M|0x01)
+					c.SetRawSFR(SFR_TMOD, 0x11)
+					c.SetRawSFR(SFR_TH1, 0xFF)
+					c.SetRawSFR(SFR_TL1, 0xFE) // cycle 2 (early)
+					c.SetRawSFR(SFR_TH0, 0xFF)
+					c.SetRawSFR(SFR_TL0, 0xFB) // cycle 5 (final)
+					c.SetRawSFR(SFR_TCON, 0x50)
+					c.SetRawSFR(SFR_IE, 0x8A)
+					if dt := c.Step(); dt != 5+vectorCycles || c.PC != VecTimer1 || c.RawSFR(SFR_TCON)&0xA0 != 0x20 {
+						t.Fatalf("first vector: dt=%d PC=0x%04X TCON=0x%02X; want VecTimer1 with TF1=0 TF0=1", dt, c.PC, c.RawSFR(SFR_TCON))
+					}
+					c.Step() // INC 0x33
+					c.Step() // RETI -> 0x81
+					if dt := c.Step(); dt != 1+vectorCycles || c.PC != VecTimer0 {
+						t.Fatalf("second vector: dt=%d PC=0x%04X; want VecTimer0", dt, c.PC)
+					}
+				},
+			},
+			{
+				name: "staggered_early_low_t1_then_final_high_t0_preempts_in_isr",
+				run: func(t *testing.T) {
+					c := newIRQTestCPU(0xA4, 0x00)
+					c.SetRawSFR(SFR_CKCON, ckconT0M|ckconT1M|0x01)
+					c.SetRawSFR(SFR_TMOD, 0x11)
+					c.SetRawSFR(SFR_TH1, 0xFF)
+					c.SetRawSFR(SFR_TL1, 0xFE) // cycle 2 (early, Low)
+					c.SetRawSFR(SFR_TH0, 0xFF)
+					c.SetRawSFR(SFR_TL0, 0xFB) // cycle 5 (final, High)
+					c.SetRawSFR(SFR_TCON, 0x50)
+					c.SetRawSFR(SFR_IE, 0x8A)
+					c.SetRawSFR(SFR_IP, 0x02) // PT0=1
+					if dt := c.Step(); dt != 5+vectorCycles || c.PC != VecTimer1 || c.irqActiveMask != irqPrioLow || c.RawSFR(SFR_TCON)&0x20 == 0 {
+						t.Fatalf("first vector: dt=%d PC=0x%04X active=0x%02X TCON=0x%02X", dt, c.PC, c.irqActiveMask, c.RawSFR(SFR_TCON))
+					}
+					c.Step() // INC 0x33 inside VecTimer1 -> preempted by High ET0
+					if c.PC != VecTimer0 || c.irqActiveMask != (irqPrioLow|irqPrioHigh) {
+						t.Fatalf("expected High ET0 preemption: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
+					}
+				},
+			},
+			{
+				name: "t0_and_uart0_t2_tx_simultaneous_and_staggered",
+				run: func(t *testing.T) {
+					// Simultaneous early on cycle 4 of MUL AB -> ET0 wins natural priority.
+					c := newIRQTestCPU(0xA4, 0x00)
+					c.SetRawSFR(SFR_CKCON, ckconT0M|0x01)
+					c.SetRawSFR(SFR_TMOD, 0x01)
+					c.SetRawSFR(SFR_TH0, 0xFF)
+					c.SetRawSFR(SFR_TL0, 0xFC) // cycle 4
+					c.SetRawSFR(SFR_TCON, 0x10)
+					c.SetRawSFR(SFR_SCON, 0x50)
+					c.SetRawSFR(SFR_T2CON, 0x34)
+					c.SetRawSFR(SFR_IE, 0x92) // EA | ES0 | ET0
+					c.StartSerial0TX(4)       // cycle 4
+					if dt := c.Step(); dt != 5+vectorCycles || c.PC != VecTimer0 || c.RawSFR(SFR_SCON)&sconTI == 0 {
+						t.Fatalf("simultaneous: dt=%d PC=0x%04X SCON=0x%02X; want VecTimer0 with TI=1", dt, c.PC, c.RawSFR(SFR_SCON))
+					}
+					c.Step() // INC 0x31
+					c.Step() // RETI -> 0x81
+					if dt := c.Step(); dt != 1+vectorCycles || c.PC != VecSerial {
+						t.Fatalf("after ET0 RETI+1: dt=%d PC=0x%04X; want VecSerial", dt, c.PC)
+					}
+
+					// Staggered: TX expires early on cycle 2, T0 overflows on final cycle 5 -> ES0 vectors first.
+					cs := newIRQTestCPU(0xA4, 0x00)
+					cs.SetRawSFR(SFR_CKCON, ckconT0M|0x01)
+					cs.SetRawSFR(SFR_TMOD, 0x01)
+					cs.SetRawSFR(SFR_TH0, 0xFF)
+					cs.SetRawSFR(SFR_TL0, 0xFB) // cycle 5 (final)
+					cs.SetRawSFR(SFR_TCON, 0x10)
+					cs.SetRawSFR(SFR_SCON, 0x50)
+					cs.SetRawSFR(SFR_T2CON, 0x34)
+					cs.SetRawSFR(SFR_IE, 0x92)
+					cs.StartSerial0TX(2) // cycle 2 (early)
+					if dt := cs.Step(); dt != 5+vectorCycles || cs.PC != VecSerial || cs.RawSFR(SFR_SCON)&sconTI == 0 || cs.RawSFR(SFR_TCON)&0x20 == 0 {
+						t.Fatalf("staggered: dt=%d PC=0x%04X SCON=0x%02X TCON=0x%02X; want VecSerial with TI=1 TF0=1",
+							dt, cs.PC, cs.RawSFR(SFR_SCON), cs.RawSFR(SFR_TCON))
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, tc.run)
+		}
+	})
 }
 
 func TestCPUHaltAndReset(t *testing.T) {

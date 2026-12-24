@@ -90,6 +90,147 @@ func TestUARTConsolePolledAndIRQDrivenTX(t *testing.T) {
 	if irqCPU.RawSFR(mcs51.SFR_SCON)&0x02 != 0 {
 		t.Fatal("irq-driven ISR did not keep TI cleared")
 	}
+
+	t.Run("back_to_back_irq_tx_timer2", func(t *testing.T) {
+		var code [512]byte
+		copy(code[0x00:], []byte{0x02, 0x00, 0x30})
+		copy(code[mcs51.VecSerial:], []byte{0x02, 0x00, 0x50})
+		copy(code[0x30:], []byte{
+			0x75, mcs51.SFR_T2CON, 0x34,
+			0x75, mcs51.SFR_RCAP2H, 0xFF,
+			0x75, mcs51.SFR_RCAP2L, 0xFF,
+			0x75, mcs51.SFR_SCON, 0x50,
+			0x75, mcs51.SFR_IE, 0x90,
+			0x75, mcs51.SFR_SBUF, '1',
+			0x02, 0x00, 0x60, // LJMP 0x0060 (NOP slide)
+		})
+		copy(code[0x50:], []byte{
+			0xC2, 0x99, // CLR TI
+			0x05, 0x30, // INC 0x30
+			0xE5, 0x30, // MOV A, 0x30
+			0xB4, 0x01, 0x03, // CJNE A, #1, 0x5C
+			0x75, mcs51.SFR_SBUF, '2', // 3 cyc (skipStep consumed)
+			0x32, // RETI (4 cyc -> 76 left)
+		})
+		var out bytes.Buffer
+		c := mcs51.NewCPU(func(pc uint16) byte { return code[pc] })
+		u := NewUARTConsole(&out)
+		u.AttachCPU(c)
+
+		for range 7 { // LJMP 0x30 + 6 MOVs
+			c.Step()
+		}
+		if out.String() != "1" || c.RawSFR(mcs51.SFR_SCON)&0x02 != 0 {
+			t.Fatalf("after first SBUF write: out=%q SCON=0x%02X", out.String(), c.RawSFR(mcs51.SFR_SCON))
+		}
+		for range 100 {
+			c.Step()
+			if c.IRAM[0x30] == 1 && c.PC >= 0x60 {
+				break
+			}
+		}
+		if out.String() != "12" || c.IRAM[0x30] != 1 || c.RawSFR(mcs51.SFR_SCON)&0x02 != 0 {
+			t.Fatalf("after first ISR RETI: out=%q [0x30]=%d SCON=0x%02X PC=0x%04X",
+				out.String(), c.IRAM[0x30], c.RawSFR(mcs51.SFR_SCON), c.PC)
+		}
+		for i := range 75 {
+			c.Step()
+			if c.RawSFR(mcs51.SFR_SCON)&0x02 != 0 || c.IRAM[0x30] != 1 {
+				t.Fatalf("second byte asserted TI early on NOP %d: SCON=0x%02X [0x30]=%d",
+					i+1, c.RawSFR(mcs51.SFR_SCON), c.IRAM[0x30])
+			}
+		}
+		c.Step() // 76th NOP completes TX (final cycle defers)
+		if c.RawSFR(mcs51.SFR_SCON)&0x02 == 0 || c.PC == mcs51.VecSerial {
+			t.Fatalf("76th NOP: SCON=0x%02X PC=0x%04X; want TI=1 deferred", c.RawSFR(mcs51.SFR_SCON), c.PC)
+		}
+		if dt := c.Step(); dt != 5 || c.PC != mcs51.VecSerial {
+			t.Fatalf("77th NOP: dt=%d PC=0x%04X; want dt=5 PC=0x%04X", dt, c.PC, mcs51.VecSerial)
+		}
+		for range 6 { // LJMP, CLR TI, INC, MOV A, CJNE, RETI
+			c.Step()
+		}
+		if c.IRAM[0x30] != 2 || c.RawSFR(mcs51.SFR_SCON)&0x02 != 0 || out.String() != "12" {
+			t.Fatalf("after second ISR: [0x30]=%d SCON=0x%02X out=%q", c.IRAM[0x30], c.RawSFR(mcs51.SFR_SCON), out.String())
+		}
+		for range 50 {
+			c.Step()
+		}
+		if c.IRAM[0x30] != 2 || c.RawSFR(mcs51.SFR_SCON)&0x02 != 0 {
+			t.Fatalf("spurious re-entry after second TX: [0x30]=%d SCON=0x%02X", c.IRAM[0x30], c.RawSFR(mcs51.SFR_SCON))
+		}
+	})
+
+	t.Run("shared_vector_ri_and_ti_simultaneous", func(t *testing.T) {
+		var code [256]byte
+		copy(code[0x00:], []byte{0x02, 0x00, 0x30})
+		copy(code[mcs51.VecSerial:], []byte{0x02, 0x00, 0x50})
+		copy(code[0x30:], []byte{
+			0x05, 0x31, // INC 0x31 (2 cyc)
+			0x80, 0xFC, // SJMP 0x0030 (3 cyc)
+		})
+		copy(code[0x50:], []byte{
+			0x30, 0x98, 0x06, // JNB RI, 0x59
+			0x85, mcs51.SFR_SBUF, 0x32, // MOV 0x32, SBUF
+			0xC2, 0x98, // CLR RI
+			0x32,       // RETI
+			0xC2, 0x99, // CLR TI
+			0x05, 0x33, // INC 0x33
+			0x32, // RETI
+		})
+		var out bytes.Buffer
+		c := mcs51.NewCPU(func(pc uint16) byte { return code[pc] })
+		u := NewUARTConsole(&out)
+		u.AttachCPU(c)
+		c.WriteDirect(mcs51.SFR_T2CON, 0x34)
+		c.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
+		c.WriteDirect(mcs51.SFR_RCAP2L, 0xFF)
+		c.WriteDirect(mcs51.SFR_SCON, 0x50)
+		c.WriteDirect(mcs51.SFR_IE, 0x90)
+		c.Step() // LJMP 0x0030
+		c.WriteDirect(mcs51.SFR_SBUF, 'T')
+
+		for range 32 { // 16 * (INC + SJMP) = 80 cycles; final cycle sets TI=1
+			c.Step()
+		}
+		if c.RawSFR(mcs51.SFR_SCON)&0x02 == 0 || c.PC != 0x0030 {
+			t.Fatalf("after 80 cycles: SCON=0x%02X PC=0x%04X; want TI=1 PC=0x0030", c.RawSFR(mcs51.SFR_SCON), c.PC)
+		}
+		u.Send([]byte{'R'})
+		u.PumpRX(c)
+		if c.RawSFR(mcs51.SFR_SCON)&0x03 != 0x03 {
+			t.Fatalf("expected RI|TI set: SCON=0x%02X", c.RawSFR(mcs51.SFR_SCON))
+		}
+
+		c.Step() // INC 0x31 -> vectors to VecSerial
+		if c.IRAM[0x31] != 17 || c.PC != mcs51.VecSerial {
+			t.Fatalf("entry #1: [0x31]=%d PC=0x%04X", c.IRAM[0x31], c.PC)
+		}
+		for range 5 { // LJMP, JNB RI, MOV 0x32,SBUF, CLR RI, RETI
+			c.Step()
+		}
+		if c.IRAM[0x32] != 'R' || c.RawSFR(mcs51.SFR_SCON)&0x03 != 0x02 || c.IRAM[0x33] != 0 || c.PC != 0x0032 {
+			t.Fatalf("after ISR #1: [0x32]=0x%02X SCON=0x%02X [0x33]=%d PC=0x%04X",
+				c.IRAM[0x32], c.RawSFR(mcs51.SFR_SCON), c.IRAM[0x33], c.PC)
+		}
+		c.Step() // SJMP 0x0030 (RETI hold-off) -> re-enters VecSerial for TI
+		if c.PC != mcs51.VecSerial {
+			t.Fatalf("expected re-entry on remaining TI: PC=0x%04X", c.PC)
+		}
+		for range 5 { // LJMP, JNB RI taken, CLR TI, INC 0x33, RETI
+			c.Step()
+		}
+		if c.IRAM[0x33] != 1 || c.RawSFR(mcs51.SFR_SCON)&0x03 != 0 || out.String() != "T" || c.PC != 0x0030 {
+			t.Fatalf("after ISR #2: [0x33]=%d SCON=0x%02X out=%q PC=0x%04X",
+				c.IRAM[0x33], c.RawSFR(mcs51.SFR_SCON), out.String(), c.PC)
+		}
+		for range 10 {
+			c.Step()
+		}
+		if c.IRAM[0x33] != 1 || c.RawSFR(mcs51.SFR_SCON)&0x03 != 0 {
+			t.Fatalf("spurious re-entry: [0x33]=%d SCON=0x%02X", c.IRAM[0x33], c.RawSFR(mcs51.SFR_SCON))
+		}
+	})
 }
 
 func TestUARTConsoleTXTimingModes(t *testing.T) {
@@ -150,6 +291,43 @@ func TestUARTConsoleTXTimingModes(t *testing.T) {
 				c.WriteDirect(mcs51.SFR_SCON, 0x50)
 			},
 			wantCycles: 5360, // 10 * 8 * 67
+		},
+		{
+			name: "mode1_t2_ignores_smod0_and_t2m",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_T2CON, 0x34)
+				c.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
+				c.WriteDirect(mcs51.SFR_RCAP2L, 0xDF)
+				c.WriteDirect(mcs51.SFR_PCON, 0xB0)  // SMOD0=1
+				c.WriteDirect(mcs51.SFR_CKCON, 0x21) // T2M=1
+				c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			},
+			wantCycles: 2640, // 10 * 8 * 33 (SMOD0 and T2M ignored)
+		},
+		{
+			name: "mode1_t2_tclk_only",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_T2CON, 0x14) // TCLK=1, RCLK=0, TR2=1
+				c.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
+				c.WriteDirect(mcs51.SFR_RCAP2L, 0xFF)
+				c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			},
+			wantCycles: 80, // 10 * 8 * 1
+		},
+		{
+			name: "mode1_t2_rclk_only_uses_t1_for_tx",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_T2CON, 0x24) // RCLK=1, TCLK=0, TR2=1
+				c.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
+				c.WriteDirect(mcs51.SFR_RCAP2L, 0xFF)
+				c.WriteDirect(mcs51.SFR_TMOD, 0x20)
+				c.WriteDirect(mcs51.SFR_TH1, 0xFF)
+				c.WriteDirect(mcs51.SFR_TCON, 0x40)  // TR1=1
+				c.WriteDirect(mcs51.SFR_CKCON, 0x11) // T1M=1
+				c.WriteDirect(mcs51.SFR_PCON, 0xB0)  // SMOD0=1
+				c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			},
+			wantCycles: 160, // 10 * 16 * 1 * 1 (Timer 1 clocks TX)
 		},
 		{
 			name: "mode1_t1_smod0_0_t1m_0",
