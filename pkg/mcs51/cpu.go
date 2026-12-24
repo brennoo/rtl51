@@ -254,15 +254,35 @@ func (c *CPU) StartSerial0TX(cycles uint64) {
 }
 
 // SetINT0Pin drives the external int0_n pin level (high == deasserted) used for Timer 0 GATE0
-// and level-sensitive EX0 (IE0) retention.
+// and level-sensitive EX0 (TCON.1 / IE0). When IT0 == 0 and the core is not in Stop mode,
+// driving the pin low asserts IE0 and releasing a held-low pin clears IE0.
 func (c *CPU) SetINT0Pin(high bool) {
+	wasLow := c.int0Low
 	c.int0Low = !high
+	if c.inStopMode() || (c.SFR[SFR_TCON-0x80]&0x01) != 0 {
+		return
+	}
+	if !high {
+		c.SFR[SFR_TCON-0x80] |= (1 << 1)
+	} else if wasLow {
+		c.SFR[SFR_TCON-0x80] &^= (1 << 1)
+	}
 }
 
 // SetINT1Pin drives the external int1_n pin level (high == deasserted) used for Timer 1 GATE1
-// and level-sensitive EX1 (IE1) retention.
+// and level-sensitive EX1 (TCON.3 / IE1). When IT1 == 0 and the core is not in Stop mode,
+// driving the pin low asserts IE1 and releasing a held-low pin clears IE1.
 func (c *CPU) SetINT1Pin(high bool) {
+	wasLow := c.int1Low
 	c.int1Low = !high
+	if c.inStopMode() || (c.SFR[SFR_TCON-0x80]&0x04) != 0 {
+		return
+	}
+	if !high {
+		c.SFR[SFR_TCON-0x80] |= (1 << 3)
+	} else if wasLow {
+		c.SFR[SFR_TCON-0x80] &^= (1 << 3)
+	}
 }
 
 // Halt places the CPU core in an external halted state (identical to Stop mode without mutating PCON.1)

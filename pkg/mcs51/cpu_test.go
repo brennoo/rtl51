@@ -957,8 +957,10 @@ func TestExternalInterrupts(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				c := newIRQTestCPU(0x00, 0x00, 0x00)
 				c.SetRawSFR(SFR_IE, tc.ie)
-				c.SetRawSFR(SFR_TCON, tc.ieBit) // ITn=0 (level-sensitive), IEn=1
-				tc.setPin(c, false)             // external pin actively held low
+				tc.setPin(c, false) // ITn=0 (level-sensitive): asserts IEn directly from pin
+				if c.RawSFR(SFR_TCON)&tc.ieBit == 0 {
+					t.Fatalf("driving pin low did not assert IEn: TCON=0x%02X", c.RawSFR(SFR_TCON))
+				}
 
 				c.Step() // NOP -> vectors to EXn
 				if c.PC != tc.vec || c.RawSFR(SFR_TCON)&tc.ieBit == 0 {
@@ -976,7 +978,9 @@ func TestExternalInterrupts(t *testing.T) {
 				c.Step() // INC
 				c.Step() // RETI -> 0x82
 				tc.setPin(c, true)
-				c.SetRawSFR(SFR_TCON, c.RawSFR(SFR_TCON)&^tc.ieBit)
+				if c.RawSFR(SFR_TCON)&tc.ieBit != 0 {
+					t.Fatalf("releasing pin did not clear level-sensitive IEn: TCON=0x%02X", c.RawSFR(SFR_TCON))
+				}
 				c.Step() // NOP at 0x82 -> does not re-enter
 				if c.PC != 0x83 {
 					t.Fatalf("released pin re-entered EXn: PC=0x%04X", c.PC)
@@ -1002,6 +1006,11 @@ func TestExternalInterrupts(t *testing.T) {
 				c.SetRawSFR(SFR_IE, tc.ie)
 				c.SetRawSFR(SFR_TCON, tc.tcon) // ITn=1 (edge-sensitive), IEn=1
 				tc.setPin(c, false)            // external pin held low
+				tc.setPin(c, true)             // releasing pin must not clear latched edge IEn
+				if c.RawSFR(SFR_TCON)&tc.ieBit == 0 {
+					t.Fatalf("releasing pin cleared edge-sensitive IEn: TCON=0x%02X", c.RawSFR(SFR_TCON))
+				}
+				tc.setPin(c, false) // hold low during vectoring
 
 				c.Step() // NOP -> vectors to EXn and auto-clears IEn even though pin is low
 				if c.PC != tc.vec || c.RawSFR(SFR_TCON)&tc.ieBit != 0 {
@@ -1021,40 +1030,42 @@ func TestIRQInhibitOpcodeAudit(t *testing.T) {
 		code []byte
 		prep func(c *CPU)
 	}{
-		{"MOV_IE_imm", []byte{0x75, SFR_IE, 0x82, 0x00}, nil},
-		{"MOV_IE_A", []byte{0xF5, SFR_IE, 0x00}, func(c *CPU) { c.SetA(0x82) }},
-		{"MOV_IE_R0", []byte{0x88, SFR_IE, 0x00}, func(c *CPU) { c.SetR(0, 0x82) }},
-		{"MOV_IE_atR0", []byte{0x86, SFR_IE, 0x00}, func(c *CPU) { c.SetR(0, 0x40); c.IRAM[0x40] = 0x82 }},
-		{"MOV_IE_direct", []byte{0x85, 0x40, SFR_IE, 0x00}, func(c *CPU) { c.IRAM[0x40] = 0x82 }},
-		{"SETB_EA", []byte{0xD2, 0xAF, 0x00}, func(c *CPU) { c.SetRawSFR(SFR_IE, 0x02) }},
+		{"MOV_IE_imm", []byte{0x75, SFR_IE, 0x83, 0x00}, nil},
+		{"MOV_IE_A", []byte{0xF5, SFR_IE, 0x00}, func(c *CPU) { c.SetA(0x83) }},
+		{"MOV_IE_R0", []byte{0x88, SFR_IE, 0x00}, func(c *CPU) { c.SetR(0, 0x83) }},
+		{"MOV_IE_atR0", []byte{0x86, SFR_IE, 0x00}, func(c *CPU) { c.SetR(0, 0x40); c.IRAM[0x40] = 0x83 }},
+		{"MOV_IE_direct", []byte{0x85, 0x40, SFR_IE, 0x00}, func(c *CPU) { c.IRAM[0x40] = 0x83 }},
+		{"SETB_EX0", []byte{0xD2, 0xA8, 0x00}, nil},
 		{"CLR_EX0", []byte{0xC2, 0xA8, 0x00}, func(c *CPU) { c.SetRawSFR(SFR_IE, 0x83) }},
-		{"CPL_EX0", []byte{0xB2, 0xA8, 0x00}, func(c *CPU) { c.SetRawSFR(SFR_IE, 0x82) }},
-		{"MOV_EA_C", []byte{0x92, 0xAF, 0x00}, func(c *CPU) { c.SetCY(true); c.SetRawSFR(SFR_IE, 0x02) }},
+		{"CPL_EX0", []byte{0xB2, 0xA8, 0x00}, nil},
+		{"MOV_EX0_C", []byte{0x92, 0xA8, 0x00}, func(c *CPU) { c.SetCY(true) }},
 		{"JBC_EX0_taken", []byte{0x10, 0xA8, 0x00, 0x00}, func(c *CPU) { c.SetRawSFR(SFR_IE, 0x83) }},
-		{"ORL_IE_A", []byte{0x42, SFR_IE, 0x00}, func(c *CPU) { c.SetA(0x80); c.SetRawSFR(SFR_IE, 0x02) }},
-		{"ORL_IE_imm", []byte{0x43, SFR_IE, 0x80, 0x00}, func(c *CPU) { c.SetRawSFR(SFR_IE, 0x02) }},
+		{"ORL_IE_A", []byte{0x42, SFR_IE, 0x00}, func(c *CPU) { c.SetA(0x01) }},
+		{"ORL_IE_imm", []byte{0x43, SFR_IE, 0x01, 0x00}, nil},
 		{"ANL_IE_A", []byte{0x52, SFR_IE, 0x00}, func(c *CPU) { c.SetA(0xFE); c.SetRawSFR(SFR_IE, 0x83) }},
 		{"ANL_IE_imm", []byte{0x53, SFR_IE, 0xFE, 0x00}, func(c *CPU) { c.SetRawSFR(SFR_IE, 0x83) }},
-		{"XRL_IE_A", []byte{0x62, SFR_IE, 0x00}, func(c *CPU) { c.SetA(0x01); c.SetRawSFR(SFR_IE, 0x82) }},
-		{"XRL_IE_imm", []byte{0x63, SFR_IE, 0x01, 0x00}, func(c *CPU) { c.SetRawSFR(SFR_IE, 0x82) }},
-		{"INC_IE", []byte{0x05, SFR_IE, 0x00}, func(c *CPU) { c.SetRawSFR(SFR_IE, 0x82) }},
+		{"XRL_IE_A", []byte{0x62, SFR_IE, 0x00}, func(c *CPU) { c.SetA(0x01) }},
+		{"XRL_IE_imm", []byte{0x63, SFR_IE, 0x01, 0x00}, nil},
+		{"INC_IE", []byte{0x05, SFR_IE, 0x00}, nil},
 		{"DEC_IE", []byte{0x15, SFR_IE, 0x00}, func(c *CPU) { c.SetRawSFR(SFR_IE, 0x83) }},
 		{"DJNZ_IE", []byte{0xD5, SFR_IE, 0x00, 0x00}, func(c *CPU) { c.SetRawSFR(SFR_IE, 0x83) }},
-		{"XCH_A_IE", []byte{0xC5, SFR_IE, 0x00}, func(c *CPU) { c.SetA(0x82) }},
-		{"POP_IE", []byte{0xD0, SFR_IE, 0x00}, func(c *CPU) { c.PushByte(0x82) }},
+		{"XCH_A_IE", []byte{0xC5, SFR_IE, 0x00}, func(c *CPU) { c.SetA(0x83) }},
+		{"POP_IE", []byte{0xD0, SFR_IE, 0x00}, func(c *CPU) { c.PushByte(0x83) }},
 	}
 
 	for _, tc := range writeCases {
 		t.Run("write/"+tc.name, func(t *testing.T) {
 			c := newIRQTestCPU(tc.code...)
+			c.SetRawSFR(SFR_IE, 0x82) // EA=1, ET0=1 already eligible before instruction
 			c.SetRawSFR(SFR_TCON, 0x20)
 			if tc.prep != nil {
 				tc.prep(c)
 			}
 			wantNextPC := uint16(0x80 + len(tc.code) - 1)
 			c.Step()
-			if c.PC != wantNextPC {
-				t.Fatalf("vectored without hold-off on %s: PC=0x%04X, want 0x%04X", tc.name, c.PC, wantNextPC)
+			if c.PC != wantNextPC || !c.irqInhibit {
+				t.Fatalf("vectored without hold-off on %s: PC=0x%04X irqInhibit=%v, want PC=0x%04X irqInhibit=true",
+					tc.name, c.PC, c.irqInhibit, wantNextPC)
 			}
 			c.Step()
 			if c.PC != VecTimer0 {
@@ -1090,8 +1101,9 @@ func TestIRQInhibitOpcodeAudit(t *testing.T) {
 			c.SetRawSFR(SFR_IE, 0x82) // EA=1, ET0=1, EX0=0
 			c.SetRawSFR(SFR_TCON, 0x20)
 			c.Step()
-			if c.PC != VecTimer0 {
-				t.Fatalf("read-only %s unexpectedly held off interrupt: PC=0x%04X, want 0x%04X", tc.name, c.PC, VecTimer0)
+			if c.PC != VecTimer0 || c.irqInhibit {
+				t.Fatalf("read-only %s unexpectedly held off interrupt: PC=0x%04X irqInhibit=%v, want PC=0x%04X irqInhibit=false",
+					tc.name, c.PC, c.irqInhibit, VecTimer0)
 			}
 		})
 	}
