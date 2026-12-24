@@ -44,7 +44,7 @@ Unlike the DS80C320, the DW8051 does **not** implement framing-error detection o
 
 How `UARTConsole` models `Serial Port 0`:
 
-1. **Cycle-timed TX & separate RX holding register:** Writing `SBUF` (`0x99`) streams the byte to `UARTConsole.Out` without clobbering the RX holding byte in `CPU.SFR[SFR_SBUF-0x80]`, then calls `txFrameCycles(cpu)` and `cpu.StartSerial0TX(cycles)` so `TI` (`SCON.1 = 1`) asserts after the programmed baud frame completes (`8` or `24` cycles in Mode 0, `88` or `176` cycles in Mode 2, `10 * bitCycles` in Mode 1, `11 * bitCycles` in Mode 3; if the baud timer is initially stopped when `SBUF` is written, the countdown is armed and paused until firmware starts the timer).
+1. **Cycle-timed TX & separate RX holding register:** Writing `SBUF` (`0x99`) streams the byte to `UARTConsole.Out` without clobbering the RX holding byte in `CPU.SFR[SFR_SBUF-0x80]`, then calls `txFrameCycles(cpu)` and `cpu.StartSerial0TX(cycles)` so `TI` (`SCON.1 = 1`) asserts after the programmed baud frame completes (`8` or `24` cycles in Mode 0, `88` or `176` cycles in Mode 2, `10 * bitCycles` in Mode 1, `11 * bitCycles` in Mode 3; `serial0TXSkipStep` ensures the countdown starts cleanly on the first cycle after the `SBUF`-writing instruction even when the baud timer is initially stopped or gated).
 2. **Level-triggered `TI` and `SCON` writes:** `SFR_SCON` writes store `val` verbatim without forcing `TI = 1`, and `CPU.pendingIRQMask()` / `CPU.tryDispatchPriorityLevel()` OR `SCON.0` (`RI`) and `SCON.1` (`TI`) directly into `VecSerial` (`0x0023`), matching hardware level-triggered semantics (and verified across managed/unmanaged/TP-Link polled TX `SCON = 0x50` + `SETB TI` init sequences such as `SWTG118AS-v2.0.bin@0x042e5`, `SWTG118AS-v1.0-unmanaged.bin@0x01ed1`, `rtlplayground_v0_1_alpha_5_8c_1s.bin@0x1f4f`, and `tplink.save.bin@0x1c0d5`).
 3. **RX buffering and echo cooldown (`rxCooldown`):** Whereas real DW8051 hardware drops an incoming frame if `RI == 1`, `PumpRX()` holds queued host bytes in `rxBuf` and pops the next byte into `SBUF` (setting `RI` `SCON.0 = 1`) only once firmware clears `RI == 0` (`CLR RI`, `0xC2 0x98`). When firmware clears `RI` (`1 -> 0`), `UARTConsole` imposes a `2,000`-step `rxCooldown` before latching the next queued host byte so echo `putchar` XON/XOFF checks (`JNB RI, ...`) do not prematurely swallow the next input character.
 
@@ -54,7 +54,7 @@ How `UARTConsole` models `Serial Port 0`:
 
 - Existing:
   - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestInterruptLatency` (persistent `RI` re-entry after `RETI + 1`), `TestSerialTXInterruptLevelTriggered`, `TestSerialTXGatedByBaudRateGenerator`, `TestSerialPort1AndES1Interrupt`
-  - [`pkg/soc/uart_test.go`](../../pkg/soc/uart_test.go): `TestUARTConsolePolledAndIRQDrivenTX`, `TestUARTConsoleTXTimingModes`, `TestUARTConsoleRXCooldownAndReset`, `TestUARTConsoleTXPreservedWhenTimerInitiallyStopped`
+  - [`pkg/soc/uart_test.go`](../../pkg/soc/uart_test.go): `TestUARTConsolePolledAndIRQDrivenTX`, `TestUARTConsoleTXTimingModes`, `TestUARTConsoleRXCooldownAndReset`, `TestUARTConsoleTXPreservedWhenTimerInitiallyStopped` (includes `Step()`-executed `MOV SBUF` subtests for stopped Timer 1/2, `GATE1`-gated Timer 1, and immediate pending `ET0` vector `LCALL` cycle accounting)
   - [`pkg/machine/machine_rtl837x_test.go`](../../pkg/machine/machine_rtl837x_test.go): non-`-short` boot tests `TestBootSWTG118ASV2` and `TestBootRTLPlayground`
 - Needed: None.
 

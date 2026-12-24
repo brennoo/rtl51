@@ -179,7 +179,8 @@ type CPU struct {
 	irqInhibit         bool   // one instruction runs after RETI or an IE/IP/EIE/EIP/EICON write before vectoring
 	clk12              uint32 // phase of the clk/12 timer prescaler, in instruction cycles (0..2)
 	serial0TXRemaining uint64 // instruction cycles remaining in Serial Port 0 TX shift register; 0 = idle
-	stepCycles         uint32 // cycle length of currently executing opcode in Step()
+	serial0TXSkipStep  bool   // armed when StartSerial0TX runs inside Step(); consumed once by advanceTimers
+	inStep             bool   // true while CPU.Step() is executing an opcode
 
 	// External pin state inputs (idle high when false for active-low int0_n/int1_n).
 	int0Low bool
@@ -201,7 +202,7 @@ func NewCPU(codeReader CodeBankReader) *CPU {
 func (c *CPU) Reset() {
 	c.PC = VecReset
 	c.irqActiveMask, c.irqInhibit, c.clk12 = 0, false, 0
-	c.serial0TXRemaining, c.stepCycles = 0, 0
+	c.serial0TXRemaining, c.serial0TXSkipStep, c.inStep = 0, false, false
 	c.int0Low, c.int1Low, c.pfiPin, c.halted = false, false, false, false
 	c.SFR = sfrSetMask
 	c.SFR[SFR_SP-0x80] = 0x07
@@ -248,19 +249,18 @@ func (c *CPU) SetRawSFR(addr, val byte) {
 // StartSerial0TX arms or cancels the Serial Port 0 transmit shift-register countdown in instruction cycles.
 // When the countdown expires during timer advancement, SCON.1 (TI) is asserted.
 func (c *CPU) StartSerial0TX(cycles uint64) {
-	if cycles == 0 {
-		c.serial0TXRemaining = 0
-		return
-	}
-	c.serial0TXRemaining = cycles + uint64(c.stepCycles)
+	c.serial0TXRemaining = cycles
+	c.serial0TXSkipStep = cycles > 0 && c.inStep
 }
 
-// SetINT0Pin drives the external int0_n pin level (high == deasserted) used for Timer 0 GATE0.
+// SetINT0Pin drives the external int0_n pin level (high == deasserted) used for Timer 0 GATE0
+// and level-sensitive EX0 (IE0) retention.
 func (c *CPU) SetINT0Pin(high bool) {
 	c.int0Low = !high
 }
 
-// SetINT1Pin drives the external int1_n pin level (high == deasserted) used for Timer 1 GATE1.
+// SetINT1Pin drives the external int1_n pin level (high == deasserted) used for Timer 1 GATE1
+// and level-sensitive EX1 (IE1) retention.
 func (c *CPU) SetINT1Pin(high bool) {
 	c.int1Low = !high
 }
@@ -728,18 +728,17 @@ func (c *CPU) stepTimersAndInterrupts(cycles uint32, preFlags, enMask uint16) {
 		}
 		return
 	}
+	if preFlags != 0 {
+		preFlags = c.pendingIRQMaskFor(preFlags)
+	}
 	trackEarly := cycles > 1 && (enMask&(irqBitTimer0|irqBitTimer1|irqBitSerial|irqBitTimer2)) != 0
 	earlyFlags := c.advanceTimers(cycles, trackEarly) & enMask
 	if c.pfiPin {
 		c.SFR[SFR_EICON-0x80] |= eiconPFI
 	}
 	candidates := preFlags | earlyFlags
-	if candidates == 0 {
-		return
-	}
-	detected := candidates & c.pendingIRQMaskFor(candidates)
-	if detected != 0 {
-		c.checkInterruptsMask(detected)
+	if candidates != 0 {
+		c.checkInterruptsMask(candidates)
 	}
 }
 
@@ -821,24 +820,28 @@ func (c *CPU) advanceTimers(cycles uint32, trackEarly bool) uint16 {
 		}
 	}
 	if c.serial0TXRemaining > 0 {
-		txClockRuns := true
-		sconMode := c.SFR[SFR_SCON-0x80] >> 6
-		if sconMode == 1 || sconMode == 3 {
-			if t2con&t2conTCLK != 0 { // TCLK = 1: Timer 2 baud generator
-				txClockRuns = t2Runs
-			} else { // TCLK = 0: Timer 1 baud generator
-				txClockRuns = t1Runs
-			}
-		}
-		if txClockRuns {
-			if uint64(cycles) >= c.serial0TXRemaining {
-				if trackEarly && uint64(cycles-1) >= c.serial0TXRemaining {
-					ovf |= irqBitSerial
+		if c.serial0TXSkipStep {
+			c.serial0TXSkipStep = false
+		} else {
+			txClockRuns := true
+			sconMode := c.SFR[SFR_SCON-0x80] >> 6
+			if sconMode == 1 || sconMode == 3 {
+				if t2con&t2conTCLK != 0 { // TCLK = 1: Timer 2 baud generator
+					txClockRuns = t2Runs
+				} else { // TCLK = 0: Timer 1 baud generator
+					txClockRuns = t1Runs
 				}
-				c.serial0TXRemaining = 0
-				c.SFR[SFR_SCON-0x80] |= sconTI
-			} else {
-				c.serial0TXRemaining -= uint64(cycles)
+			}
+			if txClockRuns {
+				if uint64(cycles) >= c.serial0TXRemaining {
+					if trackEarly && uint64(cycles-1) >= c.serial0TXRemaining {
+						ovf |= irqBitSerial
+					}
+					c.serial0TXRemaining = 0
+					c.SFR[SFR_SCON-0x80] |= sconTI
+				} else {
+					c.serial0TXRemaining -= uint64(cycles)
+				}
 			}
 		}
 	}
@@ -1043,8 +1046,10 @@ func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, detected uint16, highP
 	// Check interrupt sources in natural priority order:
 	// 1: EX0 (IE.0, TCON.1 IE0)
 	if (mask&(1<<0)) != 0 && (detected&irqBitExt0) != 0 && (tcon&(1<<1)) != 0 {
-		// Cleared for level-triggered INT0 too: its flag follows the pin, and no pin is modelled to hold it.
-		c.SFR[SFR_TCON-0x80] &^= (1 << 1)
+		// Auto-clear in edge-sensitive mode (IT0=1) or when no external pin holds int0_n low.
+		if (tcon&0x01) != 0 || !c.int0Low {
+			c.SFR[SFR_TCON-0x80] &^= (1 << 1)
+		}
 		c.dispatchISR(VecExt0, prioBit)
 		return true
 	}
@@ -1056,7 +1061,10 @@ func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, detected uint16, highP
 	}
 	// 3: EX1 (IE.2, TCON.3 IE1)
 	if (mask&(1<<2)) != 0 && (detected&irqBitExt1) != 0 && (tcon&(1<<3)) != 0 {
-		c.SFR[SFR_TCON-0x80] &^= (1 << 3)
+		// Auto-clear in edge-sensitive mode (IT1=1) or when no external pin holds int1_n low.
+		if (tcon&0x04) != 0 || !c.int1Low {
+			c.SFR[SFR_TCON-0x80] &^= (1 << 3)
+		}
 		c.dispatchISR(VecExt1, prioBit)
 		return true
 	}

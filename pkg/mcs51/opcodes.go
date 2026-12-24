@@ -76,7 +76,7 @@ func (c *CPU) Step() uint32 {
 		cyc = movxBaseCycles + uint32(c.SFR[SFR_CKCON-0x80]&ckconStretch)
 	}
 
-	c.stepCycles = cyc
+	c.inStep = true
 	switch op {
 	case 0x00: // NOP
 	case 0x01, 0x21, 0x41, 0x61, 0x81, 0xA1, 0xC1, 0xE1: // AJMP addr11
@@ -476,7 +476,7 @@ func (c *CPU) Step() uint32 {
 	case 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF: // MOV Rn, A
 		c.SetR(op&7, c.A())
 	}
-	c.stepCycles = 0
+	c.inStep = false
 
 	c.Cycles += uint64(cyc)
 	c.stepTimersAndInterrupts(cyc, preFlags, enMask)
