@@ -174,7 +174,7 @@ Standard `DW8051_core` addresses at most 64 KB of program memory (`0x0000`–`0x
 
 ### Implementation
 
-- Source: [`pkg/soc/banking.go`](../../pkg/soc/banking.go) (`SFR_XDATA_BANK`, `SFR_BANK_SP_L`, `SFR_BANK_SP_H`, `SFR_BANK_RET`, `MaxCodeBank = 0x55`, `DefaultBankStackTop = 0x8000`, `DefaultXDATABank = 0x01`, `CodeBanker.AttachCPU`, `CodeBanker.readBankedFlash`, `CodeBanker.buildBankWindows`, `CodeBanker.Reload`, `CodeBanker.Reset`, `CodeBanker.BankStackPtr`, `CodeBanker.ReadCode`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_PSBANK = 0x96`, `CPU.AddXDATAHooks`, `CPU.AddResetHook`, `CPU.ReadX`, `CPU.WriteX`, `CPU.SetCodeWindows`, `CPU.readCode`), [`pkg/firmware/container.go`](../../pkg/firmware/container.go) (`assembleFullFlash` `0x0080` handoff stub clearing `0x97`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`machine.New`, `Machine.softReset`)
+- Source: [`pkg/soc/banking.go`](../../pkg/soc/banking.go) (`SFR_XDATA_BANK`, `SFR_BANK_SP_L`, `SFR_BANK_SP_H`, `SFR_BANK_RET`, `MaxCodeBank = 0x55`, `XDATASRAMLimit = 0xC000`, `DefaultBankStackTop = 0x8000`, `DefaultXDATABank = 0x01`, `CodeBanker.AttachCPU`, `CodeBanker.readBankedFlash`, `CodeBanker.buildBankWindows`, `CodeBanker.Reload`, `CodeBanker.Reset`, `CodeBanker.BankStackPtr`, `CodeBanker.ReadCode`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_PSBANK = 0x96`, `CPU.AddXDATAHooks`, `CPU.AddResetHook`, `CPU.ReadX`, `CPU.WriteX`, `CPU.SetCodeWindows`, `CPU.readCode`), [`pkg/firmware/container.go`](../../pkg/firmware/container.go) (`assembleFullFlash` `0x0080` handoff stub clearing `0x97`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`machine.New`, `Machine.softReset`)
 
 ### Tests
 
@@ -194,4 +194,4 @@ Standard `DW8051_core` addresses at most 64 KB of program memory (`0x0000`–`0x
 ### Caveats
 
 - Pre-bootloader cold-reset value of `0xBA:0xB9` is **Inferred** as `0x8000` (unprobed before the 4 KB stock bootloader); exact upper bank clamp of `SFR_XDATA_BANK` (`0x97`) beyond bank `0x04` (with `0x80`/`0xFF` confirmed -> Bank 1) is **Inferred** as `0x55` matching `PSBANK`. Whether a chip soft reset (`RegReset` `0x0024`) on physical silicon resets `0x97` and `0xBA:0xB9` is **Uncertain** (unprobed across soft reset; emulator resets them to `0x01` and `0x8000`).
-- `CPU.XDATA` is 64 KB in the emulator, whereas physical RTL8372 SRAM is 48 KB (`0x0000`–`0xBFFF`); pushing `SFR_BANK_RET` with `0xBA:0xB9` pointing into unmapped `0xC000`–`0xFFFF` on silicon stores only in the 1-byte `TOS` latch and prefetches `0x00` on pop.
+- `CPU.XDATA` remains 64 KB for general `MOVX` accesses, whereas physical RTL8372 SRAM is 48 KB (`0x0000`–`0xBFFF`); `CodeBanker` enforces `XDATASRAMLimit` (`0xC000`) on `SFR_BANK_RET` (`0xBB`) backing accesses so pointers in `0xC000`–`0xFFFF` store only in the 1-byte `TOS` latch and prefetch `0x00` on pop (matching silicon `BA0_PP: A2 00`).

@@ -162,8 +162,8 @@ func TestCodeBankerLIFOStack(t *testing.T) {
 		t.Fatalf("OVP pop 2 = (0x%02X, 0x%04X), want (0x88, 0x2004)", got, banker.BankStackPtr())
 	}
 
-	// Full 16-bit borrow/carry across page boundary (0x2000 -> 0x1FFF -> 0x2000) and wrap (0x0000 -> 0xFFFF -> 0x0000).
-	for _, start := range []uint16{0x2000, 0x0000} {
+	// Full 16-bit borrow/carry across mapped page boundary (0x2000 -> 0x1FFF -> 0x2000) and top of SRAM (0xC000 -> 0xBFFF -> 0xC000).
+	for _, start := range []uint16{0x2000, XDATASRAMLimit} {
 		cpu.WriteDirect(SFR_BANK_SP_L, byte(start))
 		cpu.WriteDirect(SFR_BANK_SP_H, byte(start>>8))
 		cpu.WriteDirect(SFR_BANK_RET, 0xF1)
@@ -177,6 +177,35 @@ func TestCodeBankerLIFOStack(t *testing.T) {
 			t.Fatalf("pop back to 0x%04X: got (0x%02X, 0x%04X), want (0xF1, 0x%04X)",
 				start, got, banker.BankStackPtr(), start)
 		}
+	}
+
+	// Unmapped 0xC000..0xFFFF (matching RTL8372 silicon BA0_PP: A2 00):
+	// push stores only in TOS latch without mutating XDATA, pop returns TOS then prefetches 0x00.
+	cpu.XDATA[XDATASRAMLimit] = 0x5A
+	cpu.WriteDirect(SFR_BANK_SP_L, byte((XDATASRAMLimit+1)&0xFF))
+	cpu.WriteDirect(SFR_BANK_SP_H, byte((XDATASRAMLimit+1)>>8))
+	cpu.WriteDirect(SFR_BANK_RET, 0xC3)
+	if cpu.XDATA[XDATASRAMLimit] != 0x5A {
+		t.Fatalf("push to 0x%04X mutated unmapped XDATA: got 0x%02X, want 0x5A", XDATASRAMLimit, cpu.XDATA[XDATASRAMLimit])
+	}
+	if got := cpu.ReadDirect(SFR_BANK_RET); got != 0xC3 || banker.BankStackPtr() != XDATASRAMLimit+1 {
+		t.Fatalf("unmapped 0xC000 pop = (0x%02X, 0x%04X), want (0xC3, 0x%04X)", got, banker.BankStackPtr(), XDATASRAMLimit+1)
+	}
+	cpu.XDATA[0xFFFF] = 0x77
+	cpu.XDATA[0xFFFE] = 0x88
+	cpu.WriteDirect(SFR_BANK_SP_L, 0x00)
+	cpu.WriteDirect(SFR_BANK_SP_H, 0x00)
+	cpu.WriteDirect(SFR_BANK_RET, 0xA1)
+	cpu.WriteDirect(SFR_BANK_RET, 0xA2)
+	if banker.BankStackPtr() != 0xFFFE || cpu.XDATA[0xFFFF] != 0x77 || cpu.XDATA[0xFFFE] != 0x88 {
+		t.Fatalf("wrap push mutated unmapped XDATA: ptr=0x%04X [FFFF]=0x%02X [FFFE]=0x%02X",
+			banker.BankStackPtr(), cpu.XDATA[0xFFFF], cpu.XDATA[0xFFFE])
+	}
+	if got := cpu.ReadDirect(SFR_BANK_RET); got != 0xA2 || banker.BankStackPtr() != 0xFFFF {
+		t.Fatalf("BA0_PP pop 1 = (0x%02X, 0x%04X), want (0xA2, 0xFFFF)", got, banker.BankStackPtr())
+	}
+	if got := cpu.ReadDirect(SFR_BANK_RET); got != 0x00 || banker.BankStackPtr() != 0x0000 {
+		t.Fatalf("BA0_PP pop 2 = (0x%02X, 0x%04X), want (0x00, 0x0000)", got, banker.BankStackPtr())
 	}
 
 	// Deep push (> 512 entries) succeeds without an artificial slice cap.
@@ -528,5 +557,61 @@ func TestCodeBankerMOVCWrapAndWindowsParity(t *testing.T) {
 			t.Fatalf("2M PSBANK=0x2B pc=0x%04X: win=0x%02X slow=0x%02X want=0x%02X",
 				tc.pc, c2MWin.A(), c2MSlow.A(), tc.want)
 		}
+	}
+}
+
+func TestCodeBankerAttachCPUIdempotentAndCPUScoped(t *testing.T) {
+	raw := bytes.Repeat([]byte{0xFF}, 0x20000)
+	raw[0], raw[1] = 0x00, 0x40
+	raw[0x004000] = 0xB1
+
+	banker := NewCodeBanker(NewFlashController(FlashMedia{Data: raw}))
+	cpu1 := mcs51.NewCPU(banker.ReadCode)
+	cpu2 := mcs51.NewCPU(banker.ReadCode)
+
+	// Attach -> detach (nil) -> re-attach must not duplicate XDATA or reset hooks.
+	banker.AttachCPU(cpu1)
+	banker.AttachCPU(nil)
+	banker.AttachCPU(cpu1)
+	if got := len(banker.hookedCPUs); got != 1 {
+		t.Fatalf("len(hookedCPUs) after re-attach via nil = %d, want 1", got)
+	}
+	if got := cpu1.ReadX(0x4000); got != 0xB1 {
+		t.Fatalf("cpu1 ReadX(0x4000) = 0x%02X, want 0xB1", got)
+	}
+
+	// Switching banker.cpu to cpu2 must not break cpu1's SFR_BANK_RET hooks or reset hook.
+	banker.AttachCPU(cpu2)
+	if got := len(banker.hookedCPUs); got != 2 {
+		t.Fatalf("len(hookedCPUs) after attaching cpu2 = %d, want 2", got)
+	}
+	cpu1.WriteDirect(SFR_BANK_SP_L, 0x00)
+	cpu1.WriteDirect(SFR_BANK_SP_H, 0x20)
+	cpu2.WriteDirect(SFR_BANK_SP_L, 0x00)
+	cpu2.WriteDirect(SFR_BANK_SP_H, 0x30)
+	cpu2.WriteDirect(SFR_XDATA_BANK, 0x00)
+
+	cpu1.WriteDirect(SFR_BANK_RET, 0x44)
+	if got := bankStackPtr(cpu1); got != 0x1FFF {
+		t.Fatalf("cpu1 ptr after push = 0x%04X, want 0x1FFF", got)
+	}
+	if cpu1.XDATA[0x1FFF] != 0x44 {
+		t.Fatalf("cpu1 XDATA[0x1FFF] = 0x%02X, want 0x44", cpu1.XDATA[0x1FFF])
+	}
+	if got := bankStackPtr(cpu2); got != 0x3000 {
+		t.Fatalf("cpu2 ptr mutated by cpu1 push: got 0x%04X, want 0x3000", got)
+	}
+	if got := cpu1.ReadDirect(SFR_BANK_RET); got != 0x44 || bankStackPtr(cpu1) != 0x2000 {
+		t.Fatalf("cpu1 pop = (0x%02X, 0x%04X), want (0x44, 0x2000)", got, bankStackPtr(cpu1))
+	}
+
+	// Resetting cpu1 restores cpu1's banker SFRs without touching cpu2.
+	cpu1.WriteDirect(SFR_XDATA_BANK, 0x00)
+	cpu1.Reset()
+	if cpu1.RawSFR(SFR_XDATA_BANK) != DefaultXDATABank || bankStackPtr(cpu1) != DefaultBankStackTop {
+		t.Fatalf("cpu1 after Reset: x97=0x%02X ptr=0x%04X", cpu1.RawSFR(SFR_XDATA_BANK), bankStackPtr(cpu1))
+	}
+	if cpu2.RawSFR(SFR_XDATA_BANK) != 0x00 || bankStackPtr(cpu2) != 0x3000 {
+		t.Fatalf("cpu2 mutated by cpu1.Reset: x97=0x%02X ptr=0x%04X", cpu2.RawSFR(SFR_XDATA_BANK), bankStackPtr(cpu2))
 	}
 }

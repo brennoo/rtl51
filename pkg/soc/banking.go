@@ -2,6 +2,7 @@ package soc
 
 import (
 	"math/bits"
+	"slices"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
@@ -23,6 +24,7 @@ const (
 //     independently of PSBANK; writes while 0x97 != 0 are dropped.
 const (
 	MaxCodeBank         = 0x55
+	XDATASRAMLimit      = uint16(0xC000) // 48 KB physical SRAM ceiling on RTL8372 (0x0000..0xBFFF); 0xC000..0xFFFF unmapped
 	DefaultBankStackTop = uint16(0x8000) // Inferred cold-reset pointer matching managed STARTUP.A51 (0xB9=0x00, 0xBA=0x80)
 	DefaultXDATABank    = byte(0x01)     // Cold-reset default confirmed on RTL837x silicon (maps flash Bank 1 into XDATA 0x4000..0xBFFF)
 )
@@ -34,6 +36,7 @@ type CodeBanker struct {
 	CommonCode    [0x4000]byte
 	flash         *FlashController
 	cpu           *mcs51.CPU
+	hookedCPUs    []*mcs51.CPU
 	flashAddrMask int // enclosing power-of-two SPI NOR address mask (chipSize - 1), cached at init
 }
 
@@ -83,45 +86,58 @@ func (b *CodeBanker) buildBankWindows() [256]*[0xC000]byte {
 	return windows
 }
 
-func (b *CodeBanker) resetCPUState() {
-	if b.cpu == nil {
+func bankStackPtr(c *mcs51.CPU) uint16 {
+	if c == nil {
+		return 0
+	}
+	return uint16(c.RawSFR(SFR_BANK_SP_H))<<8 | uint16(c.RawSFR(SFR_BANK_SP_L))
+}
+
+func resetBankerSFRs(c *mcs51.CPU) {
+	if c == nil {
 		return
 	}
-	b.cpu.SetRawSFR(SFR_BANK_SP_L, byte(DefaultBankStackTop&0xFF))
-	b.cpu.SetRawSFR(SFR_BANK_SP_H, byte(DefaultBankStackTop>>8))
-	b.cpu.SetRawSFR(SFR_BANK_RET, 0)
-	b.cpu.SetRawSFR(SFR_XDATA_BANK, DefaultXDATABank)
+	c.SetRawSFR(SFR_BANK_SP_L, byte(DefaultBankStackTop&0xFF))
+	c.SetRawSFR(SFR_BANK_SP_H, byte(DefaultBankStackTop>>8))
+	c.SetRawSFR(SFR_BANK_RET, 0)
+	c.SetRawSFR(SFR_XDATA_BANK, DefaultXDATABank)
 }
 
 // AttachCPU stores cpu, installs direct code windows, hooks SFR_BANK_RET (0xBB) as an
-// XDATA[0xBA:0xB9]-backed LIFO stack with a 1-byte TOS latch, and hooks XDATA 0x4000..0xBFFF
-// for read-only flash mapping via SFR_XDATA_BANK (0x97).
+// XDATA[0xBA:0xB9]-backed LIFO stack with a 1-byte TOS latch (clamped to XDATASRAMLimit),
+// and hooks XDATA 0x4000..0xBFFF for read-only flash mapping via SFR_XDATA_BANK (0x97).
 // SFR_BANK_SP_L (0xB9) and SFR_BANK_SP_H (0xBA) remain plain R/W backing bytes in CPU.SFR:
 // writing them directly updates the pointer without refreshing SFR_BANK_RET's TOS latch.
 func (b *CodeBanker) AttachCPU(cpu *mcs51.CPU) {
-	sameCPU := b.cpu == cpu
 	b.cpu = cpu
 	if cpu == nil {
 		return
 	}
 	windows := b.buildBankWindows()
 	cpu.SetCodeWindows(&b.CommonCode, &windows)
-	b.resetCPUState()
+	resetBankerSFRs(cpu)
 	cpu.SetSFRHooks(SFR_BANK_RET, func(c *mcs51.CPU, addr byte) byte {
 		val := c.RawSFR(SFR_BANK_RET)
-		ptr := b.BankStackPtr() + 1
+		ptr := bankStackPtr(c) + 1
 		c.SetRawSFR(SFR_BANK_SP_L, byte(ptr))
 		c.SetRawSFR(SFR_BANK_SP_H, byte(ptr>>8))
-		c.SetRawSFR(SFR_BANK_RET, c.XDATA[ptr])
+		var next byte
+		if ptr < XDATASRAMLimit {
+			next = c.XDATA[ptr]
+		}
+		c.SetRawSFR(SFR_BANK_RET, next)
 		return val
 	}, func(c *mcs51.CPU, addr, val byte) {
-		ptr := b.BankStackPtr() - 1
+		ptr := bankStackPtr(c) - 1
 		c.SetRawSFR(SFR_BANK_SP_L, byte(ptr))
 		c.SetRawSFR(SFR_BANK_SP_H, byte(ptr>>8))
-		c.XDATA[ptr] = val // bypasses 0x97 flash-to-XDATA mapping (confirmed on silicon)
+		if ptr < XDATASRAMLimit {
+			c.XDATA[ptr] = val // bypasses 0x97 flash-to-XDATA mapping (confirmed on silicon)
+		}
 		c.SetRawSFR(SFR_BANK_RET, val)
 	})
-	if !sameCPU {
+	if !slices.Contains(b.hookedCPUs, cpu) {
+		b.hookedCPUs = append(b.hookedCPUs, cpu)
 		cpu.AddXDATAHooks(func(c *mcs51.CPU, addr uint16) (byte, bool) {
 			if addr >= 0x4000 && addr <= 0xBFFF {
 				if bank := c.RawSFR(SFR_XDATA_BANK); bank != 0 {
@@ -132,7 +148,7 @@ func (b *CodeBanker) AttachCPU(cpu *mcs51.CPU) {
 		}, func(c *mcs51.CPU, addr uint16, _ byte) bool {
 			return addr >= 0x4000 && addr <= 0xBFFF && c.RawSFR(SFR_XDATA_BANK) != 0
 		})
-		cpu.AddResetHook(func(_ *mcs51.CPU) { b.resetCPUState() })
+		cpu.AddResetHook(resetBankerSFRs)
 	}
 }
 
@@ -146,15 +162,12 @@ func (b *CodeBanker) Reload() {
 // Reset reloads CommonCode from flash and restores SFR_BANK_SP_L/H, SFR_BANK_RET, and SFR_XDATA_BANK defaults.
 func (b *CodeBanker) Reset() {
 	b.Reload()
-	b.resetCPUState()
+	resetBankerSFRs(b.cpu)
 }
 
 // BankStackPtr returns the current 16-bit XDATA stack pointer in SFR_BANK_SP_H:SFR_BANK_SP_L (0xBA:0xB9).
 func (b *CodeBanker) BankStackPtr() uint16 {
-	if b.cpu == nil {
-		return 0
-	}
-	return uint16(b.cpu.RawSFR(SFR_BANK_SP_H))<<8 | uint16(b.cpu.RawSFR(SFR_BANK_SP_L))
+	return bankStackPtr(b.cpu)
 }
 
 // ReadCode translates a 16-bit DW8051 PC into a code byte using CommonCode (< 0x4000) or banked flash.
