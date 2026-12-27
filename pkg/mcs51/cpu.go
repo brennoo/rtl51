@@ -152,6 +152,17 @@ type SFRReadHook func(cpu *CPU, addr byte) byte
 // SFRWriteHook is invoked when the CPU writes an SFR in 0x80..0xFF.
 type SFRWriteHook func(cpu *CPU, addr byte, val byte)
 
+// XDATAReadHook optionally intercepts MOVX reads from 16-bit XDATA.
+// Returning handled=false falls through to CPU.XDATA[addr].
+type XDATAReadHook func(cpu *CPU, addr uint16) (val byte, handled bool)
+
+// XDATAWriteHook optionally intercepts MOVX writes to 16-bit XDATA.
+// Returning handled=true suppresses the write to CPU.XDATA[addr].
+type XDATAWriteHook func(cpu *CPU, addr uint16, val byte) (handled bool)
+
+// ResetHook is invoked at the end of CPU.Reset after standard SFRs are restored.
+type ResetHook func(cpu *CPU)
+
 // CodeBankReader translates a 16-bit PC into a code byte.
 type CodeBankReader func(pc uint16) byte
 
@@ -169,10 +180,13 @@ type CPU struct {
 	// OnUnsupported is invoked when firmware writes to enable an unmodeled DW8051 core feature.
 	OnUnsupported func(key, detail string)
 
-	sfrReadHooks  [128]SFRReadHook
-	sfrWriteHooks [128]SFRWriteHook
-	commonCode    *[0x4000]byte
-	bankWindows   [256]*[0xC000]byte
+	sfrReadHooks    [128]SFRReadHook
+	sfrWriteHooks   [128]SFRWriteHook
+	xdataReadHooks  []XDATAReadHook
+	xdataWriteHooks []XDATAWriteHook
+	resetHooks      []ResetHook
+	commonCode      *[0x4000]byte
+	bankWindows     [256]*[0xC000]byte
 
 	// Interrupt service priority tracking (bit 0 = low, bit 1 = high, bit 2 = highest/PFI)
 	irqActiveMask      byte
@@ -211,6 +225,9 @@ func (c *CPU) Reset() {
 	c.SFR[SFR_P3-0x80] = 0xFF
 	c.SFR[SFR_PSBANK-0x80] = 0x01
 	c.SFR[SFR_CKCON-0x80] = ckconReset
+	for _, fn := range c.resetHooks {
+		fn(c)
+	}
 }
 
 // SetSFRHooks registers optional read and write callbacks for a specific SFR (0x80..0xFF).
@@ -221,6 +238,24 @@ func (c *CPU) SetSFRHooks(addr byte, onRead SFRReadHook, onWrite SFRWriteHook) {
 	idx := addr - 0x80
 	c.sfrReadHooks[idx] = onRead
 	c.sfrWriteHooks[idx] = onWrite
+}
+
+// AddXDATAHooks appends optional read and write callbacks for 16-bit MOVX accesses.
+// Hooks are consulted in registration order so later peripherals cannot overwrite earlier ones.
+func (c *CPU) AddXDATAHooks(onRead XDATAReadHook, onWrite XDATAWriteHook) {
+	if onRead != nil {
+		c.xdataReadHooks = append(c.xdataReadHooks, onRead)
+	}
+	if onWrite != nil {
+		c.xdataWriteHooks = append(c.xdataWriteHooks, onWrite)
+	}
+}
+
+// AddResetHook appends a callback invoked at the end of Reset after standard SFRs are restored.
+func (c *CPU) AddResetHook(fn ResetHook) {
+	if fn != nil {
+		c.resetHooks = append(c.resetHooks, fn)
+	}
 }
 
 // SetCodeWindows installs optional direct memory windows for CommonCode (0x0000..0x3FFF)
@@ -460,11 +495,21 @@ func (c *CPU) WriteIndirect(addr, val byte) {
 
 // ReadX reads from 16-bit XDATA memory.
 func (c *CPU) ReadX(addr uint16) byte {
+	for _, fn := range c.xdataReadHooks {
+		if v, ok := fn(c, addr); ok {
+			return v
+		}
+	}
 	return c.XDATA[addr]
 }
 
 // WriteX writes to 16-bit XDATA memory.
 func (c *CPU) WriteX(addr uint16, val byte) {
+	for _, fn := range c.xdataWriteHooks {
+		if fn(c, addr, val) {
+			return
+		}
+	}
 	c.XDATA[addr] = val
 }
 

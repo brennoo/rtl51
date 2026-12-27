@@ -80,38 +80,225 @@ func TestCodeBankerPSBANKBounds(t *testing.T) {
 }
 
 func TestCodeBankerLIFOStack(t *testing.T) {
-	banker := NewCodeBanker(nil)
+	raw := bytes.Repeat([]byte{0xAA}, 0x20000)
+	raw[0], raw[1] = 0x00, 0x40
+	fc := NewFlashController(FlashMedia{Data: raw})
+	banker := NewCodeBanker(fc)
 	cpu := mcs51.NewCPU(banker.ReadCode)
 	banker.AttachCPU(cpu)
 
-	cpu.WriteDirect(SFR_BANK_RET, 0x02)
-	cpu.WriteDirect(SFR_BANK_RET, 0x03)
-	cpu.WriteDirect(SFR_BANK_RET, 0x05)
-	if got := banker.StackDepth(); got != 3 {
-		t.Fatalf("StackDepth = %d, want 3", got)
+	// Cold-reset defaults: 0xBA:0xB9 = 0x8000, 0xBB = 0x00, 0x97 = 0x01.
+	if got := banker.BankStackPtr(); got != DefaultBankStackTop {
+		t.Fatalf("initial BankStackPtr = 0x%04X, want 0x%04X", got, DefaultBankStackTop)
 	}
-	if got := cpu.ReadDirect(SFR_BANK_RET); got != 0x05 {
-		t.Fatalf("pop 1 = 0x%02X, want 0x05", got)
-	}
-	if got := cpu.ReadDirect(SFR_BANK_RET); got != 0x03 {
-		t.Fatalf("pop 2 = 0x%02X, want 0x03", got)
-	}
-	if got := cpu.ReadDirect(SFR_BANK_RET); got != 0x02 {
-		t.Fatalf("pop 3 = 0x%02X, want 0x02", got)
-	}
-	if got := cpu.ReadDirect(SFR_BANK_RET); got != 0x02 {
-		t.Fatalf("empty stack fallback = 0x%02X, want 0x02", got)
+	if got := cpu.RawSFR(SFR_XDATA_BANK); got != DefaultXDATABank {
+		t.Fatalf("initial SFR_XDATA_BANK = 0x%02X, want 0x%02X", got, DefaultXDATABank)
 	}
 
-	for i := range MaxBankStackDepth + 16 {
+	// Push 3 entries while SFR_XDATA_BANK=1: pointer decrements 0x8000 -> 0x7FFF -> 0x7FFE -> 0x7FFD
+	// and writes hit physical XDATA SRAM directly (bypassing 0x97 flash mapping).
+	cpu.WriteDirect(SFR_BANK_RET, 0x11)
+	cpu.WriteDirect(SFR_BANK_RET, 0x22)
+	cpu.WriteDirect(SFR_BANK_RET, 0x33)
+	if got := banker.BankStackPtr(); got != 0x7FFD {
+		t.Fatalf("BankStackPtr after 3 pushes = 0x%04X, want 0x7FFD", got)
+	}
+	if cpu.XDATA[0x7FFF] != 0x11 || cpu.XDATA[0x7FFE] != 0x22 || cpu.XDATA[0x7FFD] != 0x33 {
+		t.Fatalf("XDATA[0x7FFD..0x7FFF] = %02X %02X %02X, want 33 22 11",
+			cpu.XDATA[0x7FFD], cpu.XDATA[0x7FFE], cpu.XDATA[0x7FFF])
+	}
+	// Pop 3 entries back to 0x8000.
+	if got := cpu.ReadDirect(SFR_BANK_RET); got != 0x33 {
+		t.Fatalf("pop 1 = 0x%02X, want 0x33", got)
+	}
+	if got := cpu.ReadDirect(SFR_BANK_RET); got != 0x22 {
+		t.Fatalf("pop 2 = 0x%02X, want 0x22", got)
+	}
+	if got := cpu.ReadDirect(SFR_BANK_RET); got != 0x11 {
+		t.Fatalf("pop 3 = 0x%02X, want 0x11", got)
+	}
+	if got := banker.BankStackPtr(); got != DefaultBankStackTop {
+		t.Fatalf("BankStackPtr after 3 pops = 0x%04X, want 0x%04X", got, DefaultBankStackTop)
+	}
+
+	// Switch 0x97=0 to verify normal XDATA interactions with TOS latch.
+	cpu.WriteDirect(SFR_XDATA_BANK, 0x00)
+	for i := range 8 {
+		cpu.WriteX(0x2000+uint16(i), byte(0x10+i))
+	}
+	// Push sentinel 0xEE at 0x2100, then move pointer to 0x2004 without pushing.
+	cpu.WriteDirect(SFR_BANK_SP_L, 0x00)
+	cpu.WriteDirect(SFR_BANK_SP_H, 0x21)
+	cpu.WriteDirect(SFR_BANK_RET, 0xEE)
+	cpu.WriteDirect(SFR_BANK_SP_L, 0x04)
+	cpu.WriteDirect(SFR_BANK_SP_H, 0x20)
+	// Silicon RD4: EE(2005) 15(2006) 16(2007) 17(2008).
+	for _, want := range []struct {
+		val byte
+		ptr uint16
+	}{
+		{0xEE, 0x2005},
+		{0x15, 0x2006},
+		{0x16, 0x2007},
+		{0x17, 0x2008},
+	} {
+		if got := cpu.ReadDirect(SFR_BANK_RET); got != want.val || banker.BankStackPtr() != want.ptr {
+			t.Fatalf("RD4 pop = (0x%02X, 0x%04X), want (0x%02X, 0x%04X)",
+				got, banker.BankStackPtr(), want.val, want.ptr)
+		}
+	}
+
+	// Silicon OVP: overwriting XDATA at ptr does not affect cached TOS, but next pop sees the overwrite.
+	cpu.WriteDirect(SFR_BANK_SP_L, 0x04)
+	cpu.WriteDirect(SFR_BANK_SP_H, 0x20)
+	cpu.WriteDirect(SFR_BANK_RET, 0xE1)
+	cpu.WriteDirect(SFR_BANK_RET, 0xE2)
+	cpu.WriteX(0x2002, 0x99)
+	cpu.WriteX(0x2003, 0x88)
+	if got := cpu.ReadDirect(SFR_BANK_RET); got != 0xE2 || banker.BankStackPtr() != 0x2003 {
+		t.Fatalf("OVP pop 1 = (0x%02X, 0x%04X), want (0xE2, 0x2003)", got, banker.BankStackPtr())
+	}
+	if got := cpu.ReadDirect(SFR_BANK_RET); got != 0x88 || banker.BankStackPtr() != 0x2004 {
+		t.Fatalf("OVP pop 2 = (0x%02X, 0x%04X), want (0x88, 0x2004)", got, banker.BankStackPtr())
+	}
+
+	// Full 16-bit borrow/carry across page boundary (0x2000 -> 0x1FFF -> 0x2000) and wrap (0x0000 -> 0xFFFF -> 0x0000).
+	for _, start := range []uint16{0x2000, 0x0000} {
+		cpu.WriteDirect(SFR_BANK_SP_L, byte(start))
+		cpu.WriteDirect(SFR_BANK_SP_H, byte(start>>8))
+		cpu.WriteDirect(SFR_BANK_RET, 0xF1)
+		if got := banker.BankStackPtr(); got != start-1 {
+			t.Fatalf("push from 0x%04X: ptr = 0x%04X, want 0x%04X", start, got, start-1)
+		}
+		if got := cpu.XDATA[start-1]; got != 0xF1 {
+			t.Fatalf("push from 0x%04X: XDATA[0x%04X] = 0x%02X, want 0xF1", start, start-1, got)
+		}
+		if got := cpu.ReadDirect(SFR_BANK_RET); got != 0xF1 || banker.BankStackPtr() != start {
+			t.Fatalf("pop back to 0x%04X: got (0x%02X, 0x%04X), want (0xF1, 0x%04X)",
+				start, got, banker.BankStackPtr(), start)
+		}
+	}
+
+	// Deep push (> 512 entries) succeeds without an artificial slice cap.
+	cpu.WriteDirect(SFR_BANK_SP_L, 0x00)
+	cpu.WriteDirect(SFR_BANK_SP_H, 0x80)
+	const depth = 600
+	for i := range depth {
 		cpu.WriteDirect(SFR_BANK_RET, byte(i+1))
 	}
-	if got := banker.StackDepth(); got != MaxBankStackDepth {
-		t.Fatalf("StackDepth capped = %d, want %d", got, MaxBankStackDepth)
+	if got := banker.BankStackPtr(); got != 0x8000-depth {
+		t.Fatalf("BankStackPtr after %d pushes = 0x%04X, want 0x%04X", depth, got, 0x8000-depth)
 	}
+	for i := depth - 1; i >= 0; i-- {
+		if got := cpu.ReadDirect(SFR_BANK_RET); got != byte(i+1) {
+			t.Fatalf("deep pop %d = 0x%02X, want 0x%02X", i, got, byte(i+1))
+		}
+	}
+
 	banker.Reset()
-	if got := banker.StackDepth(); got != 0 {
-		t.Fatalf("StackDepth after Reset = %d, want 0", got)
+	if banker.BankStackPtr() != DefaultBankStackTop || cpu.RawSFR(SFR_BANK_RET) != 0 || cpu.RawSFR(SFR_XDATA_BANK) != DefaultXDATABank {
+		t.Fatalf("after Reset: ptr=0x%04X bb=0x%02X x97=0x%02X",
+			banker.BankStackPtr(), cpu.RawSFR(SFR_BANK_RET), cpu.RawSFR(SFR_XDATA_BANK))
+	}
+
+	// Direct cpu.Reset() (e.g., standalone ASIC fallback without Machine.softReset) also restores defaults.
+	cpu.WriteDirect(SFR_XDATA_BANK, 0x00)
+	cpu.WriteDirect(SFR_BANK_SP_L, 0x34)
+	cpu.WriteDirect(SFR_BANK_SP_H, 0x12)
+	cpu.WriteDirect(SFR_BANK_RET, 0x7E)
+	cpu.Reset()
+	if banker.BankStackPtr() != DefaultBankStackTop || cpu.RawSFR(SFR_BANK_RET) != 0 || cpu.RawSFR(SFR_XDATA_BANK) != DefaultXDATABank {
+		t.Fatalf("after cpu.Reset: ptr=0x%04X bb=0x%02X x97=0x%02X",
+			banker.BankStackPtr(), cpu.RawSFR(SFR_BANK_RET), cpu.RawSFR(SFR_XDATA_BANK))
+	}
+}
+
+func TestCodeBankerXDATABankMapping(t *testing.T) {
+	raw := bytes.Repeat([]byte{0xFF}, 0x40000)
+	raw[0], raw[1] = 0x00, 0x40
+	// Populate distinct markers at offset +0x0000 (XDATA 0x4000) and +0x7FFF (XDATA 0xBFFF) for banks 1..4.
+	for bank := 1; bank <= 4; bank++ {
+		base := 0x004000 + (bank-1)*0xC000
+		raw[base+0x0000] = byte(0x10 + bank)
+		raw[base+0x4000] = byte(0x20 + bank)
+		raw[base+0x7FFF] = byte(0x30 + bank)
+	}
+
+	fc := NewFlashController(FlashMedia{Data: raw})
+	banker := NewCodeBanker(fc)
+	cpu := mcs51.NewCPU(banker.ReadCode)
+	banker.AttachCPU(cpu)
+
+	// Cold reset defaults SFR_XDATA_BANK (0x97) to 1.
+	if got := cpu.RawSFR(SFR_XDATA_BANK); got != 1 {
+		t.Fatalf("cold SFR_XDATA_BANK = 0x%02X, want 0x01", got)
+	}
+	// Seed SRAM with 0x97=0.
+	cpu.WriteDirect(SFR_XDATA_BANK, 0x00)
+	cpu.WriteX(0x3FFF, 0xA3)
+	cpu.WriteX(0x4000, 0xA4)
+	cpu.WriteX(0x8000, 0xA8)
+	cpu.WriteX(0xBFFF, 0xAB)
+	cpu.WriteX(0xC000, 0xAC)
+
+	// 0x97=0 reads back SRAM.
+	if cpu.ReadX(0x3FFF) != 0xA3 || cpu.ReadX(0x4000) != 0xA4 || cpu.ReadX(0x8000) != 0xA8 ||
+		cpu.ReadX(0xBFFF) != 0xAB || cpu.ReadX(0xC000) != 0xAC {
+		t.Fatal("SFR_XDATA_BANK=0 did not expose SRAM")
+	}
+
+	// Banks 1..4 map independently of PSBANK (0x96); 0x56, 0x80, 0xFF clamp to Bank 1.
+	for _, tc := range []struct {
+		sel    byte
+		psbank byte
+		want4  byte
+		want8  byte
+		wantB  byte
+	}{
+		{0x01, 0x03, 0x11, 0x21, 0x31},
+		{0x02, 0x01, 0x12, 0x22, 0x32},
+		{0x03, 0x02, 0x13, 0x23, 0x33},
+		{0x04, 0x01, 0x14, 0x24, 0x34},
+		{0x56, 0x03, 0x11, 0x21, 0x31},
+		{0x80, 0x03, 0x11, 0x21, 0x31},
+		{0xFF, 0x03, 0x11, 0x21, 0x31},
+	} {
+		cpu.WriteDirect(SFR_XDATA_BANK, tc.sel)
+		cpu.SetRawSFR(mcs51.SFR_PSBANK, tc.psbank)
+		if cpu.ReadX(0x3FFF) != 0xA3 || cpu.ReadX(0xC000) != 0xAC {
+			t.Fatalf("0x97=0x%02X leaked outside 0x4000..0xBFFF", tc.sel)
+		}
+		if g4, g8, gB := cpu.ReadX(0x4000), cpu.ReadX(0x8000), cpu.ReadX(0xBFFF); g4 != tc.want4 || g8 != tc.want8 || gB != tc.wantB {
+			t.Fatalf("0x97=0x%02X PSBANK=0x%02X: got (%02X,%02X,%02X), want (%02X,%02X,%02X)",
+				tc.sel, tc.psbank, g4, g8, gB, tc.want4, tc.want8, tc.wantB)
+		}
+	}
+
+	// MOVX writes to 0x4000..0xBFFF while 0x97!=0 are dropped (underlying SRAM unchanged).
+	cpu.WriteDirect(SFR_XDATA_BANK, 0x01)
+	cpu.WriteX(0x4000, 0x55)
+	cpu.WriteX(0x3FFF, 0x66)
+	cpu.WriteX(0xC000, 0x77)
+	cpu.WriteDirect(SFR_XDATA_BANK, 0x00)
+	if cpu.ReadX(0x4000) != 0xA4 || cpu.ReadX(0x3FFF) != 0x66 || cpu.ReadX(0xC000) != 0x77 {
+		t.Fatalf("write gating failed: 3FFF=%02X 4000=%02X C000=%02X",
+			cpu.ReadX(0x3FFF), cpu.ReadX(0x4000), cpu.ReadX(0xC000))
+	}
+
+	// MOVX @Ri via MPAGE also observes 0x97 mapping.
+	copy(banker.CommonCode[:], []byte{
+		0x75, 0x92, 0x40, // MOV MPAGE, #0x40
+		0x78, 0x00, // MOV R0, #0x00
+		0xE2,       // MOVX A, @R0
+		0x80, 0xFE, // SJMP $
+	})
+	cpu.WriteDirect(SFR_XDATA_BANK, 0x03)
+	cpu.PC = 0
+	cpu.Step()
+	cpu.Step()
+	cpu.Step()
+	if cpu.A() != 0x13 {
+		t.Fatalf("MOVX @R0 with MPAGE=0x40, 0x97=3 got 0x%02X, want 0x13", cpu.A())
 	}
 }
 

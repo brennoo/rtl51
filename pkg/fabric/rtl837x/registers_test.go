@@ -352,7 +352,11 @@ func TestChipInfoUnlockSequence(t *testing.T) {
 
 func TestStandaloneASICResetBits(t *testing.T) {
 	a := NewASIC(chip8372)
-	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+	raw := bytes.Repeat([]byte{0xFF}, 0x10000)
+	raw[0], raw[1] = 0x00, 0x40
+	banker := soc.NewCodeBanker(soc.NewFlashController(soc.FlashMedia{Data: raw}))
+	cpu := mcs51.NewCPU(banker.ReadCode)
+	banker.AttachCPU(cpu)
 	a.AttachSFRs(cpu)
 	var nicResets, cpuHalts, swResets, softResets int
 	a.OnNICReset = func() { nicResets++ }
@@ -385,12 +389,17 @@ func TestStandaloneASICResetBits(t *testing.T) {
 		t.Fatalf("standalone Reset8051Bit nil OnCPUHalt: halted=%v PC=0x%04X", cpu.Halted(), cpu.PC)
 	}
 
-	// Bit 5 resets switchcore state, invokes OnSwitchReset, and resets attached CPU (clearing Halt).
+	// Bit 5 resets switchcore state, invokes OnSwitchReset, and resets attached CPU (clearing Halt and restoring banker SFRs).
+	cpu.WriteDirect(soc.SFR_XDATA_BANK, 0x00)
+	cpu.WriteDirect(soc.SFR_BANK_SP_L, 0x34)
+	cpu.WriteDirect(soc.SFR_BANK_SP_H, 0x12)
 	a.WriteReg(RegReset, 0x0A80|ResetSwitchBit)
 	if a.Regs[RegReset] != ResetDefault || swResets != 1 || cpu.Halted() || cpu.PC != 0 ||
-		a.VLANTable[2] != 0 || a.MIB[3][MIBTxGoodCnt] != 0 {
-		t.Fatalf("standalone ResetSwitchBit: reg=0x%08X sw=%d halted=%v PC=0x%04X vlan=%X mib=%d",
-			a.Regs[RegReset], swResets, cpu.Halted(), cpu.PC, a.VLANTable[2], a.MIB[3][MIBTxGoodCnt])
+		a.VLANTable[2] != 0 || a.MIB[3][MIBTxGoodCnt] != 0 ||
+		cpu.RawSFR(soc.SFR_XDATA_BANK) != soc.DefaultXDATABank || banker.BankStackPtr() != soc.DefaultBankStackTop {
+		t.Fatalf("standalone ResetSwitchBit: reg=0x%08X sw=%d halted=%v PC=0x%04X vlan=%X mib=%d x97=0x%02X sp=0x%04X",
+			a.Regs[RegReset], swResets, cpu.Halted(), cpu.PC, a.VLANTable[2], a.MIB[3][MIBTxGoodCnt],
+			cpu.RawSFR(soc.SFR_XDATA_BANK), banker.BankStackPtr())
 	}
 
 	// When OnSoftReset is wired (as in Machine), both bit 0 and bit 5 delegate to full reboot.

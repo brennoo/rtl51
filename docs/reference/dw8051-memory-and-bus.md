@@ -93,7 +93,7 @@ Like the standard 8051, the DW8051 separates memory into distinct address spaces
 
 ### Applicability to RTL837x & SPI Flash Controller
 
-- **Confirmed:** Realtek attaches all SoC management controllers—SPI flash (`0x80`, `0x9A`–`0x9E`, `0xA9`–`0xAF`, `0xB1`–`0xB2`, `0xBC`), code bank selector and hardware bank stack (`0x96`, `0xBB`), SerDes/switchcore indirect access (`0x93`–`0x94`, `0xA0`–`0xA7`), NIC ring DMA (`0xB3`–`0xB7`), and SMI/MDIO (`0xC2`–`0xC5`)—to the DW8051 external SFR bus, including bit-addressable `SFR_FLASH_EXEC` at `0x80` (`SETB 0x82` triggers flash execution; `JB 0x80, $` polls busy) and `SFR_EXEC_GO` at `0xA0`.
+- **Confirmed:** Realtek attaches all SoC management controllers—SPI flash (`0x80`, `0x9A`–`0x9E`, `0xA9`–`0xAF`, `0xB1`–`0xB2`, `0xBC`), code bank selector, flash-to-XDATA selector, and XDATA-backed hardware bank stack (`0x96`–`0x97`, `0xB9`–`0xBB`), SerDes/switchcore indirect access (`0x93`–`0x94`, `0xA0`–`0xA7`), NIC ring DMA (`0xB3`–`0xB7`), and SMI/MDIO (`0xC2`–`0xC5`)—to the DW8051 external SFR bus, including bit-addressable `SFR_FLASH_EXEC` at `0x80` (`SETB 0x82` triggers flash execution; `JB 0x80, $` polls busy) and `SFR_EXEC_GO` at `0xA0`.
 - **SPI NOR JEDEC ID (`0x9F`) & SFDP (`0x5A`):**
   - `SPICmdReadJEDECID` (`0x9F`, confirmed by `rtlplayground_v0_1_alpha_4c_2s.bin@0x26af: 75 b1 9f 75 9d 00 75 9e 13`, `PC = 0x26AD`) returns `*FlashController.JEDECID` when non-`nil` (including an explicit all-zero `[3]byte{}`), or defaults to Winbond W25Q (`0xEF 0x40 0x13|0x15|0x16` for 512 KB / 2 MB / 4 MB) when `JEDECID` is `nil`.
   - `SPICmdReadSFDP` (`0x5A`) reads 4 bytes from the 256-byte `SFDP` parameter table (`& 0xFF`), aligned to JEDEC JESD216's 8 dummy cycles when `SFR_FLASH_DUMMYCYCLES` (`0x9D`) `== 0x08` and shifting earlier idle `0xFF` bits or skipping trailing bits when `DUMMYCYCLES != 8` (**Inferred** from SPI MISO wire shifting, matching the hardware controller's `DUMMYCYCLES` bit-shift behavior observed for `0x4B`).
@@ -135,16 +135,16 @@ On RTL837x, `AttachRegBus32` dispatches 32-bit switchcore registers (`0xA4..0xA7
 
 ### Caveats
 
-- **Read hooks fire during read-modify-write operations:** In `pkg/mcs51`, byte read-modify-write instructions (`INC direct`, `DEC direct`, `ANL`/`ORL`/`XRL direct`, `DJNZ direct`) and bit read-modify-write instructions (`SETB`, `CLR`, `CPL`, `JBC`, `MOV bit, C`) on an SFR call `ReadDirect()` once before `WriteDirect()`, which invokes any attached `SFRReadHook` (for example, an RMW instruction targeting `SFR_BANK_RET` `0xBB` would pop `CodeBanker.bankStack` on the read phase before pushing on the write phase). `JBC` (`0x10`) and `CPL bit` (`0xB2`) use single-read helpers (`jbcBit`, `cplBit`) so they do not invoke `SFRReadHook` twice; a not-taken `JBC` calls `ReadDirect()` once and does not call `WriteDirect()`.
+- **Read hooks fire during read-modify-write operations:** In `pkg/mcs51`, byte read-modify-write instructions (`INC direct`, `DEC direct`, `ANL`/`ORL`/`XRL direct`, `DJNZ direct`) and bit read-modify-write instructions (`SETB`, `CLR`, `CPL`, `JBC`, `MOV bit, C`) on an SFR call `ReadDirect()` once before `WriteDirect()`, which invokes any attached `SFRReadHook` (for example, an RMW instruction such as `INC 0xBB` targeting `SFR_BANK_RET` `0xBB` pops on the read phase — incrementing `0xBA:0xB9` by `+1` — and pushes on the write phase — decrementing `0xBA:0xB9` by `-1` — leaving the pointer where it started and storing the modified byte in both the top-of-stack latch and `XDATA[ptr]`). `JBC` (`0x10`) and `CPL bit` (`0xB2`) use single-read helpers (`jbcBit`, `cplBit`) so they do not invoke `SFRReadHook` twice; a not-taken `JBC` calls `ReadDirect()` once and does not call `WriteDirect()`.
 - **Uncertain (not-taken `JBC` SFR write-back on silicon):** Whether a not-taken `JBC` (`0x10`) still performs a write-back cycle to the SFR on physical DW8051 / RTL837x silicon is **Uncertain**. Firmware only uses `JBC` on interrupt-control bits as `JBC EA` in the Keil C51 EA-guarded pointer-store routine (`SWTG118AS-v2.0.bin@0x002866: 10 af 06 85 82 31 f5 30 22 85 82 31 f5 30 d2 af 22`, `PC = 0x2864`; same routine in `TL-SG105E_EU_5.46_flash.bin@0x000a22: 10 af 06 85 82 19 f5 18 22 85 82 19 f5 18 d2 af 22`). There, a not-taken `JBC` implies `EA = 0`, so any write-back would have no visible effect. `pkg/mcs51` omits `WriteDirect()` when the tested bit is clear.
 
 ---
 
-## RTL837x Program Memory Banking (`PSBANK` – `0x96`, `SFR_BANK_RET` – `0xBB`)
+## RTL837x Program Memory Banking (`PSBANK` – `0x96`, `SFR_XDATA_BANK` – `0x97`, `SFR_BANK_SP_L/H` – `0xB9`/`0xBA`, `SFR_BANK_RET` – `0xBB`)
 
 ### Hardware behavior
 
-Standard `DW8051_core` addresses at most 64 KB of program memory (`0x0000`–`0xFFFF`). To execute ~512 KB–4 MB switch flash images (`512 KB`–`2 MB` active code/data), RTL837x places a **banked code MMU** behind the 64 KB program space controlled by two custom SFRs (outside generic Synopsys `DW8051_core`):
+Standard `DW8051_core` addresses at most 64 KB of program memory (`0x0000`–`0xFFFF`). To execute ~512 KB–4 MB switch flash images (`512 KB`–`2 MB` active code/data), RTL837x places a **banked code MMU**, an independent **flash-bank-to-`XDATA` window**, and an **`XDATA`-backed hardware bank-return stack** on the external SFR bus (outside generic Synopsys `DW8051_core`):
 
 - **Common (unbanked) region (`PC` `0x0000`–`0x3FFF`, 16 KB):** Backed by 16 KB of on-die RAM (**Confirmed** by `RTLPlayground`'s OTA self-updater erasing and rewriting SPI flash `0x000000` while executing from `0x22F5`–`0x2435`; whether wired to `DW8051_core` `irom_bus` with `rom_addr_size = 14` or external `mem_bus` with `rom_addr_size = 0` is **Inferred**), populated at boot/reset from SPI flash byte offset `0x0002`–`0x4001` (following the 2-byte `0x4000` LE header on full flash dumps). Holds interrupt vectors, startup code, and cross-bank call trampolines.
 - **Banked window (`PC` `0x4000`–`0xFFFF`, 48 KB per bank):** Selected by `SFR_PSBANK` (`0x96`, reset `0x01`, **Confirmed** on RTL8372 silicon):
@@ -154,7 +154,19 @@ Standard `DW8051_core` addresses at most 64 KB of program memory (`0x0000`–`0x
     where $\text{ChipSize} = 2^{\lceil \log_2(\text{len(Flash.Data)}) \rceil}$ is the power-of-two SPI NOR chip capacity (`flashAddrMask` cached at `NewCodeBanker` init; if a truncated non-power-of-two image is loaded, unpopulated bytes in $[\text{len(Flash.Data)}, \text{ChipSize})$ read as erased `0xFF`).
   - `PSBANK >= 0x56` (`0x56`–`0xFF`): clamps back to Bank 1 (`0x004000 + (PC - 0x4000)`).
   *(Note: Keil's software helper `?C?CLDOPTR` at `PC = 0x0326` additionally masks its tag byte with `ANL A, #0x3F`.)*
-- **Bank-return register (`SFR_BANK_RET` – `0xBB`):** Vendor Keil C51 banked call trampolines save the caller's bank with `MOV 0xBB, 0x96` (`85 96 BB`, 4–31 trampolines per vendor image) and restore it on return with `MOV 0x96, 0xBB` (`85 BB 96`). Silicon probe testing **Confirms** an on-chip LIFO holding **`> 256` consecutive pushes** without loss (implemented in hardware as a pointer-indexed ring without empty-stack clamping; `RTLPlayground` pushes `0x96` onto `IRAM` instead).
+- **Flash-bank-to-`XDATA` selector (`SFR_XDATA_BANK` – `0x97`, reset `0x01`):** Full 8-bit R/W register controlling a **read-only 32 KB flash window at `XDATA` `0x4000`–`0xBFFF`**, completely **independent of `PSBANK` (`0x96`)** (**Confirmed** on RTL8372 silicon):
+  - `0x97 == 0x00`: exposes normal `XDATA` SRAM across `0x4000`–`0xBFFF`.
+  - `0x97 == 1, 2, 3, 4, ...`: maps the first 32 KB (`+0x0000`–`+0x7FFF`) of flash bank `0x97` read-only into `XDATA` `0x4000`–`0xBFFF` (`0x3FFF` and `0xC000`–`0xFFFF` are unaffected). `0x80` and `0xFF` both clamp back to Bank 1 (**Confirmed** on RTL8372 silicon; exact upper bank limit `0x55` matching `PSBANK` is **Inferred**).
+  - `MOVX` writes to `0x4000`–`0xBFFF` while `0x97 != 0` are **dropped** (underlying SRAM retains its prior value when `0x97` is later cleared to `0x00`).
+  - Cold-reset default is `0x01`, so every inspected Realtek firmware clears `0x97 = 0x00` early in startup (e.g., `SWTG118AS-v1.0-unmanaged.bin@0x001F66: e4 f5 8e f5 97`, `SWTG024AS-v2-RTL8372N.bin@0x003054: e4 f5 8e f5 97`, `SWTG118AS-v2.0.bin@0x0046B9: e4 f5 8e f5 97` & `@0x01E341: f5 97`, `C6_RF_V1.9.1_ZX-SWTG124AS_0318.bin@0x005353: f5 97`, `TL-SG105Ev4@0x00542E: f5 97`, `TL-SG105Ev5@0x00542E: f5 97`, and `RTLPlayground` `__sdcc_external_startup()` / `@0x001FCB: f5 97`). When expanding standalone update images without a 4 KB bootloader, [`assembleFullFlash`](../../pkg/firmware/container.go) emits a minimal reset handoff stub at `CODE 0x0080` (`75 97 00 02 10 00`: `MOV 0x97, #0x00; LJMP 0x1000`).
+- **Bank-return stack pointer (`SFR_BANK_SP_L` – `0xB9`, `SFR_BANK_SP_H` – `0xBA`) and port (`SFR_BANK_RET` – `0xBB`):**
+  - **Confirmed** on RTL8372 silicon (and present in every managed Realtek DW8051 startup across both RTL837x and RTL8367C/S): `0xBA:0xB9` (both full 8-bit R/W) is the **16-bit little-endian full-descending `XDATA` stack pointer** backing `SFR_BANK_RET` (`0xBB`), paired with a **1-byte top-of-stack (`TOS`) latch** inside `0xBB`:
+    - **Push (`MOV 0xBB, val`):** decrements `ptr = (0xBA:0xB9 - 1) & 0xFFFF` (full 16-bit borrow across page boundaries), writes `val` directly to physical `XDATA[ptr]` (**bypassing** `SFR_XDATA_BANK` `0x97` flash mapping), and latches `TOS = val`.
+    - **Pop (`MOV dst, 0xBB`):** returns cached `TOS`, increments `ptr = (0xBA:0xB9 + 1) & 0xFFFF` (full 16-bit carry), and prefetches `TOS = XDATA[ptr]`.
+    - **Direct writes to `0xB9` / `0xBA`:** update `ptr` without invalidating or refreshing `TOS`.
+  - Managed `STARTUP.A51` initializes `0xBA:0xB9 = 0x8000` (`75 B9 00 75 BA 80`) across both chip families (`SWTG118AS-v2.0.bin@0x000DF9` & `@0x001027`, `C6_RF@0x000039`, `Hasivo-PoE@0x000039`, `S25G2109F@0x000039`, `TL-SG105Ev4@0x00210B`, `TL-SG105Ev5@0x002247`, and `rtlplayground_v0_1_alpha_4c_2s.bin@0x001FCD: f5 b9 75 ba 80`), resetting the pointer after warm bootloader-to-runtime handoffs (which enter with `0xBA:0xB9 = 0x7FFF` on stock HRUI RTL8372). Unmanaged `SWTG118AS-v1.0-unmanaged.bin` (which uses XDATA only up to `0x0FC0`) and `SWTG024AS-v2-RTL8372N.bin` omit the `75 B9 00 75 BA 80` init.
+  - Silicon probes also confirmed `0xB9`/`0xBA` have **no** effect on `MOVC`/fetch timing, `IRAM`, `MPAGE`, `XDATA` decoding, or `0x97`.
+  - Pre-loader cold-reset value of `0xBA:0xB9` is **Inferred** as `0x8000` (unprobed prior to the 4 KB bootloader; modeled via `DefaultBankStackTop = 0x8000`). Whether a chip soft reset (`RegReset` `0x0024`) on physical silicon resets `0x97` and `0xBA:0xB9` is **Uncertain** (unprobed across soft reset; `Machine.softReset` and `CPU.Reset` via `CodeBanker`'s reset hook restore `0x97 = 0x01` and `0xBA:0xB9 = 0x8000`).
 
 ### Applicability to RTL837x
 
@@ -162,22 +174,24 @@ Standard `DW8051_core` addresses at most 64 KB of program memory (`0x0000`–`0x
 
 ### Implementation
 
-- Source: [`pkg/soc/banking.go`](../../pkg/soc/banking.go) (`SFR_BANK_RET`, `MaxBankStackDepth = 512`, `MaxCodeBank = 0x55`, `CodeBanker.AttachCPU`, `CodeBanker.buildBankWindows`, `CodeBanker.Reload`, `CodeBanker.ReadCode`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`machine.New`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_PSBANK = 0x96`, `CPU.Reset`, `CPU.SetCodeWindows`, `CPU.readCode`)
+- Source: [`pkg/soc/banking.go`](../../pkg/soc/banking.go) (`SFR_XDATA_BANK`, `SFR_BANK_SP_L`, `SFR_BANK_SP_H`, `SFR_BANK_RET`, `MaxCodeBank = 0x55`, `DefaultBankStackTop = 0x8000`, `DefaultXDATABank = 0x01`, `CodeBanker.AttachCPU`, `CodeBanker.readBankedFlash`, `CodeBanker.buildBankWindows`, `CodeBanker.Reload`, `CodeBanker.Reset`, `CodeBanker.BankStackPtr`, `CodeBanker.ReadCode`), [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`SFR_PSBANK = 0x96`, `CPU.AddXDATAHooks`, `CPU.AddResetHook`, `CPU.ReadX`, `CPU.WriteX`, `CPU.SetCodeWindows`, `CPU.readCode`), [`pkg/firmware/container.go`](../../pkg/firmware/container.go) (`assembleFullFlash` `0x0080` handoff stub clearing `0x97`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`machine.New`, `Machine.softReset`)
 
 ### Tests
 
 - Existing:
-  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestMOVDirectSrcDstAndBankTrampoline` (verifies `0x85` `MOV direct, direct` operand order on a flat `CPU` without `SoC` hooks)
-  - [`pkg/soc/banking_test.go`](../../pkg/soc/banking_test.go): `TestCodeBankerCommonCodeIsolationAndReset`, `TestCodeBankerPSBANKBounds`, `TestCodeBankerLIFOStack`, `TestCodeBankerDirectWindowsMatchReadCode`, `TestCodeBankerMOVCWrapAndWindowsParity`
+  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestMOVDirectSrcDstAndBankTrampoline`, `TestCPUXDATAHooks`
+  - [`pkg/soc/banking_test.go`](../../pkg/soc/banking_test.go): `TestCodeBankerCommonCodeIsolationAndReset`, `TestCodeBankerPSBANKBounds`, `TestCodeBankerLIFOStack` (verifies `0xBA:0xB9` full-descending pointer, `XDATA` storage bypassing `0x97`, 1-byte `TOS` latch, `RD4`/`OVP` silicon behaviors, 16-bit borrow/carry, deep >512 pushes, and `Reset`), `TestCodeBankerXDATABankMapping`, `TestCodeBankerDirectWindowsMatchReadCode`, `TestCodeBankerMOVCWrapAndWindowsParity`
+  - [`pkg/firmware/profile_test.go`](../../pkg/firmware/profile_test.go): `TestAssembleFullFlashPureNoVendorNVRAM`
   - [`pkg/machine/reset_rtl837x_test.go`](../../pkg/machine/reset_rtl837x_test.go): `TestNICResetBitResetsOnlyNIC`, `TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments`
   - [`pkg/machine/machine_rtl837x_test.go`](../../pkg/machine/machine_rtl837x_test.go): `TestBootSWTG118ASV2`, `TestBootStandaloneUpdateImage`, `TestBootRTLPlayground` (all three skip under `-short`)
 - Needed: None.
 
 ### References
 
-- Synopsys DW8051 Databook v3.2a, Ch. 2 "Program Memory", pp. 2-12–2-13, & Ch. 4 Table 4-8 "Available SFR Addresses for External Peripherals" (`0x96` in `93h–97h`, `0xBB` in `B9h–BFh`), pp. 4-60–4-61
-- RTL837x silicon probe verification, firmware disassembly, & `rtl51` SoC implementation ([`pkg/soc/banking.go`](../../pkg/soc/banking.go), [`pkg/machine/machine.go`](../../pkg/machine/machine.go))
+- Synopsys DW8051 Databook v3.2a, Ch. 2 "Program Memory", pp. 2-12–2-13, & Ch. 4 Table 4-8 "Available SFR Addresses for External Peripherals" (`0x96`–`0x97` in `93h–97h`, `0xB9`–`0xBB` in `B9h–BFh`), pp. 4-60–4-61
+- RTL8372 silicon probes v1 & v2, firmware disassembly across RTL837x and RTL8367C/S, `RTLPlayground` (`rtl837x_sfr.h`, commit `98763e3b`), & `rtl51` SoC implementation ([`pkg/soc/banking.go`](../../pkg/soc/banking.go), [`pkg/machine/machine.go`](../../pkg/machine/machine.go))
 
 ### Caveats
 
-- `MaxBankStackDepth = 512` caps the emulated `SFR_BANK_RET` LIFO slice in `CodeBanker` (silicon verified `> 256` entries), and empty-stack reads return the last `RawSFR(0xBB)` byte rather than wrapping into prior ring buffer entries.
+- Pre-bootloader cold-reset value of `0xBA:0xB9` is **Inferred** as `0x8000` (unprobed before the 4 KB stock bootloader); exact upper bank clamp of `SFR_XDATA_BANK` (`0x97`) beyond bank `0x04` (with `0x80`/`0xFF` confirmed -> Bank 1) is **Inferred** as `0x55` matching `PSBANK`. Whether a chip soft reset (`RegReset` `0x0024`) on physical silicon resets `0x97` and `0xBA:0xB9` is **Uncertain** (unprobed across soft reset; emulator resets them to `0x01` and `0x8000`).
+- `CPU.XDATA` is 64 KB in the emulator, whereas physical RTL8372 SRAM is 48 KB (`0x0000`–`0xBFFF`); pushing `SFR_BANK_RET` with `0xBA:0xB9` pointing into unmapped `0xC000`–`0xFFFF` on silicon stores only in the 1-byte `TOS` latch and prefetches `0x00` on pop.

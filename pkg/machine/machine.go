@@ -161,13 +161,13 @@ func (m *Machine) softReset() {
 	}
 	m.advanceEmulatedTimeLocked(m.CPU.Cycles)
 	oldRate := m.secRate
-	m.Banker.Reset()
 	m.Flash.Reset()
 	m.Fabric.Reset()
 	m.ports.Reset()
 	clear(m.CPU.IRAM[:])
 	clear(m.CPU.XDATA[:])
 	m.CPU.Reset()
+	m.Banker.Reset()
 	m.Fabric.AttachCPU(m.CPU)
 	m.UART.Reset(m.CPU)
 	m.lastResetCycle = m.CPU.Cycles

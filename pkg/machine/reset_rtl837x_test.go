@@ -85,7 +85,7 @@ func TestNICResetBitResetsOnlyNIC(t *testing.T) {
 	if m.ResetCount() != 0 {
 		t.Fatalf("ResetCount = %d after NIC reset, want 0", m.ResetCount())
 	}
-	if m.CPU.XDATA[0x1234] != 0xAB || m.CPU.RawSFR(mcs51.SFR_PSBANK) != 3 || m.Banker.StackDepth() != 1 {
+	if m.CPU.XDATA[0x1234] != 0xAB || m.CPU.RawSFR(mcs51.SFR_PSBANK) != 3 || m.Banker.BankStackPtr() != soc.DefaultBankStackTop-1 {
 		t.Fatal("NIC reset altered CPU/Banker state")
 	}
 	if m.Flash.StatusReg != 0x02 {
@@ -194,8 +194,11 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			if m.CPU.IRAM[0x40] != 0 || m.CPU.XDATA[0x0000] != 0 || m.CPU.XDATA[0x4321] != 0 {
 				t.Fatal("CPU IRAM or XDATA not cleared on chip reset")
 			}
-			if m.Banker.StackDepth() != 0 {
-				t.Fatalf("bankStack depth = %d, want 0", m.Banker.StackDepth())
+			if m.Banker.BankStackPtr() != soc.DefaultBankStackTop ||
+				m.CPU.RawSFR(soc.SFR_BANK_RET) != 0 ||
+				m.CPU.RawSFR(soc.SFR_XDATA_BANK) != soc.DefaultXDATABank {
+				t.Fatalf("Banker state after chip reset: ptr=0x%04X bb=0x%02X x97=0x%02X",
+					m.Banker.BankStackPtr(), m.CPU.RawSFR(soc.SFR_BANK_RET), m.CPU.RawSFR(soc.SFR_XDATA_BANK))
 			}
 			if m.CPU.Cycles <= cyclesBefore {
 				t.Fatalf("CPU.Cycles went backward or stalled: before=%d after=%d", cyclesBefore, m.CPU.Cycles)
@@ -360,9 +363,11 @@ func TestRegResetBit4HaltsCPUAndBit5Reboots(t *testing.T) {
 	m.StepBatch(7)
 
 	if m.CPU.Halted() || m.CPU.PC != 0 || m.CPU.IRAM[0x40] != 0 || m.CPU.XDATA[0x2222] != 0 ||
-		m.CPU.RawSFR(mcs51.SFR_PSBANK) != 1 || m.Banker.StackDepth() != 0 || m.ResetCount() != 2 {
-		t.Fatalf("bit 5 did not perform full CPU reboot: halted=%v PC=0x%04X IRAM=0x%02X XDATA=0x%02X PSBANK=%d stack=%d resets=%d",
-			m.CPU.Halted(), m.CPU.PC, m.CPU.IRAM[0x40], m.CPU.XDATA[0x2222], m.CPU.RawSFR(mcs51.SFR_PSBANK), m.Banker.StackDepth(), m.ResetCount())
+		m.CPU.RawSFR(mcs51.SFR_PSBANK) != 1 || m.Banker.BankStackPtr() != soc.DefaultBankStackTop ||
+		m.CPU.RawSFR(soc.SFR_BANK_RET) != 0 || m.CPU.RawSFR(soc.SFR_XDATA_BANK) != soc.DefaultXDATABank ||
+		m.ResetCount() != 2 {
+		t.Fatalf("bit 5 did not perform full CPU reboot: halted=%v PC=0x%04X IRAM=0x%02X XDATA=0x%02X PSBANK=%d ptr=0x%04X bb=0x%02X x97=0x%02X resets=%d",
+			m.CPU.Halted(), m.CPU.PC, m.CPU.IRAM[0x40], m.CPU.XDATA[0x2222], m.CPU.RawSFR(mcs51.SFR_PSBANK), m.Banker.BankStackPtr(), m.CPU.RawSFR(soc.SFR_BANK_RET), m.CPU.RawSFR(soc.SFR_XDATA_BANK), m.ResetCount())
 	}
 	if f.ASIC.Regs[rtl837x.RegReset] != rtl837x.ResetDefault {
 		t.Fatalf("RegReset after bit 5 = 0x%08X, want 0x%08X", f.ASIC.Regs[rtl837x.RegReset], rtl837x.ResetDefault)
