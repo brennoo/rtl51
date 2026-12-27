@@ -23,8 +23,20 @@ func TestAssembleFullFlashPureNoVendorNVRAM(t *testing.T) {
 	if got := binary.LittleEndian.Uint16(full[0:2]); got != 0x4000 {
 		t.Fatalf("full[0:2] LE = 0x%04X, want 0x4000", got)
 	}
-	stubs := []byte{0x00, 0x03, 0x0B, 0x13, 0x1B, 0x23, 0x2B, 0x43, 0x4B, 0x53, 0x5B}
-	stubBytes := make(map[int]bool, len(stubs)*3)
+	resetStub := []byte{0x02, 0x00, 0x80}
+	if !bytes.Equal(full[2:5], resetStub) {
+		t.Fatalf("reset vector stub = %x, want %x", full[2:5], resetStub)
+	}
+	handoffStub := []byte{0x75, 0x97, 0x00, 0x02, 0x10, 0x00}
+	if !bytes.Equal(full[2+0x80:2+0x86], handoffStub) {
+		t.Fatalf("bootloader handoff stub = %x, want %x", full[2+0x80:2+0x86], handoffStub)
+	}
+	stubs := []byte{0x03, 0x0B, 0x13, 0x1B, 0x23, 0x2B, 0x43, 0x4B, 0x53, 0x5B}
+	stubBytes := map[int]bool{
+		2: true, 3: true, 4: true,
+		2 + 0x80: true, 2 + 0x81: true, 2 + 0x82: true,
+		2 + 0x83: true, 2 + 0x84: true, 2 + 0x85: true,
+	}
 	for _, vec := range stubs {
 		off := 2 + int(vec)
 		want := []byte{0x02, 0x10, vec}

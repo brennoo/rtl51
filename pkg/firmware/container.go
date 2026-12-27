@@ -231,9 +231,13 @@ func assembleFullFlash(update []byte) ([]byte, error) {
 
 	// Synthesize minimal vector forwarding stubs at CODE 0x0000..0x005B (Flash 0x000002..0x00005F)
 	// that jump directly to the Runtime Kernel's vector table at CODE 0x1000..0x105B
-	// (covering Reset, standard vectors INT0..TF2, and all 4 extended external interrupts INT2..INT5).
+	// (covering standard vectors INT0..TF2 and all 4 extended external interrupts INT2..INT5).
+	// VecReset jumps to a minimal handoff stub at CODE 0x0080 (Flash 0x0082..0x0087) that clears
+	// SFR 0x97 (SFR_XDATA_BANK, reset=1 on silicon) to 0x00 before entering the runtime at 0x1000,
+	// matching the real 4 KB bootloader before runtime INIT.A51 populates XDATA 0x4000..0xBFFF.
+	copy(full[2+mcs51.VecReset:], []byte{0x02, 0x00, 0x80})
+	copy(full[2+0x0080:], []byte{0x75, 0x97, 0x00, 0x02, 0x10, 0x00})
 	for _, vec := range []uint16{
-		mcs51.VecReset,
 		mcs51.VecExt0,
 		mcs51.VecTimer0,
 		mcs51.VecExt1,

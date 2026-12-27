@@ -3574,3 +3574,109 @@ func TestCPUHaltAndReset(t *testing.T) {
 		t.Fatalf("after Reset(): Halted=%v PC=0x%04X", cpu.Halted(), cpu.PC)
 	}
 }
+
+func TestCPUXDATAHooks(t *testing.T) {
+	code := []byte{
+		0x90, 0x40, 0x00, // MOV DPTR, #0x4000
+		0xE0,       // MOVX A, @DPTR (intercepted -> 0xAB)
+		0x74, 0x55, // MOV A, #0x55
+		0xF0,             // MOVX @DPTR, A (suppressed)
+		0x90, 0x10, 0x00, // MOV DPTR, #0x1000
+		0xE0,       // MOVX A, @DPTR (fallthrough -> 0x12)
+		0x74, 0x34, // MOV A, #0x34
+		0xF0,             // MOVX @DPTR, A (fallthrough write)
+		0x75, 0x92, 0x40, // MOV MPAGE, #0x40
+		0x78, 0x01, // MOV R0, #0x01
+		0xE2,       // MOVX A, @R0 (intercepted at 0x4001 -> 0xCD)
+		0x80, 0xFE, // SJMP $
+	}
+	cpu := NewCPU(func(pc uint16) byte {
+		if int(pc) < len(code) {
+			return code[pc]
+		}
+		return 0
+	})
+	cpu.XDATA[0x1000] = 0x12
+	cpu.XDATA[0x4000] = 0x99
+	cpu.XDATA[0x5000] = 0x77
+
+	cpu.AddXDATAHooks(func(_ *CPU, addr uint16) (byte, bool) {
+		switch addr {
+		case 0x4000:
+			return 0xAB, true
+		case 0x4001:
+			return 0xCD, true
+		}
+		return 0, false
+	}, func(_ *CPU, addr uint16, _ byte) bool {
+		return addr == 0x4000
+	})
+	var secondWrote5000 bool
+	cpu.AddXDATAHooks(func(_ *CPU, addr uint16) (byte, bool) {
+		switch addr {
+		case 0x4000:
+			return 0xEE, true // must not override first hook
+		case 0x5000:
+			return 0xEF, true
+		}
+		return 0, false
+	}, func(_ *CPU, addr uint16, val byte) bool {
+		if addr == 0x5000 && val == 0x42 {
+			secondWrote5000 = true
+			return true
+		}
+		return false
+	})
+
+	cpu.Step() // MOV DPTR, #0x4000
+	cpu.Step() // MOVX A, @DPTR
+	if cpu.A() != 0xAB {
+		t.Fatalf("intercepted MOVX @DPTR = 0x%02X, want 0xAB", cpu.A())
+	}
+	cpu.Step() // MOV A, #0x55
+	cpu.Step() // MOVX @DPTR, A (suppressed)
+	if cpu.XDATA[0x4000] != 0x99 {
+		t.Fatalf("suppressed write mutated XDATA[0x4000] to 0x%02X, want 0x99", cpu.XDATA[0x4000])
+	}
+	cpu.Step() // MOV DPTR, #0x1000
+	cpu.Step() // MOVX A, @DPTR (fallthrough)
+	if cpu.A() != 0x12 {
+		t.Fatalf("fallthrough MOVX @DPTR = 0x%02X, want 0x12", cpu.A())
+	}
+	cpu.Step() // MOV A, #0x34
+	cpu.Step() // MOVX @DPTR, A (fallthrough)
+	if cpu.XDATA[0x1000] != 0x34 {
+		t.Fatalf("fallthrough write XDATA[0x1000] = 0x%02X, want 0x34", cpu.XDATA[0x1000])
+	}
+	cpu.Step() // MOV MPAGE, #0x40
+	cpu.Step() // MOV R0, #0x01
+	cpu.Step() // MOVX A, @R0 (intercepted at 0x4001)
+	if cpu.A() != 0xCD {
+		t.Fatalf("intercepted MOVX @R0 = 0x%02X, want 0xCD", cpu.A())
+	}
+	if got := cpu.ReadX(0x5000); got != 0xEF {
+		t.Fatalf("chained hook ReadX(0x5000) = 0x%02X, want 0xEF", got)
+	}
+	cpu.WriteX(0x5000, 0x42)
+	if !secondWrote5000 || cpu.XDATA[0x5000] != 0x77 {
+		t.Fatalf("chained hook WriteX(0x5000): called=%v backing=0x%02X", secondWrote5000, cpu.XDATA[0x5000])
+	}
+}
+
+func TestCPUResetHooks(t *testing.T) {
+	cpu := NewCPU(func(uint16) byte { return 0 })
+	var sawPSBANK byte
+	var calls int
+	cpu.AddResetHook(func(c *CPU) {
+		calls++
+		sawPSBANK = c.RawSFR(SFR_PSBANK)
+		c.SetRawSFR(0x97, 0x01)
+	})
+	cpu.AddResetHook(nil)
+	cpu.SetRawSFR(SFR_PSBANK, 0x05)
+	cpu.SetRawSFR(0x97, 0x00)
+	cpu.Reset()
+	if calls != 1 || sawPSBANK != 0x01 || cpu.RawSFR(0x97) != 0x01 {
+		t.Fatalf("after Reset(): calls=%d sawPSBANK=0x%02X sfr97=0x%02X", calls, sawPSBANK, cpu.RawSFR(0x97))
+	}
+}
