@@ -100,6 +100,7 @@ type FlashController struct {
 	nvStatusReg3 byte
 	volSRWriteEn bool
 	busyUntil    uint64
+	pageStatus   []uint8 // lazy 4 KB page cache: 0=unknown, 1=programmed, 2=erased (not hashed)
 	Unsupported  UnsupportedReporter
 	Tracer       *Tracer
 }
@@ -409,6 +410,7 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 					fc.Data[idx] &= in[i]
 				}
 			}
+			fc.invalidatePages(int(addr), count)
 			fc.startBusy(cpu, flashBusyProgramCycles)
 		case SPICmdProgSecReg:
 			if idx, ok := fc.secRegIndex(addr); ok && !fc.secRegLocked(idx) {
@@ -554,6 +556,50 @@ func (fc *FlashController) readSFDP(addr uint32, dummyCycles byte) [4]byte {
 	return out
 }
 
+// PageErased reports whether the 4 KB flash page consists entirely of 0xFF bytes
+// (or lies past the end of flash media). Results are cached lazily and invalidated
+// on program/erase commands.
+func (fc *FlashController) PageErased(page int) bool {
+	if fc == nil || page < 0 || (page<<12) >= len(fc.Data) {
+		return true
+	}
+	numPages := (len(fc.Data) + 0xFFF) >> 12
+	if len(fc.pageStatus) != numPages {
+		fc.pageStatus = make([]uint8, numPages)
+	}
+	if s := fc.pageStatus[page]; s != 0 {
+		return s == 2
+	}
+	start := page << 12
+	end := min(start+0x1000, len(fc.Data))
+	for _, b := range fc.Data[start:end] {
+		if b != 0xFF {
+			fc.pageStatus[page] = 1
+			return false
+		}
+	}
+	fc.pageStatus[page] = 2
+	return true
+}
+
+func (fc *FlashController) invalidatePages(base, n int) {
+	if len(fc.pageStatus) == 0 || n <= 0 || base >= len(fc.Data) {
+		return
+	}
+	if base < 0 {
+		n += base
+		base = 0
+		if n <= 0 {
+			return
+		}
+	}
+	first := base >> 12
+	last := min(base+n-1, len(fc.Data)-1) >> 12
+	if first < len(fc.pageStatus) {
+		clear(fc.pageStatus[first:min(last+1, len(fc.pageStatus))])
+	}
+}
+
 // erase sets n bytes from base to 0xFF, clipped to the flash size. It needs Write Enable and enters BUSY.
 func (fc *FlashController) erase(cpu *mcs51.CPU, base, n int, busyCycles uint64) {
 	if (fc.StatusReg & sr1WEL) == 0 {
@@ -563,6 +609,7 @@ func (fc *FlashController) erase(cpu *mcs51.CPU, base, n int, busyCycles uint64)
 	for idx := base; idx < base+n && idx < len(fc.Data); idx++ {
 		fc.Data[idx] = 0xFF
 	}
+	fc.invalidatePages(base, n)
 	fc.startBusy(cpu, busyCycles)
 }
 

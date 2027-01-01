@@ -68,7 +68,7 @@ Operating modes selected by `M1:M0`:
 ### Applicability to RTL837x
 
 - **Confirmed:** Vendor firmware (`TMOD = 0x11`) and `RTLPlayground` use Timer 0 in Mode 1 (`16-bit`, `CKCON.3 = 0` for `clk/12`, `ET0` vector `0x000B`) for periodic system ticks (`clock / 2400` = `5 ms` / `200 Hz` on `125 MHz` managed images; `clock / 600` = `20 ms` / `50 Hz` on `20.8 MHz` unmanaged images). Timer 1 is configured in Mode 1 by `TMOD = 0x11` with no ISR (`ET1` unused) and is never used as the UART baud source on inspected images (all 16 images clock UART0 from Timer 2 `T2CON = 0x34`).
-- **Modeled in `pkg/mcs51` (unused by switch images):** External counter pins (`PulseT0`, `PulseT1`) and external pin gating (`GATE = 1` qualified by `SetINT0Pin` / `SetINT1Pin`, with `PumpEX0IRQ` driving `SetINT0Pin(!pending)`). Overflow output pulses (`t0_out`, `t1_out`) remain unmodeled.
+- **Modeled in `pkg/mcs51` (unwired on RTL837x/RTL8367; fuzz-only/unit-test injection points):** External counter pins (`PulseT0`, `PulseT1`) have no production callers; external pin gating (`GATE = 1` qualified by `SetINT0Pin` / `SetINT1Pin`, with `PumpEX0IRQ` driving `SetINT0Pin(!pending)`) is modeled. Overflow output pulses (`t0_out`, `t1_out`) remain unmodeled.
 
 ### Implementation
 
@@ -110,7 +110,7 @@ Timer 2 is an optional 16-bit timer/counter (`timer2 = 1`) controlled by `T2CON`
 ### Applicability to RTL837x
 
 - **Confirmed:** Timer 2 (`timer2 = 1`) is present in RTL837x. All 16 images configure Timer 2 in Baud-Rate Generator Mode (`T2CON = 0x34`) to clock Serial Port 0 (`UART0`): vendor images compute `RCAP2 = 65536 - (sys_clk / (32 * baud))` at runtime (`0xFFBD` for `57,600` Bd at `125 MHz` or `9,600` Bd at `20.8 MHz`), while `RTLPlayground` writes literal `RCAP2 = 0xFFDF` (`@0x1F46: 75 cb ff 75 ca df`) for `115,200` Bd.
-- **Modeled in `pkg/mcs51` (unused by switch images):** External pins `t2` (`PulseT2`) and `t2ex` (`TriggerT2EX` capture/reload and `EXF2` flagging); `t2_out` remains unmodeled.
+- **Modeled in `pkg/mcs51` (unwired on RTL837x/RTL8367; fuzz-only/unit-test injection points):** External pins `t2` (`PulseT2`) and `t2ex` (`TriggerT2EX` capture/reload and `EXF2` flagging) have no production callers; `t2_out` remains unmodeled.
 
 ### Implementation
 

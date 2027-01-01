@@ -402,6 +402,38 @@ func (m *Machine) ResetCount() uint64 {
 	return m.resetCount.Load()
 }
 
+// Halted reports whether the CPU core is externally halted (e.g. RTL837x RegReset bit 4).
+func (m *Machine) Halted() bool {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.CPU.Halted()
+}
+
+// Stopped reports whether the CPU core is in DW8051 Stop Mode (PCON.1 == 1).
+func (m *Machine) Stopped() bool {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.CPU.Stopped()
+}
+
+// IdleNoWake reports whether the CPU core is in Idle Mode (PCON.0 == 1) with no enabled
+// interrupt source capable of waking it.
+func (m *Machine) IdleNoWake() bool {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.CPU.IdleNoWake()
+}
+
+// SetStepHook registers an optional per-step CPU observer filtered by notify.
+// Passing fn == nil or notify == 0 disables step tracking with zero per-step overhead.
+// fn runs synchronously while stateMu is held and must not call locking Machine methods
+// (otherwise deadlock occurs).
+func (m *Machine) SetStepHook(notify mcs51.StepNotify, fn func(mcs51.StepResult)) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.CPU.SetStepHook(notify, fn)
+}
+
 // FlashBytes returns a snapshot copy of the in-memory SPI NOR flash array.
 func (m *Machine) FlashBytes() []byte {
 	m.stateMu.Lock()

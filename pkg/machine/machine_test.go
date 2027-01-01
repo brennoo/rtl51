@@ -437,7 +437,7 @@ func TestMachineCPUUnsupportedWiring(t *testing.T) {
 	for _, ev := range snap {
 		got[ev.Subsystem+":"+ev.Key] = ev
 	}
-	for _, key := range []string{"dw8051:spc-fnc"} {
+	for _, key := range []string{"dw8051:spc-fnc", "dw8051:sbuf1"} {
 		ev, ok := got[key]
 		if !ok {
 			t.Fatalf("missing CPU unsupported event %q; snapshot=%+v", key, snap)
@@ -446,7 +446,7 @@ func TestMachineCPUUnsupportedWiring(t *testing.T) {
 			t.Fatalf("event %q missing CPU context: %+v", key, ev)
 		}
 	}
-	for _, modeled := range []string{"dw8051:scon1", "dw8051:sbuf1", "dw8051:eicon"} {
+	for _, modeled := range []string{"dw8051:scon1", "dw8051:eicon"} {
 		if _, ok := got[modeled]; ok {
 			t.Fatalf("modeled DW8051 feature %q unexpectedly reported unsupported: %+v", modeled, snap)
 		}
@@ -1426,5 +1426,71 @@ func TestMachineRaceConcurrency(t *testing.T) {
 			})
 			wg.Wait()
 		})
+	}
+}
+
+func TestMachineLivenessAndStepHook(t *testing.T) {
+	makeImg := func() []byte {
+		raw := minimalLoopImage()
+		prog := []byte{
+			0xA5,                       // 0x0010: reserved opcode
+			0x00,                       // 0x0011: NOP (Timer 0 IRQ entry)
+			0x75, mcs51.SFR_PCON, 0x01, // 0x0012: MOV PCON, #0x01 (Idle Mode)
+			0x80, 0xFE, // 0x0015: SJMP $
+		}
+		copy(raw[2+0x0010:], prog)
+		raw[2+mcs51.VecTimer0] = 0x32 // RETI
+		return raw
+	}
+	info := firmware.ImageInfo{
+		Kind:       firmware.ImageKindFullUnmanaged,
+		ChipFamily: chip.FamilyRTL837x,
+	}
+
+	mPlain, err := New(makeImg(), info, Options{})
+	if err != nil {
+		t.Fatalf("New plain: %v", err)
+	}
+	mHooked, err := New(makeImg(), info, Options{})
+	if err != nil {
+		t.Fatalf("New hooked: %v", err)
+	}
+
+	var events []mcs51.StepResult
+	mHooked.SetStepHook(mcs51.StepNotifyFaults|mcs51.StepNotifyIRQ, func(r mcs51.StepResult) {
+		events = append(events, r)
+	})
+
+	for _, m := range []*Machine{mPlain, mHooked} {
+		m.CPU.PC = 0x0010
+		m.CPU.SetRawSFR(mcs51.SFR_IE, 0x82)
+		m.CPU.SetRawSFR(mcs51.SFR_TCON, 0x20) // TF0=1
+	}
+
+	mPlain.StepBatch(3)
+	mHooked.StepBatch(3)
+
+	if mPlain.StateDigest() != mHooked.StateDigest() {
+		t.Fatal("SetStepHook changed Machine.StateDigest")
+	}
+	if len(events) != 1 || events[0].PC != 0x0010 || events[0].Opcode != 0xA5 ||
+		events[0].Faults != mcs51.FaultReservedOpcode || !events[0].IRQTaken || events[0].IRQVector != mcs51.VecTimer0 {
+		t.Fatalf("unexpected StepHook events: %+v", events)
+	}
+
+	// Liveness queries: IdleNoWake, Stopped, Halted.
+	mHooked.CPU.SetRawSFR(mcs51.SFR_IE, 0x00)
+	mHooked.CPU.SetRawSFR(mcs51.SFR_PCON, 0x01)
+	if !mHooked.IdleNoWake() || mHooked.Stopped() || mHooked.Halted() {
+		t.Fatalf("liveness in dead idle: idle=%v stopped=%v halted=%v", mHooked.IdleNoWake(), mHooked.Stopped(), mHooked.Halted())
+	}
+	mHooked.CPU.SetRawSFR(mcs51.SFR_PCON, 0x02)
+	if !mHooked.Stopped() || mHooked.IdleNoWake() || mHooked.Halted() {
+		t.Fatalf("liveness in stop: idle=%v stopped=%v halted=%v", mHooked.IdleNoWake(), mHooked.Stopped(), mHooked.Halted())
+	}
+	mHooked.CPU.Reset()
+	mHooked.CPU.Halt()
+	if !mHooked.Halted() || mHooked.Stopped() || mHooked.IdleNoWake() {
+		t.Fatalf("liveness in halt: idle=%v stopped=%v halted=%v", mHooked.IdleNoWake(), mHooked.Stopped(), mHooked.Halted())
 	}
 }

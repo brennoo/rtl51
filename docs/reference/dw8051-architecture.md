@@ -156,6 +156,7 @@ The DW8051 provides two 16-bit data pointers to accelerate memory block copies w
 ### Caveats
 
 - In Stop Mode (`PCON.1 = 1`), `CPU.Step()` advances `CPU.Cycles` by `1` (returning `1`) so cycle-bounded loops (`Machine.StepBatch`, `-max-cycles`, pacing) remain monotonic and terminate, while keeping `PC`, timers, and interrupts frozen until `CPU.Reset()` (unlike silicon hardware where `clk` is gated externally).
+- **Liveness queries & per-step fault/IRQ reporting:** `CPU.Halted()`, `CPU.Stopped()` (`PCON.1 == 1`), and `CPU.IdleNoWake()` (`!inStopMode() && PCON.0 == 1 && dispatchableIRQMask() == 0`, accounting for active ISR priority preemption and `EPFI`) are mirrored as locked methods on `Machine` (`Machine.Halted()`, `Machine.Stopped()`, `Machine.IdleNoWake()`). Optional per-step observation is exposed via `CPU.StepWithResult()`, `CPU.SetStepHook(notify, fn)`, and `Machine.SetStepHook(notify, fn)` (returning `StepResult` with `StepFault` flags: `FaultReservedOpcode` for `0xA5`, `FaultSPOverflow`/`FaultSPUnderflow`, `FaultSPBankCollision` against the active `PSW.RS1:RS0` register bank, `FaultStrayRETI`, `FaultUnmappedFetch` checked by `CodeFetchValid` provenance rather than opcode `0xFF`, and `FaultBankStackRange` from `SFR_BANK_RET`, plus `IRQTaken`/`IRQVector`). Observer state is excluded from `WriteStateHash`/`StateDigest` and disabled when no hook is installed.
 
 ---
 
