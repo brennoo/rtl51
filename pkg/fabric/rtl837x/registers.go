@@ -206,7 +206,7 @@ const (
 	MIBDropEvents         = 13 // high: dot3OutPauseFrames, low: etherStatsDropEvents
 	MIBTxGoodCnt          = 46
 	MIBRxGoodCnt          = 47
-	MIBErrorCnt           = 48 // high: RxErrorCnt, low: TxErrorCnt; emulated links carry no bad frames
+	MIBErrorCnt           = 48 // high: RxErrorCnt (malformed <14B / truncated-tag runts), low: TxErrorCnt
 
 	mibIDs    = 64 // MIB_ID is a 6-bit field
 	ethFCSLen = 4  // counted in octets, but not carried by emulated frames
@@ -239,6 +239,9 @@ type ASIC struct {
 
 	// MIB holds per-port counters by hardware MIB_ID; ids without a MIB* constant above stay zero.
 	MIB [CPUPort + 1][mibIDs]uint64
+	// Consumed counts frames consumed internally by the switchcore (own RLDP probes) per ingress port
+	// so per-ingress-port MIB conservation can be verified directly.
+	Consumed [CPUPort + 1]uint64
 
 	highestL2Idx int    // highest valid L2Table index, bounds L2 scans; maintained by putL2
 	rngState     uint32 // deterministic xorshift32 backing RegRandNum0/1
@@ -421,6 +424,7 @@ func (a *ASIC) Reset() {
 	clear(a.VLANTable[:])
 	clear(a.L2Table[:])
 	clear(a.MIB[:])
+	clear(a.Consumed[:])
 	clear(a.SDSRegs)
 	clear(a.PHYRegs)
 	clear(a.PHYSRAM)
@@ -429,7 +433,6 @@ func (a *ASIC) Reset() {
 	a.portAdminDisabled = 0
 	a.initDefaults()
 	a.refreshAllFrontPorts()
-	a.Regs[RegIntrLinkSts] = 0
 }
 
 func (a *ASIC) initDefaults() {
@@ -760,6 +763,13 @@ func (a *ASIC) CountInDiscard(p uint8) {
 	}
 }
 
+// CountRXError increments the high 32 bits (RxErrorCnt) of MIBErrorCnt for malformed runts on active ports.
+func (a *ASIC) CountRXError(p uint8) {
+	if p <= CPUPort {
+		a.MIB[p][MIBErrorCnt] += 1 << 32
+	}
+}
+
 // ReadReg reads a 32-bit Switchcore register.
 func (a *ASIC) ReadReg(reg uint16) uint32 {
 	if a.OnRegRead != nil {
@@ -924,6 +934,7 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 	case RegStatReset:
 		if (val & 1) != 0 {
 			a.MIB = [CPUPort + 1][mibIDs]uint64{}
+			clear(a.Consumed[:])
 			a.Regs[RegStatReset] = val &^ 1
 		}
 
@@ -931,6 +942,7 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 		if (val & 0x10) != 0 {
 			if port := val & 0x0F; port <= CPUPort {
 				a.MIB[port] = [mibIDs]uint64{}
+				a.Consumed[port] = 0
 			}
 			a.Regs[RegStatPortReset] = val &^ 0x10
 		}

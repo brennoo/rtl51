@@ -167,5 +167,11 @@ func TestFrameParseClassifyAndEncode(t *testing.T) {
 		if got := uf.EncodeEgress(EgressTagKeepFormat, 20, false, false); len(got) != 60 || binary.BigEndian.Uint16(got[12:14]) != 0x0800 {
 			t.Fatalf("EgressTagKeepFormat untagged: len=%d hdr=%x", len(got), got[:16])
 		}
+		if got := uf.EncodeEgress(EgressTagRealKeepFormat, 20, false, false); len(got) != 60 || !bytes.Equal(got[:20], rawUntagged) {
+			t.Fatalf("EgressTagRealKeepFormat short frame not padded to 60B: len=%d", len(got))
+		}
+		if got := uf.EncodeEgress(EgressTagOriginal, 20, true, true); len(got) != 60 || !bytes.Equal(got[:20], rawUntagged) {
+			t.Fatalf("keep=true short frame not padded to 60B: len=%d", len(got))
+		}
 	})
 }

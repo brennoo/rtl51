@@ -58,6 +58,7 @@ func New(cfg fabric.Config, cb fabric.Callbacks) *Fabric {
 	nic.Core().SetTracer(cfg.Tracer)
 	sw := NewSwitch(asic)
 	if cfg.SwitchMAC != ([6]byte{}) {
+		sw.baseMAC = cfg.SwitchMAC
 		sw.MAC = cfg.SwitchMAC
 	}
 
@@ -150,7 +151,24 @@ func (f *Fabric) SetPortSpeed(port uint8, speed soc.PortSpeed) {
 	f.ASIC.SetPortPeerSpeed(port, speed)
 }
 
-// IngressActive reports whether port is an existing, admin-enabled front chip port.
+// PortAttachedMask returns the bitmask of valid front chip ports currently attached.
+func (f *Fabric) PortAttachedMask() uint16 {
+	return f.ASIC.PortAttachedMask()
+}
+
+// LinkUpMask returns the bitmask of valid chip ports currently reporting link up,
+// always including internal CPUPort.
+func (f *Fabric) LinkUpMask() uint16 {
+	return f.ASIC.LinkUpMask()
+}
+
+// AdminEnabledMask returns the bitmask of valid chip ports not administratively disabled,
+// always including CPUPort.
+func (f *Fabric) AdminEnabledMask() uint16 {
+	return f.ASIC.AdminEnabledMask()
+}
+
+// IngressActive reports whether port is an existing, admin-enabled, link-up front chip port.
 func (f *Fabric) IngressActive(port uint8) bool {
 	return port < CPUPort && (f.Switch.activePorts()>>port)&1 != 0
 }
@@ -224,6 +242,10 @@ func (f *Fabric) WriteStateHash(h hash.Hash) {
 			binary.LittleEndian.PutUint64(buf[:8], a.MIB[p][id])
 			_, _ = h.Write(buf[:8])
 		}
+	}
+	for p := range a.Consumed {
+		binary.LittleEndian.PutUint64(buf[:8], a.Consumed[p])
+		_, _ = h.Write(buf[:8])
 	}
 	binary.LittleEndian.PutUint64(buf[:8], uint64(a.highestL2Idx))
 	binary.LittleEndian.PutUint32(buf[8:12], a.rngState)

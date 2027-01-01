@@ -3,6 +3,8 @@ package rtl837x
 import (
 	"encoding/binary"
 	"io"
+	"math/bits"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/brennoo/rtl51/pkg/fabric"
@@ -286,8 +288,8 @@ func FuzzClockAndEX0State(f *testing.F) {
 				if got := a.CyclesPerSecond(); got != CyclesPerSecond {
 					t.Fatalf("after Reset CyclesPerSecond() = %d, want %d", got, CyclesPerSecond)
 				}
-				if got := a.ReadReg(RegIntrLinkSts); got != 0 {
-					t.Fatalf("after Reset RegIntrLinkSts = 0x%03X, want 0", got)
+				if wantSts := a.ReadReg(RegLinksSts) & uint32(frontPorts); a.ReadReg(RegIntrLinkSts) != wantSts {
+					t.Fatalf("after Reset RegIntrLinkSts = 0x%03X, want 0x%03X", a.ReadReg(RegIntrLinkSts), wantSts)
 				}
 				if a.EX0Pending() {
 					t.Fatal("after Reset EX0Pending() = true, want false")
@@ -309,4 +311,423 @@ func FuzzClockAndEX0State(f *testing.F) {
 			}
 		}
 	})
+}
+
+func runRTL837xForwardingInvariants(t *testing.T, chipSel byte, ops []byte) {
+	t.Helper()
+	swMAC := [6]byte{0x02, 0x50, 0x45, 0x00, 0x00, 0x99}
+	fab := newFuzzFabric(t, chipSel, swMAC, nil)
+	a, sw := fab.ASIC, fab.Switch
+	programVendorRegs(a)
+	a.WriteReg(RegSMIPortMask, 0xFF)
+	chipMask := ChipPortMask(a.chipID)
+	frontMask := FrontPortMask(a.chipID)
+	for p := range uint8(CPUPort) {
+		if frontMask>>p&1 != 0 {
+			a.SetPortAttached(p, true)
+		}
+	}
+
+	var shadowEmitted [numChipPorts]uint64
+	var shadowRXErr [numChipPorts]uint64
+	var shadowTotalEgress [numChipPorts]uint64
+	var shadowConsumed [numChipPorts]uint64
+	var shadowTXDrop [numChipPorts]uint64
+
+	clearShadows := func() {
+		clear(shadowEmitted[:])
+		clear(shadowRXErr[:])
+		clear(shadowTotalEgress[:])
+		clear(shadowConsumed[:])
+		clear(shadowTXDrop[:])
+	}
+
+	checkAllMIB := func() {
+		for p := range uint8(numChipPorts) {
+			m := &a.MIB[p]
+			inSum := m[MIBIfInUcastPkts] + m[MIBIfInMulticastPkts] + m[MIBIfInBroadcastPkts]
+			if m[MIBRxGoodCnt] != inSum {
+				t.Fatalf("port %d MIBRxGoodCnt=%d != inSum=%d", p, m[MIBRxGoodCnt], inSum)
+			}
+			inDisc := uint64(uint32(m[MIBOutDiscards]))
+			if m[MIBRxGoodCnt] != shadowEmitted[p]+a.Consumed[p]+inDisc {
+				t.Fatalf("port %d ingress conservation failed: rx=%d != emitted=%d + consumed=%d + inDisc=%d",
+					p, m[MIBRxGoodCnt], shadowEmitted[p], a.Consumed[p], inDisc)
+			}
+			if a.Consumed[p] != shadowConsumed[p] {
+				t.Fatalf("port %d Consumed=%d != shadow=%d", p, a.Consumed[p], shadowConsumed[p])
+			}
+			if m[MIBErrorCnt]>>32 != shadowRXErr[p] {
+				t.Fatalf("port %d RxErrorCnt=%d != shadow=%d", p, m[MIBErrorCnt]>>32, shadowRXErr[p])
+			}
+			outSum := m[MIBIfOutUcastPkts] + m[MIBIfOutMulticastPkts] + m[MIBIfOutBroadcastPkts]
+			if m[MIBTxGoodCnt] != outSum {
+				t.Fatalf("port %d MIBTxGoodCnt=%d != outSum=%d", p, m[MIBTxGoodCnt], outSum)
+			}
+			outDisc := m[MIBOutDiscards] >> 32
+			if m[MIBTxGoodCnt]+outDisc != shadowTotalEgress[p] {
+				t.Fatalf("port %d egress conservation failed: tx=%d + txDrop=%d != totalEgress=%d",
+					p, m[MIBTxGoodCnt], outDisc, shadowTotalEgress[p])
+			}
+		}
+	}
+
+	checkNoOwnMACLearned := func() {
+		for i := range a.highestL2Idx + 1 {
+			rec := a.L2Table[i]
+			if !l2RecValid(rec) || l2KindOf(rec) != l2Unicast || (rec[2]>>16)&1 != 0 {
+				continue
+			}
+			mac := [6]byte{byte(rec[1] >> 8), byte(rec[1]), byte(rec[0] >> 24), byte(rec[0] >> 16), byte(rec[0] >> 8), byte(rec[0])}
+			if mac == sw.MAC {
+				t.Fatalf("switch MAC %x dynamically learned at slot %d", mac, i)
+			}
+		}
+	}
+
+	checkEgressCommon := func(srcPort uint8, out []soc.Egress, allow0 bool, tagMask uint16, isoMask uint16, vid uint16, isTrap bool) {
+		var seen uint16
+		active := sw.activePorts()
+		msti := sw.vlanMSTI(vid)
+		srcTrunk := a.trunkOf(srcPort)
+		groups := a.lagGroups()
+		for _, e := range out {
+			if e.Port >= numChipPorts || chipMask>>e.Port&1 == 0 {
+				t.Fatalf("invalid egress port %d (chipMask=%#x)", e.Port, chipMask)
+			}
+			if len(e.Frame) < 60 {
+				t.Fatalf("short egress frame len=%d on port %d", len(e.Frame), e.Port)
+			}
+			if active>>e.Port&1 == 0 {
+				t.Fatalf("egress to inactive/link-down port %d (active=%#x)", e.Port, active)
+			}
+			if seen>>e.Port&1 != 0 {
+				t.Fatalf("duplicate egress port %d in %+v", e.Port, out)
+			}
+			seen |= 1 << e.Port
+			if e.Port == srcPort {
+				t.Fatalf("hairpin egress on port %d (reason=0x%02X)", srcPort, e.Reason)
+			}
+			if srcPort < CPUPort && srcTrunk>>e.Port&1 != 0 {
+				t.Fatalf("same-trunk egress src=%d dst=%d (trunk=%#x reason=0x%02X)", srcPort, e.Port, srcTrunk, e.Reason)
+			}
+			if allow0 && (e.Port == CPUPort || tagMask>>e.Port&1 == 0) {
+				t.Fatalf("CPUTX ALLOW=0 escaped mask=%#x to port %d", tagMask, e.Port)
+			}
+			if !allow0 && !isTrap && e.Port < CPUPort {
+				if sw.stpState(e.Port, msti) != fabric.STPForwarding {
+					t.Fatalf("non-trap egress to non-forwarding port %d on MSTI %d (state=%d)", e.Port, msti, sw.stpState(e.Port, msti))
+				}
+				if srcPort < CPUPort && isoMask>>e.Port&1 == 0 {
+					t.Fatalf("non-trap egress violated isolation src=%d dst=%d (iso=%#x)", srcPort, e.Port, isoMask)
+				}
+			}
+			shadowTotalEgress[e.Port]++
+			if (shadowTotalEgress[e.Port]+uint64(e.Port))%11 == 0 {
+				a.CountTXDrop(e.Port)
+				shadowTXDrop[e.Port]++
+			} else {
+				a.CountTX(e.Port, e.Frame)
+			}
+		}
+		if !allow0 && !isTrap && len(out) > 1 {
+			for g := range trkGroups {
+				m := groups[g].Members
+				if m == 0 || (srcPort < CPUPort && m>>srcPort&1 != 0) {
+					continue
+				}
+				overlap := false
+				for h := range trkGroups {
+					if h != g && groups[h].Members&m != 0 {
+						overlap = true
+						break
+					}
+				}
+				if !overlap && bits.OnesCount16(seen&m) > 1 {
+					t.Fatalf("disjoint trunk group %d (%#x) emitted multiple members in %#x", g, m, seen)
+				}
+			}
+		}
+	}
+
+	macs := [][6]byte{
+		{0x02, 0, 0, 0, 0, 0x01},
+		{0x02, 0, 0, 0, 0, 0x02},
+		{0x02, 0, 0, 0, 0, 0x03},
+		{0x02, 0, 0, 0, 0, 0x04},
+		{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+		{0x01, 0x80, 0xC2, 0x00, 0x00, 0x00},
+		{0x01, 0x80, 0xC2, 0x00, 0x00, 0x02},
+		{0x01, 0x80, 0xC2, 0x00, 0x00, 0x03},
+		{0x01, 0x00, 0x5E, 0x01, 0x02, 0x03},
+		swMAC,
+	}
+	vids := []uint16{0, 1, 10, 20, 4095}
+
+	buildFrame := func(b []byte) []byte {
+		dst := macs[int(b[0])%len(macs)]
+		src := macs[int(b[1])%len(macs)]
+		tagged := b[2]&1 != 0
+		var flen int
+		switch b[3] % 5 {
+		case 0:
+			flen = int(b[4] % 18) // includes runts (<14B and truncated 16B tagged)
+		case 1:
+			flen = 14 + int(b[4]%46) // short 14..59B
+		case 2:
+			flen = 60
+		case 3:
+			flen = 60 + int(b[4]%64)
+		default:
+			flen = 1510 + int(b[4]%20)
+		}
+		if flen < 6 {
+			return make([]byte, flen)
+		}
+		raw := make([]byte, max(flen, 14))
+		copy(raw[0:6], dst[:])
+		if len(raw) >= 12 {
+			copy(raw[6:12], src[:])
+		}
+		if tagged && len(raw) >= 18 {
+			binary.BigEndian.PutUint16(raw[12:14], 0x8100)
+			binary.BigEndian.PutUint16(raw[14:16], vids[int(b[5])%len(vids)])
+			etype := uint16(0x0800)
+			if b[2]&2 != 0 {
+				etype = 0x8809
+			}
+			binary.BigEndian.PutUint16(raw[16:18], etype)
+			if etype == 0x0800 && len(raw) >= 42 && dst[0] == 0x01 && dst[1] == 0x00 && dst[2] == 0x5E {
+				raw[18] = 0x45
+				binary.BigEndian.PutUint16(raw[20:22], 28)
+				raw[27] = 2
+				raw[38] = 0x16
+			}
+		} else if len(raw) >= 14 {
+			etype := uint16(0x0806)
+			if b[2]&2 != 0 {
+				etype = 0x0800
+			}
+			binary.BigEndian.PutUint16(raw[12:14], etype)
+			if etype == 0x0800 && len(raw) >= 38 && dst[0] == 0x01 && dst[1] == 0x00 && dst[2] == 0x5E {
+				raw[14] = 0x45
+				binary.BigEndian.PutUint16(raw[16:18], 28)
+				raw[23] = 2
+				raw[34] = 0x16
+			}
+		}
+		return raw[:flen]
+	}
+
+	for i := 0; i+8 <= len(ops); i += 8 {
+		op := ops[i] % 10
+		arg := ops[i+1 : i+8]
+		switch {
+		case op <= 4: // Ingress
+			port := arg[0] % (numChipPorts + 1)
+			raw := buildFrame(arg[1:7])
+			activeBefore := fab.IngressActive(port)
+			var rxBefore, errBefore, discBefore uint64
+			if port <= CPUPort {
+				rxBefore = a.MIB[port][MIBRxGoodCnt]
+				errBefore = a.MIB[port][MIBErrorCnt] >> 32
+				discBefore = uint64(uint32(a.MIB[port][MIBOutDiscards]))
+			}
+			consumedBefore := uint64(0)
+			if port <= CPUPort {
+				consumedBefore = a.Consumed[port]
+			}
+
+			out := sw.Ingress(port, raw)
+			if !activeBefore {
+				if len(out) != 0 {
+					t.Fatalf("inactive port %d produced egress: %+v", port, out)
+				}
+				if port <= CPUPort && (a.MIB[port][MIBRxGoodCnt] != rxBefore || a.MIB[port][MIBErrorCnt]>>32 != errBefore || uint64(uint32(a.MIB[port][MIBOutDiscards])) != discBefore) {
+					t.Fatalf("inactive port %d modified MIB", port)
+				}
+				break
+			}
+			f, parsed := fabric.ParseFrame(raw)
+			if !parsed {
+				if len(out) != 0 {
+					t.Fatalf("runt on port %d produced egress: %+v", port, out)
+				}
+				shadowRXErr[port]++
+				break
+			}
+			consumedDelta := a.Consumed[port] - consumedBefore
+			shadowConsumed[port] += consumedDelta
+			if len(out) > 0 {
+				shadowEmitted[port]++
+			}
+			vid, _ := sw.frameVID(port, &f)
+			st := sw.stpState(port, sw.vlanMSTI(vid))
+			if st != fabric.STPForwarding && st != fabric.STPLearning && !fabric.IsBPDU(f.Dst()) && len(out) != 0 {
+				t.Fatalf("non-forwarding port %d (st=%d) emitted non-BPDU: %+v", port, st, out)
+			}
+			extTarget := uint8(a.Regs[RegExtCPUCtrl] & ExtCPUPortMask)
+			isTrap := false
+			for _, e := range out {
+				if e.Reason != 0 || (len(out) == 1 && (e.Port == CPUPort || e.Port == extTarget) && a.Regs[RegL2PortLimitAct]&L2LimitActMask == L2LimitActTrap) {
+					isTrap = true
+				}
+			}
+			isoMask := uint16(a.Regs[RegPortIsolation+4*uint16(port)])
+			checkEgressCommon(port, out, false, 0, isoMask, vid, isTrap)
+
+		case op <= 6: // CPUTX
+			allow0 := arg[0]&1 != 0
+			hasTag := arg[0]&2 != 0
+			keep := arg[0]&4 != 0
+			tagMask := binary.LittleEndian.Uint16(arg[1:3]) & allPorts
+			var flags uint16
+			if keep {
+				flags = soc.CPUTagKeep
+			}
+			raw := buildFrame(append([]byte{arg[3], arg[4], arg[5], arg[6], arg[0], arg[1]}, arg[2]))
+			out := sw.CPUTX(raw, soc.CPUTag{Allow: !allow0, Flags: flags, PortMask: tagMask}, hasTag)
+			f, parsed := fabric.ParseFrame(raw)
+			if !parsed {
+				if len(out) != 0 {
+					t.Fatalf("CPUTX runt produced egress: %+v", out)
+				}
+				shadowRXErr[CPUPort]++
+				break
+			}
+			if len(out) > 0 {
+				shadowEmitted[CPUPort]++
+			}
+			vid, _ := sw.frameVID(CPUPort, &f)
+			checkEgressCommon(CPUPort, out, hasTag && allow0, tagMask, allPorts, vid, false)
+
+		case op == 7: // SecondTick
+			out := fab.SecondTick()
+			for _, e := range out {
+				if e.Port >= CPUPort || sw.activePorts()>>e.Port&1 == 0 || len(e.Frame) < 60 {
+					t.Fatalf("invalid RLDP egress %+v (active=%#x)", e, sw.activePorts())
+				}
+			}
+
+		case op == 8: // Reconfigure forwarding regs / port states
+			switch arg[0] % 12 {
+			case 0: // Attach/detach
+				p := arg[1] % CPUPort
+				a.SetPortAttached(p, arg[2]&1 != 0)
+			case 1: // Admin enable/disable via PHY power-down
+				p := arg[1] % CPUPort
+				val := uint16(0x2058)
+				if arg[2]&1 != 0 {
+					val = 0x2858
+				}
+				a.WriteSMI(1<<p, 31, 0xA610, val)
+			case 2: // VLAN table
+				v := vids[int(arg[1])%len(vids)]
+				mbr := uint32(binary.LittleEndian.Uint16(arg[2:4]) & allPorts)
+				untag := uint32(binary.LittleEndian.Uint16(arg[4:6]) & allPorts)
+				msti := uint32(arg[6]&3) << 20
+				ivl := uint32(arg[2]&1) * VLANTableIVLBit
+				a.VLANTable[v] = ivl | msti | (untag << 10) | mbr
+			case 3: // STP state
+				msti := uint16(arg[1] & 3)
+				a.Regs[RegMSTPState+4*msti] = binary.LittleEndian.Uint32(arg[2:6])
+			case 4: // Port isolation
+				p := uint16(arg[1] % CPUPort)
+				a.Regs[RegPortIsolation+4*p] = uint32(binary.LittleEndian.Uint16(arg[2:4]) & allPorts)
+			case 5: // Trunk groups (including overlapping)
+				g := uint16(arg[1] % trkGroups)
+				a.Regs[RegTrkMbrCtrl+4*g] = uint32(binary.LittleEndian.Uint16(arg[2:4]) & frontPorts)
+				a.Regs[RegTrkHashCtrl+4*g] = uint32(arg[4] & 0x7F)
+			case 6: // Ext CPU trap target / tag ctrl
+				a.Regs[RegExtCPUCtrl] = uint32(arg[1]) & ExtCPUPortMask
+				a.Regs[RegCPUTagCtrl] = uint32(arg[2] & 0x3)
+			case 7: // VLAN ctrl / AFT / EGR tag / PVID
+				a.Regs[RegVLANCtrl] = uint32(arg[1] & 0x05)
+				a.Regs[RegVLANPortAFT] = uint32(binary.LittleEndian.Uint16(arg[2:4]))
+				a.Regs[RegVLANPortEgrTag] = uint32(binary.LittleEndian.Uint16(arg[4:6]))
+			case 8: // RMA / IGMP / ACL
+				if reg, ok := RMARegForIndex(arg[1] % 0x04); ok {
+					a.Regs[reg] = uint32(arg[2]&3) << 4
+				}
+				p := uint16(arg[3] % CPUPort)
+				a.Regs[RegIGMPPortCtrl+4*p] = uint32(arg[4])
+				a.Regs[RegIGMPTrapCtrl] = uint32(arg[5]&3) << 16
+				a.Regs[RegACLActCtrl+4*aclRuleBPDU] = uint32(arg[6]&1) * 0x24
+			case 9: // RLDP / learn limit / max len
+				a.Regs[RegRLDPCtrl] = uint32(arg[1] & 1)
+				a.Regs[RegRLDPTimeCtrl] = 1000
+				p := uint16(arg[2] % CPUPort)
+				a.Regs[RegL2PortLearnLimit+4*p] = uint32(arg[3] % 8)
+				a.Regs[RegL2PortLimitAct] = uint32(arg[4] % 3)
+				a.Regs[RegMACL2PortMaxLen+(p<<8)] = (uint32(60+int(arg[5])*8) << 14) | uint32(60+int(arg[5])*8)
+			case 10: // Stat reset
+				if arg[1]&1 != 0 {
+					a.WriteReg(RegStatReset, 1)
+					clearShadows()
+				} else {
+					p := arg[2] % numChipPorts
+					a.WriteReg(RegStatPortReset, 0x10|uint32(p))
+					shadowEmitted[p] = 0
+					shadowRXErr[p] = 0
+					shadowTotalEgress[p] = 0
+					shadowConsumed[p] = 0
+					shadowTXDrop[p] = 0
+				}
+			case 11: // L2 flush
+				a.Regs[RegL2FlushMode] = uint32(arg[1] & 7)
+				a.WriteReg(RegL2FlushCtrl, 0x10000|uint32(binary.LittleEndian.Uint16(arg[2:4])&allPorts))
+			}
+
+		case op == 9: // Reset
+			fab.Reset()
+			clearShadows()
+			programVendorRegs(a)
+			if wantSts := a.ReadReg(RegLinksSts) & uint32(frontPorts); a.ReadReg(RegIntrLinkSts) != wantSts {
+				t.Fatalf("post-reset RegIntrLinkSts = %#x, want %#x", a.ReadReg(RegIntrLinkSts), wantSts)
+			}
+			if sw.MAC != swMAC {
+				t.Fatalf("post-reset Switch.MAC = %x, want %x", sw.MAC, swMAC)
+			}
+		}
+
+		checkAllMIB()
+		checkL2Counters(t, a)
+		checkNoOwnMACLearned()
+	}
+}
+
+func FuzzSwitchForwardingInvariants(f *testing.F) {
+	f.Add(byte(0), []byte{
+		0, 1, 0, 1, 0, 1, 2, 0,
+		0, 2, 4, 0, 2, 0, 1, 0,
+		8, 5, 0, 0x06, 0x00, 0x02, 0, 0,
+		8, 5, 1, 0x0C, 0x00, 0x02, 0, 0,
+		0, 1, 5, 1, 2, 0, 0, 0,
+		5, 1, 0xFF, 0x03, 0, 1, 2, 0,
+		7, 0, 0, 0, 0, 0, 0, 0,
+		9, 0, 0, 0, 0, 0, 0, 0,
+	})
+	f.Add(byte(1), []byte{
+		8, 6, 4, 0x03, 0, 0, 0, 0,
+		0, 4, 5, 0, 1, 0, 0, 0,
+		0, 4, 8, 1, 2, 10, 1, 0,
+		8, 10, 1, 0, 0, 0, 0, 0,
+	})
+	f.Fuzz(func(t *testing.T, chipSel byte, ops []byte) {
+		if len(ops) > 2048 {
+			return
+		}
+		runRTL837xForwardingInvariants(t, chipSel, ops)
+	})
+}
+
+func TestSwitchForwardingInvariants(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0x8373_4242, 0xDEAD_BEEF))
+	for _, chipSel := range []byte{0, 1} {
+		ops := make([]byte, 2000*8)
+		for i := range ops {
+			ops[i] = byte(rng.UintN(256))
+		}
+		runRTL837xForwardingInvariants(t, chipSel, ops)
+	}
 }

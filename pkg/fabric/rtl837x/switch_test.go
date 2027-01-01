@@ -60,11 +60,18 @@ func programVendorRegs(a *ASIC) {
 	a.Regs[RegVLANPortEgrTag] = 0
 }
 
-// newVendorSwitch programs the forwarding registers as vendor firmware leaves them after boot [PROBE].
+// newVendorSwitch programs the forwarding registers as vendor firmware leaves them after boot [PROBE]
+// and attaches all valid front ports with clean RegIntrLinkSts so forwarding tests start on live links.
 func newVendorSwitch(t *testing.T, chipID uint32) (*Switch, *ASIC) {
 	t.Helper()
 	a := NewASIC(chipID)
 	programVendorRegs(a)
+	for p := range uint8(CPUPort) {
+		if ChipPortMask(chipID)>>p&1 != 0 {
+			a.SetPortAttached(p, true)
+		}
+	}
+	a.Regs[RegIntrLinkSts] = 0
 	return NewSwitch(a), a
 }
 
@@ -919,6 +926,10 @@ func TestSwitchLAG(t *testing.T) {
 			t.Fatalf("link-down member: unicast to B = 0x%03X, want port 2", got)
 		}
 	}
+	if got := egressMask(sw.CPUTX(eth(rma(0x02), macSw, -1, 0x8809), soc.CPUTag{PortMask: lag}, true)); got != 1<<2 {
+		t.Fatalf("ALLOW=0 CPU TX with port 1 link-down = 0x%03X, want port 2 only", got)
+	}
+	a.SetPortAttached(1, true)
 	if got := egressMask(sw.CPUTX(eth(rma(0x02), macSw, -1, 0x8809), soc.CPUTag{PortMask: lag}, true)); got != lag {
 		t.Fatalf("ALLOW=0 CPU TX = 0x%03X, want both members", got)
 	}
@@ -1411,8 +1422,8 @@ func TestSwitchMaxFrameLengthEnforcement(t *testing.T) {
 	if out := sw.Ingress(1, dropUntagged); out != nil {
 		t.Fatalf("101B wire-length untagged frame forwarded: %+v", out)
 	}
-	if a.MIB[1][MIBRxGoodCnt] != 1 {
-		t.Fatalf("oversize frame incremented MIBRxGoodCnt = %d, want 1", a.MIB[1][MIBRxGoodCnt])
+	if a.MIB[1][MIBRxGoodCnt] != 2 {
+		t.Fatalf("port 1 MIBRxGoodCnt = %d, want 2 (1 passed + 1 oversize)", a.MIB[1][MIBRxGoodCnt])
 	}
 	if got := uint32(a.MIB[1][MIBOutDiscards]); got != 1 {
 		t.Fatalf("oversize frame CountInDiscard = %d, want 1", got)
@@ -1448,6 +1459,9 @@ func TestSwitchMaxFrameLengthEnforcement(t *testing.T) {
 	a.Regs[RegMACL2PortMaxLen+(CPUPort<<8)] = (80 << 14) | 80
 	if out := sw.CPUTX(passUntagged, soc.CPUTag{}, false); out != nil {
 		t.Fatalf("oversize CPUTX forwarded past 0x1B50 limit: %+v", out)
+	}
+	if a.MIB[CPUPort][MIBRxGoodCnt] != 1 {
+		t.Fatalf("CPU oversize MIBRxGoodCnt = %d, want 1", a.MIB[CPUPort][MIBRxGoodCnt])
 	}
 	if got := uint32(a.MIB[CPUPort][MIBOutDiscards]); got != 1 {
 		t.Fatalf("CPU oversize CountInDiscard = %d, want 1", got)

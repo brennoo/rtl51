@@ -61,32 +61,32 @@ func SelectLAGMember(candidates, linkUp uint16, hash uint32) uint16 {
 }
 
 // ApplyLAG enforces LAG egress rules on dstMask: frames arriving on a trunk member never
-// return to that trunk, and any other trunk in dstMask collapses to one hash-selected member
-// chosen from m & candidates (or drops that trunk if no candidate is eligible).
+// return to that trunk (including the union of all overlapping groups containing srcPort),
+// and any other trunk in dstMask collapses to one hash-selected member chosen from
+// m & candidates (or drops that trunk if no candidate is eligible).
 func ApplyLAG(srcPort uint8, f *Frame, groups []LAGGroup, dstMask, candidates, linkUp uint16) uint16 {
+	srcTrunk := TrunkOf(groups, srcPort)
+	dstMask &^= srcTrunk
+	candidates &^= srcTrunk
 	for _, g := range groups {
-		m := g.Members
-		switch {
-		case m == 0:
-		case (m>>srcPort)&1 != 0:
-			dstMask &^= m
-		case dstMask&m != 0:
+		if m := g.Members; dstMask&m != 0 {
 			picked := SelectLAGMember(m&candidates, linkUp, LAGHash(srcPort, f, g.HashSel))
 			dstMask = (dstMask &^ m) | picked
 		}
 	}
-	return dstMask
+	return dstMask &^ srcTrunk
 }
 
-// TrunkOf returns the member bitmask of the first trunk group containing port, or 0 if none.
+// TrunkOf returns the union of member bitmasks across all trunk groups containing port, or 0 if none.
 func TrunkOf(groups []LAGGroup, port uint8) uint16 {
 	if port >= 16 {
 		return 0
 	}
+	var union uint16
 	for _, g := range groups {
 		if (g.Members>>port)&1 != 0 {
-			return g.Members
+			union |= g.Members
 		}
 	}
-	return 0
+	return union
 }

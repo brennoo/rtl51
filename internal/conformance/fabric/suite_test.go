@@ -118,7 +118,15 @@ func runFabricConformance(t *testing.T, target fabricTarget) {
 			if got := f.SwitchMAC(); got != nextMAC {
 				t.Fatalf("SwitchMAC() after SetSwitchMAC = %x, want %x", got, nextMAC)
 			}
+			if target.Family == chip.FamilyRTL837x {
+				for _, p := range []uint8{target.PortA, target.PortB, target.PortC} {
+					if f.IngressActive(p) {
+						t.Fatalf("IngressActive(%d) = true before Attach", p)
+					}
+				}
+			}
 			for _, p := range []uint8{target.PortA, target.PortB, target.PortC} {
+				f.SetPortAttached(p, true)
 				if !f.IngressActive(p) {
 					t.Fatalf("IngressActive(%d) = false, want true", p)
 				}
@@ -274,9 +282,28 @@ func runFabricConformance(t *testing.T, target fabricTarget) {
 
 		t.Run("PortAdminDisableAndLinkSpeed", func(t *testing.T) {
 			f := newPrepared(t)
+			cpuBit := uint16(1) << target.Model.CPUPort
+			allPorts := target.Model.FrontPortMask | cpuBit
+			if got := f.PortAttachedMask(); got != 0 {
+				t.Fatalf("initial PortAttachedMask() = %#x, want 0", got)
+			}
+			if got := f.LinkUpMask(); got != cpuBit {
+				t.Fatalf("initial LinkUpMask() = %#x, want CPU only %#x", got, cpuBit)
+			}
+			if got := f.AdminEnabledMask(); got != allPorts {
+				t.Fatalf("initial AdminEnabledMask() = %#x, want %#x", got, allPorts)
+			}
+
 			f.SetPortAttached(target.PortA, true)
 			f.SetPortAttached(target.PortB, true)
 			f.SetPortAttached(target.PortC, true)
+			abcMask := uint16(1<<target.PortA) | uint16(1<<target.PortB) | uint16(1<<target.PortC)
+			if got := f.PortAttachedMask(); got != abcMask {
+				t.Fatalf("after attach PortAttachedMask() = %#x, want %#x", got, abcMask)
+			}
+			if got := f.LinkUpMask(); got != abcMask|cpuBit {
+				t.Fatalf("after attach LinkUpMask() = %#x, want %#x", got, abcMask|cpuBit)
+			}
 
 			// Verify SetPortSpeed reflects in switchcore link status registers.
 			for _, spd := range []soc.PortSpeed{soc.Speed10M, soc.Speed100M, soc.Speed1000M} {
@@ -291,6 +318,15 @@ func runFabricConformance(t *testing.T, target fabricTarget) {
 			f.Ingress(target.PortA, makeFrame(bcast, macA, 0x0806))
 			target.SetPortAdmin(f, target.PortA, false)
 
+			if got := f.PortAttachedMask(); got != abcMask {
+				t.Fatalf("admin-disabled PortAttachedMask() = %#x, want %#x", got, abcMask)
+			}
+			if got := f.AdminEnabledMask(); got != allPorts&^(1<<target.PortA) {
+				t.Fatalf("admin-disabled AdminEnabledMask() = %#x, want %#x", got, allPorts&^(1<<target.PortA))
+			}
+			if got := f.LinkUpMask(); got != (abcMask|cpuBit)&^(1<<target.PortA) {
+				t.Fatalf("admin-disabled LinkUpMask() = %#x, want %#x", got, (abcMask|cpuBit)&^(1<<target.PortA))
+			}
 			if f.IngressActive(target.PortA) {
 				t.Fatalf("IngressActive(%d) = true while admin-disabled", target.PortA)
 			}
@@ -318,11 +354,30 @@ func runFabricConformance(t *testing.T, target fabricTarget) {
 
 			// Re-enabling restores link and IngressActive.
 			target.SetPortAdmin(f, target.PortA, true)
+			if got := f.AdminEnabledMask(); got != allPorts {
+				t.Fatalf("re-enabled AdminEnabledMask() = %#x, want %#x", got, allPorts)
+			}
+			if got := f.LinkUpMask(); got != abcMask|cpuBit {
+				t.Fatalf("re-enabled LinkUpMask() = %#x, want %#x", got, abcMask|cpuBit)
+			}
 			if !f.IngressActive(target.PortA) {
 				t.Fatalf("IngressActive(%d) = false after re-enable", target.PortA)
 			}
 			if st := target.ReadPortLink(f, target.PortA); !st.Up {
 				t.Fatalf("re-enabled port %d link down: %+v", target.PortA, st)
+			}
+
+			// Detaching PortC clears it from PortAttachedMask and LinkUpMask while keeping AdminEnabledMask.
+			f.SetPortAttached(target.PortC, false)
+			abMask := uint16(1<<target.PortA) | uint16(1<<target.PortB)
+			if got := f.PortAttachedMask(); got != abMask {
+				t.Fatalf("detached PortC PortAttachedMask() = %#x, want %#x", got, abMask)
+			}
+			if got := f.LinkUpMask(); got != abMask|cpuBit {
+				t.Fatalf("detached PortC LinkUpMask() = %#x, want %#x", got, abMask|cpuBit)
+			}
+			if got := f.AdminEnabledMask(); got != allPorts {
+				t.Fatalf("detached PortC AdminEnabledMask() = %#x, want %#x", got, allPorts)
 			}
 
 			// Reset clears admin-disable and preserves attachment + simulated peer speed.
@@ -331,6 +386,15 @@ func runFabricConformance(t *testing.T, target fabricTarget) {
 			f.Reset()
 			if target.PrepareL2 != nil {
 				target.PrepareL2(f)
+			}
+			if got := f.PortAttachedMask(); got != abMask {
+				t.Fatalf("post-Reset PortAttachedMask() = %#x, want %#x", got, abMask)
+			}
+			if got := f.AdminEnabledMask(); got != allPorts {
+				t.Fatalf("post-Reset AdminEnabledMask() = %#x, want %#x", got, allPorts)
+			}
+			if got := f.LinkUpMask(); got != abMask|cpuBit {
+				t.Fatalf("post-Reset LinkUpMask() = %#x, want %#x", got, abMask|cpuBit)
 			}
 			if !f.IngressActive(target.PortA) {
 				t.Fatalf("IngressActive(%d) = false after Reset", target.PortA)
@@ -1009,6 +1073,238 @@ func runFabricConformance(t *testing.T, target fabricTarget) {
 			f.Ingress(target.PortA, makeFrame(macB, macA, 0x0800))
 			if buf.Len() != 0 {
 				t.Fatalf("expected zero explain output after SetTracer(nil), got %q", buf.String())
+			}
+		})
+
+		t.Run("VLANEdgeCases", func(t *testing.T) {
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			// VID 4095 (0x0FFF): learning, flooding, and tagging.
+			mbr := uint16(1<<target.PortA) | uint16(1<<target.PortB)
+			target.ConfigureVLAN(f, 4095, mbr, 1<<target.PortA)
+			target.SetPortVLAN(f, target.PortA, 4095, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 4095, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortC, 1, fabric.AcceptAll, true)
+
+			out := f.Ingress(target.PortA, makeTaggedFrame(macB, macA, 4095, 0x0800))
+			if len(out) != 1 || out[0].Port != target.PortB {
+				t.Fatalf("VID 4095 flood from A = %+v, want [Port:%d]", out, target.PortB)
+			}
+			if binary.BigEndian.Uint16(out[0].Frame[12:14]) != 0x8100 || binary.BigEndian.Uint16(out[0].Frame[14:16])&0x0FFF != 4095 {
+				t.Fatalf("VID 4095 tagged egress malformed: %x", out[0].Frame[:18])
+			}
+			if p, ok := target.LookupMAC(f, macA, 4095); !ok || p != target.PortA {
+				t.Fatalf("VID 4095 LookupMAC(macA) = (%d, %v), want (%d, true)", p, ok, target.PortA)
+			}
+
+			// 0x88A8/QinQ frame classifies to PVID and obeys AFT as untagged while preserving inner bytes.
+			qinq := make([]byte, 64)
+			copy(qinq[0:6], macB[:])
+			copy(qinq[6:12], macC[:])
+			binary.BigEndian.PutUint16(qinq[12:14], 0x88A8)
+			binary.BigEndian.PutUint16(qinq[14:16], 100)
+			binary.BigEndian.PutUint16(qinq[16:18], 0x8100)
+			binary.BigEndian.PutUint16(qinq[18:20], 200)
+			binary.BigEndian.PutUint16(qinq[20:22], 0x0800)
+
+			target.SetPortVLAN(f, target.PortA, 4095, fabric.AcceptTaggedOnly, true)
+			if drop := f.Ingress(target.PortA, qinq); len(drop) != 0 {
+				t.Fatalf("AcceptTaggedOnly accepted 0x88A8 QinQ as C-tagged: %+v", drop)
+			}
+			target.SetPortVLAN(f, target.PortA, 4095, fabric.AcceptUntaggedOnly, true)
+			out = f.Ingress(target.PortA, qinq)
+			if len(out) != 1 || out[0].Port != target.PortB {
+				t.Fatalf("AcceptUntaggedOnly QinQ on PVID 4095 = %+v, want [Port:%d]", out, target.PortB)
+			}
+			if binary.BigEndian.Uint16(out[0].Frame[12:14]) != 0x8100 ||
+				binary.BigEndian.Uint16(out[0].Frame[14:16])&0x0FFF != 4095 ||
+				binary.BigEndian.Uint16(out[0].Frame[16:18]) != 0x88A8 ||
+				binary.BigEndian.Uint16(out[0].Frame[20:22]) != 0x8100 {
+				t.Fatalf("QinQ inner bytes altered on egress: %x", out[0].Frame[:24])
+			}
+
+			// AcceptFrameType(3) accepts both tagged and untagged frames.
+			target.SetPortVLAN(f, target.PortA, 4095, fabric.AcceptFrameType(3), true)
+			if out := f.Ingress(target.PortA, makeFrame(macB, macA, 0x0800)); len(out) != 1 || out[0].Port != target.PortB {
+				t.Fatalf("AFT(3) rejected untagged frame: %+v", out)
+			}
+			if out := f.Ingress(target.PortA, makeTaggedFrame(macB, macA, 4095, 0x0800)); len(out) != 1 || out[0].Port != target.PortB {
+				t.Fatalf("AFT(3) rejected tagged frame: %+v", out)
+			}
+		})
+
+		t.Run("RMAOnNonForwardingPorts", func(t *testing.T) {
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			cpuMask := uint16(1) << target.Model.CPUPort
+			mbr := uint16(1<<target.PortA) | uint16(1<<target.PortB) | cpuMask
+			target.ConfigureVLAN(f, 1, mbr, mbr)
+			target.SetPortVLAN(f, target.PortA, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 1, fabric.AcceptAll, true)
+			target.SetRMAAction(f, 0x03, fabric.RMATrap)
+
+			rma03 := makeFrame([6]byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x03}, macA, 0x888E)
+			for _, st := range []fabric.STPState{fabric.STPDisabled, fabric.STPBlocking} {
+				target.SetPortSTPState(f, target.PortA, st)
+				if out := f.Ingress(target.PortA, rma03); len(out) != 0 {
+					t.Fatalf("%v port trapped/forwarded RMA 0x03: %+v", st, out)
+				}
+				if _, ok := target.LookupMAC(f, macA, 1); ok {
+					t.Fatalf("%v port learned SA of RMA 0x03", st)
+				}
+			}
+			target.SetPortSTPState(f, target.PortA, fabric.STPLearning)
+			if out := f.Ingress(target.PortA, rma03); len(out) != 0 {
+				t.Fatalf("Learning port trapped/forwarded RMA 0x03: %+v", out)
+			}
+			if p, ok := target.LookupMAC(f, macA, 1); !ok || p != target.PortA {
+				t.Fatalf("Learning port did not learn SA of RMA 0x03: (%d, %v)", p, ok)
+			}
+		})
+
+		t.Run("L2TableEdgeCases", func(t *testing.T) {
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			mbr := uint16(1<<target.PortA) | uint16(1<<target.PortB) | uint16(1<<target.PortC)
+			target.ConfigureVLAN(f, 1, mbr, mbr)
+			target.SetPortVLAN(f, target.PortA, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortC, 1, fabric.AcceptAll, true)
+
+			// Learn limit on station move: PortB already at limit 1 with macB.
+			target.SetPortLearnLimit(f, target.PortB, 1, true)
+			f.Ingress(target.PortA, makeFrame(bcast, macA, 0x0806))
+			f.Ingress(target.PortB, makeFrame(bcast, macB, 0x0806))
+			if out := f.Ingress(target.PortB, makeFrame(bcast, macA, 0x0806)); len(out) != 0 {
+				t.Fatalf("station move past learn limit with dropOnOver=true was not dropped: %+v", out)
+			}
+			if p, ok := target.LookupMAC(f, macA, 1); !ok || p != target.PortA {
+				t.Fatalf("blocked station move altered macA port = (%d, %v), want (%d, true)", p, ok, target.PortA)
+			}
+			target.SetPortLearnLimit(f, target.PortB, 2, true)
+			if out := f.Ingress(target.PortB, makeFrame(bcast, macA, 0x0806)); len(out) == 0 {
+				t.Fatal("station move under raised limit was dropped")
+			}
+			if p, ok := target.LookupMAC(f, macA, 1); !ok || p != target.PortB {
+				t.Fatalf("macA did not move to PortB after raising limit: (%d, %v)", p, ok)
+			}
+
+			// SA matching a static entry on another port keeps the static entry untouched and forwards normally.
+			target.AddStaticMAC(f, macC, 1, target.PortC)
+			if out := f.Ingress(target.PortA, makeFrame(macB, macC, 0x0800)); len(out) != 1 || out[0].Port != target.PortB {
+				t.Fatalf("frame with SA matching static entry on PortC = %+v, want [Port:%d]", out, target.PortB)
+			}
+			if p, ok := target.LookupMAC(f, macC, 1); !ok || p != target.PortC {
+				t.Fatalf("static entry overwritten by ingress SA on PortA: (%d, %v)", p, ok)
+			}
+		})
+
+		t.Run("LAGAndCPUIsolationEdgeCases", func(t *testing.T) {
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			f.SetPortAttached(target.PortC, true)
+
+			cpuMask := uint16(1) << target.Model.CPUPort
+			mbr := uint16(1<<target.PortA) | uint16(1<<target.PortB) | uint16(1<<target.PortC) | cpuMask
+			target.ConfigureVLAN(f, 1, mbr, mbr)
+			target.SetPortVLAN(f, target.PortA, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortC, 1, fabric.AcceptAll, true)
+
+			// CPU bit passed in trunk mask must be masked out so CPU still receives floods and CPUTX still works.
+			target.SetLAGGroup(f, 0, uint16(1<<target.PortA)|uint16(1<<target.PortB)|cpuMask, fabric.LAGHashSMAC)
+			if got := egressPortMask(f.Ingress(target.PortC, makeFrame(bcast, macA, 0x0806))); got&cpuMask == 0 {
+				t.Fatalf("CPU bit in trunk mask suppressed CPU broadcast copy: mask=%#x", got)
+			}
+			if got := egressPortMask(f.CPUTX(makeFrame(bcast, swMAC, 0x0806), soc.CPUTag{Allow: false, PortMask: 1 << target.PortC}, true)); got != 1<<target.PortC {
+				t.Fatalf("CPU bit in trunk mask blocked CPUTX: %#x", got)
+			}
+			target.SetLAGGroup(f, 0, 0, fabric.LAGHashSMAC)
+
+			// Port isolation omitting CPU bit suppresses broadcast and SwitchMAC unicast to CPU.
+			target.SetPortIsolation(f, target.PortA, uint16(1<<target.PortB)|uint16(1<<target.PortC))
+			if got := egressPortMask(f.Ingress(target.PortA, makeFrame(bcast, macA, 0x0806))); got&cpuMask != 0 {
+				t.Fatalf("isolation omitting CPU leaked broadcast to CPU: %#x", got)
+			}
+			if out := f.Ingress(target.PortA, makeFrame(swMAC, macA, 0x0800)); egressPortMask(out)&cpuMask != 0 {
+				t.Fatalf("isolation omitting CPU leaked SwitchMAC unicast to CPU: %+v", out)
+			}
+		})
+
+		t.Run("IGMPMLDEdgeCases", func(t *testing.T) {
+			f := newPrepared(t)
+			f.SetPortAttached(target.PortA, true)
+			f.SetPortAttached(target.PortB, true)
+			cpuMask := uint16(1) << target.Model.CPUPort
+			mbr := uint16(1<<target.PortA) | uint16(1<<target.PortB) | cpuMask
+			target.ConfigureVLAN(f, 1, mbr, mbr)
+			target.SetPortVLAN(f, target.PortA, 1, fabric.AcceptAll, true)
+			target.SetPortVLAN(f, target.PortB, 1, fabric.AcceptAll, true)
+
+			for _, proto := range []fabric.IGMPProtocol{fabric.IGMPv1, fabric.IGMPv2, fabric.IGMPv3, fabric.MLDv1, fabric.MLDv2} {
+				target.SetIGMPAction(f, target.PortA, proto, fabric.IGMPActionTrap)
+			}
+
+			// Truncated IPv4 IGMP (<8B payload) does not panic or trap as IGMP.
+			truncIGMP := make([]byte, 38)
+			copy(truncIGMP[0:6], []byte{0x01, 0x00, 0x5E, 0x01, 0x02, 0x03})
+			copy(truncIGMP[6:12], macA[:])
+			binary.BigEndian.PutUint16(truncIGMP[12:14], 0x0800)
+			truncIGMP[14] = 0x45
+			binary.BigEndian.PutUint16(truncIGMP[16:18], 24)
+			truncIGMP[23] = 2
+			truncIGMP[34] = 0x16
+			if got := egressPortMask(f.Ingress(target.PortA, truncIGMP)); got&(1<<target.PortB) == 0 {
+				t.Fatalf("truncated IGMP was trapped instead of flooded/dropped gracefully: %#x", got)
+			}
+
+			// IPv4 IGMP with IHL > 5 (IHL=6 with 4B Router Alert option) is classified and trapped.
+			ihl6 := make([]byte, 60)
+			copy(ihl6[0:6], []byte{0x01, 0x00, 0x5E, 0x01, 0x02, 0x03})
+			copy(ihl6[6:12], macA[:])
+			binary.BigEndian.PutUint16(ihl6[12:14], 0x0800)
+			ihl6[14] = 0x46
+			binary.BigEndian.PutUint16(ihl6[16:18], 32)
+			ihl6[23] = 2
+			copy(ihl6[34:38], []byte{0x94, 0x04, 0x00, 0x00}) // Router Alert option
+			ihl6[38] = 0x16
+			if got := egressPortMask(f.Ingress(target.PortA, ihl6)); got != cpuMask {
+				t.Fatalf("IHL=6 IGMPv2 report egress = %#x, want CPU %#x", got, cpuMask)
+			}
+
+			// IPv6 MLDv2 with 8B and 16B Hop-by-Hop headers is trapped; truncated HbH does not panic or trap.
+			for _, hbhLen := range []int{8, 16} {
+				mld := make([]byte, 14+40+hbhLen+28)
+				copy(mld[0:6], []byte{0x33, 0x33, 0x00, 0x00, 0x00, 0x16})
+				copy(mld[6:12], macA[:])
+				binary.BigEndian.PutUint16(mld[12:14], 0x86DD)
+				l3 := mld[14:]
+				l3[0] = 0x60
+				binary.BigEndian.PutUint16(l3[4:6], uint16(hbhLen+28))
+				l3[6] = 0
+				l3[40] = 58
+				l3[41] = uint8(hbhLen/8 - 1)
+				l3[40+hbhLen] = 143 // MLDv2 report
+				if got := egressPortMask(f.Ingress(target.PortA, mld)); got != cpuMask {
+					t.Fatalf("MLDv2 with %dB HbH egress = %#x, want CPU %#x", hbhLen, got, cpuMask)
+				}
+			}
+			truncMLD := make([]byte, 14+40+4)
+			copy(truncMLD[0:6], []byte{0x33, 0x33, 0x00, 0x00, 0x00, 0x16})
+			copy(truncMLD[6:12], macA[:])
+			binary.BigEndian.PutUint16(truncMLD[12:14], 0x86DD)
+			truncMLD[14] = 0x60
+			truncMLD[20] = 0 // Hop-by-Hop, truncated
+			if got := egressPortMask(f.Ingress(target.PortA, truncMLD)); got&(1<<target.PortB) == 0 {
+				t.Fatalf("truncated MLDv2 HbH was trapped instead of forwarded gracefully: %#x", got)
 			}
 		})
 	})

@@ -135,4 +135,47 @@ func TestSelectLAGMemberAndApplyLAG(t *testing.T) {
 	if got := TrunkOf(groups, 16); got != 0 {
 		t.Fatalf("TrunkOf(16) = %#x, want 0", got)
 	}
+
+	// Overlapping trunk groups: TrunkOf returns the union and ApplyLAG never leaks any
+	// source-trunk mate back into dstMask even when a remote group overlaps with it.
+	overlap1 := []LAGGroup{
+		{Members: (1 << 0) | (1 << 1), HashSel: LAGHashSMAC},
+		{Members: (1 << 1) | (1 << 2), HashSel: LAGHashSMAC},
+	}
+	if got := TrunkOf(overlap1, 1); got != (1<<0)|(1<<1)|(1<<2) {
+		t.Fatalf("TrunkOf(overlap1, 1) = %#x, want 0x7", got)
+	}
+	if got := TrunkOf(overlap1, 0); got != (1<<0)|(1<<1) {
+		t.Fatalf("TrunkOf(overlap1, 0) = %#x, want 0x3", got)
+	}
+	for i := range uint8(32) {
+		f := buildIPv4L4Frame([6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, [6]byte{0x02, 0, 0, 0, 2, i}, 17, [4]byte{1, 2, 3, 4}, [4]byte{5, 6, 7, 8}, 1, 2)
+		if got := ApplyLAG(0, &f, overlap1, 0x000F, 0x000F, 0x000F); got&((1<<0)|(1<<1)) != 0 {
+			t.Fatalf("overlap1 src=0 leaked source-trunk member: %#x", got)
+		} else if got != (1<<2)|(1<<3) {
+			t.Fatalf("overlap1 src=0 = %#x, want ports 2 and 3", got)
+		}
+		if got := ApplyLAG(1, &f, overlap1, 0x000F, 0x000F, 0x000F); got != (1 << 3) {
+			t.Fatalf("overlap1 src=1 = %#x, want port 3 only", got)
+		}
+	}
+
+	overlap2 := []LAGGroup{
+		{Members: (1 << 0) | (1 << 1), HashSel: LAGHashSMAC},
+		{Members: (1 << 0) | (1 << 2), HashSel: LAGHashSMAC},
+	}
+	if got := TrunkOf(overlap2, 0); got != (1<<0)|(1<<1)|(1<<2) {
+		t.Fatalf("TrunkOf(overlap2, 0) = %#x, want 0x7", got)
+	}
+	for i := range uint8(32) {
+		f := buildIPv4L4Frame([6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, [6]byte{0x02, 0, 0, 0, 3, i}, 17, [4]byte{1, 2, 3, 4}, [4]byte{5, 6, 7, 8}, 1, 2)
+		if got := ApplyLAG(0, &f, overlap2, 0x000F, 0x000F, 0x000F); got != (1 << 3) {
+			t.Fatalf("overlap2 src=0 = %#x, want port 3 only", got)
+		}
+		if got := ApplyLAG(1, &f, overlap2, 0x000F, 0x000F, 0x000F); got&((1<<0)|(1<<1)) != 0 {
+			t.Fatalf("overlap2 src=1 leaked source-trunk member: %#x", got)
+		} else if got != (1<<2)|(1<<3) {
+			t.Fatalf("overlap2 src=1 = %#x, want ports 2 and 3", got)
+		}
+	}
 }

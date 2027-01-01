@@ -575,3 +575,413 @@ func TestFabricConformance(t *testing.T) {
 		runFabricConformance(t, target)
 	}
 }
+
+func TestRTL837xConformanceEdgeCases(t *testing.T) {
+	models := []struct {
+		name  string
+		model chip.ModelSpec
+		portA uint8
+		portB uint8
+		portC uint8
+	}{
+		{"RTL8373", chip.ModelRTL8373, 0, 4, 8},
+		{"RTL8372", chip.ModelRTL8372, 3, 5, 8},
+	}
+
+	swMAC := [6]byte{0x02, 0x50, 0x45, 0x00, 0x00, 0x99}
+	macA := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0A}
+	macB := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0B}
+	macC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x0C}
+	bcast := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	bpdu := [6]byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x00}
+	cpuPort := uint8(rtl837x.CPUPort)
+	cpuMask := uint16(1) << cpuPort
+
+	newFab := func(t *testing.T, model chip.ModelSpec) (*rtl837x.Fabric, *rtl837x.ASIC) {
+		t.Helper()
+		f := rtl837x.New(fabric.Config{ChipID: model.ID, SwitchMAC: swMAC}, fabric.Callbacks{})
+		prepareRTL837xVendorL2(f)
+		// Enable copper SMI mode on port 4/5 so copper AN mismatch tests can drop link cleanly.
+		f.ASIC.WriteReg(rtl837x.RegSMIPortMask, 0xFF)
+		return f, f.ASIC
+	}
+
+	for _, tc := range models {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("LinkAndAttachmentGate", func(t *testing.T) {
+				f, a := newFab(t, tc.model)
+				f.SetPortAttached(tc.portA, true)
+
+				// PortB attached-but-link-down via copper AN mismatch (2.5G only vs 1G peer); PortC unattached.
+				f.SetPortAttached(tc.portB, true)
+				a.WriteSMI(1<<tc.portB, 7, 0x0000, 0x1200)
+				a.WriteSMI(1<<tc.portB, 7, 0x0020, 0x0080)
+				a.WriteSMI(1<<tc.portB, 31, 0xA412, 0x0000)
+				a.WriteSMI(1<<tc.portB, 7, 0x0010, 0x0000)
+				f.SetPortSpeed(tc.portB, soc.Speed1000M)
+
+				if got := f.PortAttachedMask(); got != (1<<tc.portA)|(1<<tc.portB) {
+					t.Fatalf("PortAttachedMask() = %#x, want PortA|PortB (%#x)", got, (1<<tc.portA)|(1<<tc.portB))
+				}
+				if got := f.AdminEnabledMask(); got&(1<<tc.portB) == 0 || got&cpuMask == 0 {
+					t.Fatalf("AdminEnabledMask() = %#x, want PortB and CPU set", got)
+				}
+				if got := f.LinkUpMask(); got != (1<<tc.portA)|cpuMask {
+					t.Fatalf("LinkUpMask() = %#x, want PortA|CPU (%#x)", got, (1<<tc.portA)|cpuMask)
+				}
+
+				for _, down := range []uint8{tc.portB, tc.portC} {
+					if f.IngressActive(down) {
+						t.Fatalf("IngressActive(%d) = true while link-down", down)
+					}
+					if out := f.Ingress(down, makeFrame(bcast, macB, 0x0806)); len(out) != 0 {
+						t.Fatalf("link-down port %d forwarded broadcast: %+v", down, out)
+					}
+					if out := f.Ingress(down, makeFrame(bcast, macB, 0x0806)[:10]); len(out) != 0 {
+						t.Fatalf("link-down port %d accepted runt: %+v", down, out)
+					}
+					if a.MIB[down][rtl837x.MIBRxGoodCnt] != 0 || uint32(a.MIB[down][rtl837x.MIBOutDiscards]) != 0 || a.MIB[down][rtl837x.MIBErrorCnt] != 0 {
+						t.Fatalf("link-down port %d touched MIB counters: rx=%d disc=%d err=%d",
+							down, a.MIB[down][rtl837x.MIBRxGoodCnt], a.MIB[down][rtl837x.MIBOutDiscards], a.MIB[down][rtl837x.MIBErrorCnt])
+					}
+					if _, ok := lookupRTL837xMAC(f, macB, 1); ok {
+						t.Fatalf("link-down port %d learned macB", down)
+					}
+					// Flood from active PortA excludes down ports.
+					if mask := egressPortMask(f.Ingress(tc.portA, makeFrame(bcast, macA, 0x0806))); mask&(1<<down) != 0 {
+						t.Fatalf("broadcast flooded to link-down port %d: mask=%#x", down, mask)
+					}
+					// Static unicast to down port drops.
+					addRTL837xStaticMAC(f, macC, 1, down)
+					if out := f.Ingress(tc.portA, makeFrame(macC, macA, 0x0800)); len(out) != 0 {
+						t.Fatalf("unicast to link-down port %d leaked: %+v", down, out)
+					}
+					// External trap target on down port drops.
+					a.Regs[rtl837x.RegExtCPUCtrl] = uint32(down)
+					if out := f.Ingress(tc.portA, makeFrame(bpdu, macA, 0x0026)); len(out) != 0 {
+						t.Fatalf("trap to link-down port %d leaked: %+v", down, out)
+					}
+					a.Regs[rtl837x.RegExtCPUCtrl] = uint32(cpuPort)
+
+					// CPUTX to down port drops and increments CPUPort InDiscard, NOT destination OutDiscard.
+					cpuDiscBefore := uint32(a.MIB[cpuPort][rtl837x.MIBOutDiscards])
+					if out := f.CPUTX(makeFrame(macC, swMAC, 0x0800), soc.CPUTag{Allow: false, PortMask: 1 << down}, true); len(out) != 0 {
+						t.Fatalf("CPUTX ALLOW=0 to down port %d leaked: %+v", down, out)
+					}
+					if out := f.CPUTX(makeFrame(macC, swMAC, 0x0800), soc.CPUTag{Allow: true, PortMask: 1 << down}, true); len(out) != 0 {
+						t.Fatalf("CPUTX ALLOW=1 to down port %d leaked: %+v", down, out)
+					}
+					if out := f.CPUTX(makeFrame(macC, swMAC, 0x0800), soc.CPUTag{}, false); len(out) != 0 {
+						t.Fatalf("untagged CPUTX to down port %d leaked: %+v", down, out)
+					}
+					if got := uint32(a.MIB[cpuPort][rtl837x.MIBOutDiscards]); got != cpuDiscBefore+3 {
+						t.Fatalf("CPU InDiscard after 3 drops to down port %d = %d, want %d", down, got, cpuDiscBefore+3)
+					}
+					if got := a.MIB[down][rtl837x.MIBOutDiscards] >> 32; got != 0 {
+						t.Fatalf("down port %d OutDiscard = %d, want 0", down, got)
+					}
+				}
+			})
+
+			t.Run("VLANEdgeCases", func(t *testing.T) {
+				f, a := newFab(t, tc.model)
+				f.SetPortAttached(tc.portA, true)
+				f.SetPortAttached(tc.portB, true)
+				f.SetPortAttached(tc.portC, true)
+
+				// Current [RS] model: known unicast skips egress VLAN membership check (both IVL igr-filter off and SVL).
+				a.VLANTable[10] = rtl837x.VLANTableIVLBit | (1 << tc.portA) | (1 << tc.portB)
+				a.VLANTable[20] = (3 << 20) | (1 << tc.portA) | (1 << tc.portB) // SVL FID=3
+				a.VLANTable[30] = (3 << 20) | (1 << tc.portB) | (1 << tc.portC) // SVL FID=3
+				a.Regs[rtl837x.RegVLANPortIgrFltr] = 0
+
+				addRTL837xStaticMAC(f, macC, 10, tc.portC)
+				if got := egressPortMask(f.Ingress(tc.portA, makeTaggedFrame(macC, macA, 10, 0x0800))); got != 1<<tc.portC {
+					t.Fatalf("IVL known unicast to non-member (igr filter off) = %#x, want PortC", got)
+				}
+				f.Ingress(tc.portC, makeTaggedFrame(bcast, macB, 30, 0x0806)) // learn macB on PortC in SVL FID=3
+				if got := egressPortMask(f.Ingress(tc.portA, makeTaggedFrame(macB, macA, 20, 0x0800))); got != 1<<tc.portC {
+					t.Fatalf("SVL cross-VLAN known unicast = %#x, want PortC", got)
+				}
+
+				// Flooding with CVLAN_FILTER (RegVLANCtrl bit 2) off: populated VLAN floods members, empty VLAN drops.
+				a.Regs[rtl837x.RegVLANCtrl] &^= 1 << 2
+				if got := egressPortMask(f.Ingress(tc.portA, makeTaggedFrame(bcast, macA, 10, 0x0806))); got != 1<<tc.portB {
+					t.Fatalf("CVLAN_FILTER=0 populated VID 10 flood = %#x, want PortB", got)
+				}
+				if out := f.Ingress(tc.portA, makeTaggedFrame(bcast, macA, 404, 0x0806)); len(out) != 0 {
+					t.Fatalf("CVLAN_FILTER=0 empty VID 404 flood = %+v, want empty", out)
+				}
+			})
+
+			t.Run("TrapHairpinAndExtCPU", func(t *testing.T) {
+				f, a := newFab(t, tc.model)
+				f.SetPortAttached(tc.portA, true)
+				f.SetPortAttached(tc.portB, true)
+				f.SetPortAttached(tc.portC, true)
+
+				// Overlapping trunk groups: {A,B} and {B,C} -> trunkOf(A) = {A,B}, trunkOf(B) = {A,B,C}.
+				setRTL837xLAGGroup(f, 0, (1<<tc.portA)|(1<<tc.portB), fabric.LAGHashSMAC)
+				setRTL837xLAGGroup(f, 1, (1<<tc.portB)|(1<<tc.portC), fabric.LAGHashSMAC)
+				a.Regs[rtl837x.RegIGMPTrapCtrl] = rtl837x.IGMPTrapIntCPUBit | rtl837x.IGMPTrapExtCPUBit
+				setRTL837xIGMPAction(f, tc.portB, fabric.IGMPv2, fabric.IGMPActionTrap)
+
+				igmp := makeIGMPv2Report([6]byte{0x01, 0x00, 0x5E, 0x01, 0x02, 0x03}, macA, [4]byte{10, 0, 0, 1}, [4]byte{239, 1, 2, 3})
+				for _, targetPort := range []uint8{tc.portB, tc.portA, tc.portC} {
+					a.Regs[rtl837x.RegExtCPUCtrl] = uint32(targetPort)
+					setRTL837xPortLearnLimit(f, tc.portB, 0x1040, true)
+					if out := f.Ingress(tc.portB, makeFrame(bpdu, macA, 0x0026)); len(out) != 0 {
+						t.Fatalf("BPDU trap hairpinned to %d from %d: %+v", targetPort, tc.portB, out)
+					}
+					// Dual INT|EXT IGMP delivers internal CPU only when ext target hairpins.
+					if out := f.Ingress(tc.portB, igmp); len(out) != 1 || out[0].Port != cpuPort {
+						t.Fatalf("dual IGMP trap with hairpin ext=%d = %+v, want [CPU] only", targetPort, out)
+					}
+					setRTL837xPortLearnLimit(f, tc.portB, 0, true)
+					a.Regs[rtl837x.RegL2PortLimitAct] = rtl837x.L2LimitActTrap
+					freshSA := [6]byte{0x02, 0x99, 0x00, 0x00, 0x00, targetPort}
+					if out := f.Ingress(tc.portB, makeFrame(macC, freshSA, 0x0800)); len(out) != 0 {
+						t.Fatalf("learn-limit trap hairpinned to %d from %d: %+v", targetPort, tc.portB, out)
+					}
+				}
+			})
+
+			t.Run("FrameSizeAndMIBConservation", func(t *testing.T) {
+				f, a := newFab(t, tc.model)
+				f.SetPortAttached(tc.portA, true)
+				f.SetPortAttached(tc.portB, true)
+				f.SetPortAttached(tc.portC, true)
+
+				a.Regs[rtl837x.RegVLANPortEgrTag] = (uint32(fabric.EgressTagKeepFormat) << (2 * tc.portB)) |
+					(uint32(fabric.EgressTagRealKeepFormat) << (2 * tc.portC))
+				a.Regs[rtl837x.RegCPUTagCtrl] |= rtl837x.CPUTagExtEnBit
+
+				// 14B, 18B tagged, 42B, and 59B frames pad to >= 60B on every egress path.
+				shortFrames := [][]byte{
+					makeFrame(bcast, macA, 0x0806)[:14],
+					makeTaggedFrame(bcast, macA, 1, 0x0806)[:18],
+					makeFrame(bcast, macA, 0x0806)[:42],
+					makeFrame(bcast, macA, 0x0806)[:59],
+				}
+				for _, sf := range shortFrames {
+					out := f.Ingress(tc.portA, sf)
+					for _, e := range out {
+						if len(e.Frame) < 60 {
+							t.Fatalf("short frame len=%d egressed port %d at len=%d (<60)", len(sf), e.Port, len(e.Frame))
+						}
+					}
+					out = f.CPUTX(sf, soc.CPUTag{Allow: false, Flags: soc.CPUTagKeep, PortMask: 1 << tc.portB}, true)
+					if len(out) != 1 || len(out[0].Frame) < 60 {
+						t.Fatalf("CPUTX KEEP short frame len=%d = %+v", len(sf), out)
+					}
+				}
+				// External CPU trap with EXT_CPUTAG_EN produces >= 68B (60B padded + 8B 0x8899 tag).
+				a.Regs[rtl837x.RegExtCPUCtrl] = uint32(tc.portC)
+				if out := f.Ingress(tc.portA, makeFrame(bpdu, macA, 0x0026)[:14]); len(out) != 1 || len(out[0].Frame) < 68 {
+					t.Fatalf("ext CPU trap 14B frame len = %d, want >= 68", len(out[0].Frame))
+				}
+				a.Regs[rtl837x.RegExtCPUCtrl] = uint32(cpuPort)
+
+				// <14B and truncated 16B 0x8100 runts increment RxErrorCnt only.
+				errBefore := a.MIB[tc.portA][rtl837x.MIBErrorCnt] >> 32
+				rxBefore := a.MIB[tc.portA][rtl837x.MIBRxGoodCnt]
+				discBefore := uint32(a.MIB[tc.portA][rtl837x.MIBOutDiscards])
+				f.Ingress(tc.portA, make([]byte, 13))
+				truncTag := make([]byte, 16)
+				binary.BigEndian.PutUint16(truncTag[12:14], 0x8100)
+				f.Ingress(tc.portA, truncTag)
+				if a.MIB[tc.portA][rtl837x.MIBErrorCnt]>>32 != errBefore+2 ||
+					a.MIB[tc.portA][rtl837x.MIBRxGoodCnt] != rxBefore ||
+					uint32(a.MIB[tc.portA][rtl837x.MIBOutDiscards]) != discBefore {
+					t.Fatalf("runt MIB wrong: err=%d rx=%d disc=%d",
+						a.MIB[tc.portA][rtl837x.MIBErrorCnt]>>32, a.MIB[tc.portA][rtl837x.MIBRxGoodCnt], uint32(a.MIB[tc.portA][rtl837x.MIBOutDiscards]))
+				}
+
+				// Egress length after tag insert near RegMACL2PortMaxLen (TAG_INC=1, Giga=100B wire).
+				a.VLANTable[1] = rtl837x.VLANTableIVLBit | uint32(tc.model.FrontPortMask) | uint32(cpuMask) // all tagged
+				a.Regs[rtl837x.RegVLANPortEgrTag] = 0
+				a.Regs[rtl837x.RegMACL2PortMaxLen+(uint16(tc.portA)<<8)] = rtl837x.MACL2PortMaxLenTagIncBit | (100 << 14) | 100
+				f96 := make([]byte, 96)
+				copy(f96[0:6], bcast[:])
+				copy(f96[6:12], macA[:])
+				binary.BigEndian.PutUint16(f96[12:14], 0x0800)
+				out96 := f.Ingress(tc.portA, f96)
+				if len(out96) == 0 || len(out96[0].Frame) != 100 {
+					t.Fatalf("96B untagged at 100B limit = len %d, want 100B tagged egress", len(out96[0].Frame))
+				}
+				f97 := make([]byte, 97)
+				copy(f97, f96)
+				rxBefore = a.MIB[tc.portA][rtl837x.MIBRxGoodCnt]
+				discBefore = uint32(a.MIB[tc.portA][rtl837x.MIBOutDiscards])
+				if out := f.Ingress(tc.portA, f97); len(out) != 0 {
+					t.Fatalf("97B untagged exceeded 100B wire limit yet forwarded: %+v", out)
+				}
+				if a.MIB[tc.portA][rtl837x.MIBRxGoodCnt] != rxBefore+1 || uint32(a.MIB[tc.portA][rtl837x.MIBOutDiscards]) != discBefore+1 {
+					t.Fatalf("97B oversize did not increment both RxGoodCnt and InDiscard")
+				}
+
+				// Full MIB conservation including consumed RLDP probe.
+				a.WriteReg(rtl837x.RegStatReset, 1)
+				configureRTL837xRLDP(f, true, 1000, [6]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66})
+				probes := f.SecondTick()
+				if len(probes) == 0 {
+					t.Fatal("expected RLDP probes")
+				}
+				if out := f.Ingress(tc.portA, probes[0].Frame); len(out) != 0 {
+					t.Fatalf("own RLDP probe forwarded: %+v", out)
+				}
+				if a.Consumed[tc.portA] != 1 || a.MIB[tc.portA][rtl837x.MIBRxGoodCnt] != 1 || uint32(a.MIB[tc.portA][rtl837x.MIBOutDiscards]) != 0 {
+					t.Fatalf("RLDP probe conservation wrong: consumed=%d rx=%d disc=%d",
+						a.Consumed[tc.portA], a.MIB[tc.portA][rtl837x.MIBRxGoodCnt], uint32(a.MIB[tc.portA][rtl837x.MIBOutDiscards]))
+				}
+			})
+
+			t.Run("L2TableEdgeCases", func(t *testing.T) {
+				f, a := newFab(t, tc.model)
+				f.SetPortAttached(tc.portA, true)
+				f.SetPortAttached(tc.portB, true)
+				f.SetPortAttached(tc.portC, true)
+
+				// Static entry with out-of-range port (10 and 15) drops cleanly with InDiscard.
+				for i, badPort := range []uint8{10, 15} {
+					badMAC := [6]byte{0x02, 0xEE, 0, 0, 0, byte(i)}
+					addRTL837xStaticMAC(f, badMAC, 1, badPort)
+					discBefore := uint32(a.MIB[tc.portA][rtl837x.MIBOutDiscards])
+					if out := f.Ingress(tc.portA, makeFrame(badMAC, macA, 0x0800)); len(out) != 0 {
+						t.Fatalf("static out-of-range port %d forwarded: %+v", badPort, out)
+					}
+					if uint32(a.MIB[tc.portA][rtl837x.MIBOutDiscards]) != discBefore+1 {
+						t.Fatalf("static out-of-range port %d did not increment InDiscard", badPort)
+					}
+				}
+
+				// Learn limit on station move across all 3 RegL2PortLimitAct modes.
+				f.Ingress(tc.portA, makeFrame(bcast, macA, 0x0806))
+				a.Regs[rtl837x.RegL2PortLearnLimit+4*uint16(tc.portB)] = 0
+				for _, act := range []uint32{rtl837x.L2LimitActForward, rtl837x.L2LimitActDrop, rtl837x.L2LimitActTrap} {
+					a.Regs[rtl837x.RegL2PortLimitAct] = act
+					out := f.Ingress(tc.portB, makeFrame(bcast, macA, 0x0806))
+					if p, ok := lookupRTL837xMAC(f, macA, 1); !ok || p != tc.portA {
+						t.Fatalf("act=%d move altered macA port = (%d, %v), want %d", act, p, ok, tc.portA)
+					}
+					switch act {
+					case rtl837x.L2LimitActForward:
+						if len(out) == 0 {
+							t.Fatalf("act=Forward dropped station move")
+						}
+					case rtl837x.L2LimitActDrop:
+						if len(out) != 0 {
+							t.Fatalf("act=Drop forwarded station move: %+v", out)
+						}
+					case rtl837x.L2LimitActTrap:
+						if egressPortMask(out) != cpuMask {
+							t.Fatalf("act=Trap egress = %#x, want CPU", egressPortMask(out))
+						}
+					}
+				}
+
+				// Flush mode 3 (default branch -> flush by port).
+				a.Regs[rtl837x.RegL2FlushMode] = 3
+				a.WriteReg(rtl837x.RegL2FlushCtrl, 0x10000|(1<<tc.portA))
+				if _, ok := lookupRTL837xMAC(f, macA, 1); ok {
+					t.Fatal("flush mode 3 did not clear dynamic entry on PortA")
+				}
+
+				// Read methods 3..7 with entry past highestL2Idx wrap when matching entry exists and miss cleanly when none.
+				addRTL837xStaticMAC(f, macB, 1, tc.portB)
+				for _, method := range []uint32{3, 4, 5, 6, 7} {
+					a.Regs[rtl837x.RegTblData0] = (method << 14) | (uint32(tc.portB) << rtl837x.TblData0PortNumShift)
+					a.WriteReg(rtl837x.RegTblCtrl, (4090<<16)|(0x04<<8)|0x01)
+					hit := a.Regs[rtl837x.RegTblData0]&(1<<12) != 0
+					wantHit := method == 3 || method == 7
+					if hit != wantHit {
+						t.Fatalf("read method %d from past highestL2Idx: hit=%v, want %v", method, hit, wantHit)
+					}
+				}
+			})
+
+			t.Run("OverlappingLAGGroups", func(t *testing.T) {
+				f, a := newFab(t, tc.model)
+				f.SetPortAttached(tc.portA, true)
+				f.SetPortAttached(tc.portB, true)
+				f.SetPortAttached(tc.portC, true)
+
+				setRTL837xLAGGroup(f, 0, (1<<tc.portA)|(1<<tc.portB), fabric.LAGHashSMAC)
+				setRTL837xLAGGroup(f, 1, (1<<tc.portB)|(1<<tc.portC), fabric.LAGHashSMAC)
+
+				// Flood from B suppresses both A and C (union {A,B,C}).
+				if got := egressPortMask(f.Ingress(tc.portB, makeFrame(bcast, macB, 0x0806))) & tc.model.FrontPortMask; got&((1<<tc.portA)|(1<<tc.portB)|(1<<tc.portC)) != 0 {
+					t.Fatalf("overlap flood from B leaked into union trunk: %#x", got)
+				}
+				// Re-seeing macB on A or C keeps macB pinned on B.
+				f.Ingress(tc.portA, makeFrame(bcast, macB, 0x0806))
+				f.Ingress(tc.portC, makeFrame(bcast, macB, 0x0806))
+				if p, ok := lookupRTL837xMAC(f, macB, 1); !ok || p != tc.portB {
+					t.Fatalf("macB moved within overlapping LAG to (%d, %v), want %d", p, ok, tc.portB)
+				}
+				// Known unicast from A to macB (on trunk mate B) drops.
+				if out := f.Ingress(tc.portA, makeFrame(macB, macA, 0x0800)); len(out) != 0 {
+					t.Fatalf("unicast A -> trunk mate B leaked: %+v", out)
+				}
+				// Check RegExtCPUCtrl trap suppression against union trunk {A,B,C}.
+				a.Regs[rtl837x.RegExtCPUCtrl] = uint32(tc.portC)
+				if out := f.Ingress(tc.portB, makeFrame(bpdu, macB, 0x0026)); len(out) != 0 {
+					t.Fatalf("trap from B hairpinned to overlapping trunk mate C: %+v", out)
+				}
+			})
+
+			t.Run("ResetEdgeCases", func(t *testing.T) {
+				f, a := newFab(t, tc.model)
+				f.SetPortAttached(tc.portA, true)
+				f.SetPortAttached(tc.portB, true)
+				altMAC := [6]byte{0x02, 0xDE, 0xAD, 0xBE, 0xEF, 0x01}
+				f.SetSwitchMAC(altMAC)
+
+				// Combined reset bits: Chip|Switch, Chip|NIC|8051, NIC|8051.
+				for _, bitsVal := range []uint32{
+					rtl837x.ResetChipBit | rtl837x.ResetSwitchBit,
+					rtl837x.ResetChipBit | rtl837x.ResetNICBit | rtl837x.Reset8051Bit,
+				} {
+					f.SetSwitchMAC(altMAC)
+					a.WriteReg(rtl837x.RegReset, bitsVal)
+					if got := f.SwitchMAC(); got != swMAC {
+						t.Fatalf("Reset(0x%X) kept SwitchMAC %x, want baseMAC %x", bitsVal, got, swMAC)
+					}
+					wantSts := uint32(1<<tc.portA) | uint32(1<<tc.portB)
+					if got := a.ReadReg(rtl837x.RegIntrLinkSts); got != wantSts {
+						t.Fatalf("Reset(0x%X) RegIntrLinkSts = %#x, want %#x", bitsVal, got, wantSts)
+					}
+					if a.EX0Pending() {
+						t.Fatalf("Reset(0x%X) left EX0Pending=true", bitsVal)
+					}
+					// Traffic in the post-reset pre-reconfigure window drops cleanly with intact MIB conservation.
+					for _, frm := range [][]byte{
+						makeFrame(bcast, macA, 0x0806),
+						makeTaggedFrame(bcast, macA, 10, 0x0806),
+						makeFrame(bpdu, macA, 0x0026),
+					} {
+						if out := f.Ingress(tc.portA, frm); len(out) != 0 {
+							t.Fatalf("post-reset unconfigured switch forwarded %+v", out)
+						}
+					}
+					if a.MIB[tc.portA][rtl837x.MIBRxGoodCnt] != 3 || uint32(a.MIB[tc.portA][rtl837x.MIBOutDiscards]) != 3 {
+						t.Fatalf("post-reset MIB conservation wrong: rx=%d disc=%d",
+							a.MIB[tc.portA][rtl837x.MIBRxGoodCnt], uint32(a.MIB[tc.portA][rtl837x.MIBOutDiscards]))
+					}
+					if out := f.CPUTX(makeFrame(bcast, swMAC, 0x0806), soc.CPUTag{}, false); len(out) != 0 {
+						t.Fatalf("post-reset unconfigured CPUTX forwarded %+v", out)
+					}
+				}
+
+				// NIC|8051 combined reset invokes both NIC reset and CPU halt without resetting chip state.
+				var nicResets, cpuHalts int
+				a.OnNICReset = func() { nicResets++ }
+				a.OnCPUHalt = func() { cpuHalts++ }
+				a.WriteReg(rtl837x.RegReset, rtl837x.ResetNICBit|rtl837x.Reset8051Bit)
+				if nicResets != 1 || cpuHalts != 1 {
+					t.Fatalf("NIC|8051 reset: nic=%d halt=%d, want (1, 1)", nicResets, cpuHalts)
+				}
+			})
+		})
+	}
+}

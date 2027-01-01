@@ -48,8 +48,18 @@ type Fabric interface {
 	Reset()
 	SetPortAttached(port uint8, attached bool)
 	SetPortSpeed(port uint8, speed soc.PortSpeed)
-	// IngressActive reports whether port is a valid, admin-enabled front chip port for switchcore
-	// ingress and hardware RX-drop MIB accounting (PortMux software queue drops are tracked separately).
+	// PortAttachedMask returns the bitmask of valid front chip ports currently attached
+	// (subset of Topology().FrontPortMask; excludes CPUPort).
+	PortAttachedMask() uint16
+	// LinkUpMask returns the bitmask of valid chip ports currently reporting link up,
+	// always including internal CPUPort.
+	LinkUpMask() uint16
+	// AdminEnabledMask returns the bitmask of valid chip ports not administratively disabled,
+	// always including CPUPort.
+	AdminEnabledMask() uint16
+	// IngressActive reports whether port is a valid, admin-enabled, and (on rtl837x) link-up
+	// front chip port for switchcore ingress and hardware RX-drop MIB accounting (PortMux software
+	// queue drops are tracked separately).
 	IngressActive(port uint8) bool
 	Ingress(port uint8, frame []byte) []soc.Egress
 	CPUTX(frame []byte, tag soc.CPUTag, hasTag bool) []soc.Egress

@@ -432,7 +432,9 @@ func readSDSIndacs(a *ASIC, sdsID, page, reg uint32) uint16 {
 }
 
 func TestSerDesStatusTracksAttachmentAndPowerDown(t *testing.T) {
-	sw, a := newVendorSwitch(t, chip8372)
+	a := NewASIC(chip8372)
+	programVendorRegs(a)
+	sw := NewSwitch(a)
 	a.WriteReg(RegSMIPortMask, 0xF0)
 	a.WriteReg(RegSDSModeSel, sdsMode10GBaseR|(sdsMode10GBaseR<<5))
 

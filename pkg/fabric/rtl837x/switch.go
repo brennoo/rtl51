@@ -1,7 +1,6 @@
 package rtl837x
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 
@@ -65,7 +64,8 @@ const (
 // Switch is the RTL837x forwarding engine; all forwarding state lives in the ASIC's registers and tables.
 // It reads Regs directly (ReadReg hooks take the NIC lock) and must run serialised with the CPU.
 type Switch struct {
-	MAC      [6]byte // switch MAC: RLDP probe SA
+	MAC      [6]byte // switch MAC: RLDP probe SA and source-learn exclusion
+	baseMAC  [6]byte // configured MAC restored on Reset
 	asic     *ASIC
 	ageClock fabric.AgeClock  // AgeTick calls since the last aging pass
 	rldp     fabric.RLDPState // 1 Hz RLDP check timer and looped-port accumulator
@@ -76,8 +76,9 @@ func NewSwitch(asic *ASIC) *Switch {
 	return &Switch{asic: asic}
 }
 
-// Reset clears volatile forwarding-engine timer and RLDP loop-detection state.
+// Reset clears volatile forwarding-engine timer and RLDP loop-detection state and restores MAC to baseMAC.
 func (s *Switch) Reset() {
+	s.MAC = s.baseMAC
 	s.ageClock.Reset()
 	s.rldp.Reset()
 }
@@ -86,7 +87,15 @@ func (s *Switch) reg(r uint16) uint32 { return s.asic.Regs[r] }
 
 func (s *Switch) ports() uint16 { return ChipPortMask(s.asic.chipID) }
 
-func (s *Switch) activePorts() uint16 { return s.ports() & s.asic.AdminEnabledMask() }
+// linkUpMask returns the valid chip ports with link up, always including internal CPUPort.
+func (s *Switch) linkUpMask() uint16 { return s.asic.LinkUpMask() }
+
+// activePorts returns valid, admin-enabled, and link-up chip ports. Link-down destination ports
+// are masked out of switchcore egress eligibility and do not increment ifOutDiscards (CountTXDrop);
+// if zero active destinations remain, the ingress or CPU port records dot1dTpPortInDiscards.
+func (s *Switch) activePorts() uint16 {
+	return s.ports() & s.asic.AdminEnabledMask() & s.linkUpMask()
+}
 
 func (s *Switch) vlan(vid uint16) (members, untag uint16) {
 	v := s.asic.VLANTable[vid&0x0FFF]
@@ -153,19 +162,32 @@ func (s *Switch) emitExplain(srcPort uint8, raw []byte, f *fabric.Frame, vid, me
 }
 
 // Ingress switches a frame received on a front chip port and returns the frames that leave the switch.
+//
+// MIB conservation:
+//   - Per-ingress-port: MIB[p][MIBRxGoodCnt] == forwarded[p] + trapped[p] + Consumed[p] + uint32(MIB[p][MIBOutDiscards])
+//     (a multi-port flood counts once on ingress). Malformed runts (<14B or truncated 0x8100 tag) on
+//     active ports increment RxErrorCnt (MIBErrorCnt >> 32) only; frames on inactive ports touch no counters.
+//   - Egress-side: MIB[p][MIBTxGoodCnt] + uint32(MIB[p][MIBOutDiscards]>>32) == total emitted copies to port p.
+//     Link-down ports are masked out before emission and do not increment ifOutDiscards.
 func (s *Switch) Ingress(port uint8, raw []byte) []soc.Egress {
-	f, ok := fabric.ParseFrame(raw)
-	if !ok || port == CPUPort || s.activePorts()>>port&1 == 0 {
-		s.emitExplain(port, raw, nil, 0, 0, fabric.ActionDrop, "inactive-or-runt", "", nil)
+	if port >= CPUPort || s.activePorts()>>port&1 == 0 {
+		s.emitExplain(port, raw, nil, 0, 0, fabric.ActionDrop, "inactive-port", "", nil)
 		return nil
 	}
+	f, ok := fabric.ParseFrame(raw)
+	if !ok {
+		s.asic.CountRXError(port)
+		s.emitExplain(port, raw, nil, 0, 0, fabric.ActionDrop, "runt", "", nil)
+		return nil
+	}
+	s.asic.CountRX(port, raw)
 	if s.exceedsPortMaxLen(port, len(raw), f.Tagged) {
 		s.asic.CountInDiscard(port)
 		s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "oversize", "", nil)
 		return nil
 	}
-	s.asic.CountRX(port, raw)
 	if s.rldpReceive(port, &f) {
+		s.asic.Consumed[port]++
 		s.emitExplain(port, raw, &f, 0, 0, fabric.ActionDrop, "rldp-probe", "", nil)
 		return nil
 	}
@@ -251,21 +273,23 @@ func (s *Switch) ingressForward(port uint8, raw []byte, fp *fabric.Frame) []soc.
 	return s.forward(port, &f, vid, limit, false)
 }
 
-// CPUTX switches a CPU TX frame; hasTag says the NIC stripped a 0x8899 tag. ALLOW=0 goes to exactly PortMask,
-// unfiltered. ALLOW=1 and untagged frames enter on port 9 with no learning, ingress filter or isolation [RS];
-// firmware never sets port 9's isolation mask [PROBE]. EFID, PRI, VSEL and LEARN_DIS are ignored.
+// CPUTX switches a CPU TX frame; hasTag says the NIC stripped a 0x8899 tag. ALLOW=0 goes to exactly PortMask
+// masked to active (admin-enabled, link-up) front ports. ALLOW=1 and untagged frames enter on port 9 with no
+// learning, ingress filter or isolation [RS]; firmware never sets port 9's isolation mask [PROBE].
+// EFID, PRI, VSEL and LEARN_DIS are ignored. Follows the same MIB conservation equations as Ingress.
 func (s *Switch) CPUTX(raw []byte, tag soc.CPUTag, hasTag bool) []soc.Egress {
 	f, ok := fabric.ParseFrame(raw)
 	if !ok {
+		s.asic.CountRXError(CPUPort)
 		s.emitExplain(CPUPort, raw, nil, 0, 0, fabric.ActionDrop, "runt", "", nil)
 		return nil
 	}
+	s.asic.CountRX(CPUPort, raw)
 	if s.exceedsPortMaxLen(CPUPort, len(raw), f.Tagged) {
 		s.asic.CountInDiscard(CPUPort)
 		s.emitExplain(CPUPort, raw, &f, 0, 0, fabric.ActionDrop, "oversize", "", nil)
 		return nil
 	}
-	s.asic.CountRX(CPUPort, raw)
 	out := s.cpuTXForward(raw, &f, tag, hasTag)
 	if len(out) == 0 {
 		s.asic.CountInDiscard(CPUPort)
@@ -315,16 +339,20 @@ func (s *Switch) AgeTick() {
 	}
 }
 
-// trapToPort delivers a trapped frame to dstPort in its ingress tag format (adding an external
-// CPU tag when dstPort is a front port and EXT_CPUTAG_EN is enabled), or drops if invalid/0xF.
+// trapToPort delivers a trapped frame to dstPort in its ingress tag format (padded to at least 60B,
+// adding an external CPU tag when dstPort is a front port and EXT_CPUTAG_EN is enabled), or drops if
+// invalid/0xF, inactive/link-down, or hairpinning to srcPort or one of its trunk mates.
 func (s *Switch) trapToPort(f *fabric.Frame, srcPort, dstPort, reason uint8) []soc.Egress {
 	if dstPort == CPUPort {
-		return []soc.Egress{{Port: CPUPort, SrcPort: srcPort, Reason: reason, Frame: bytes.Clone(f.Raw)}}
+		return []soc.Egress{{Port: CPUPort, SrcPort: srcPort, Reason: reason, Frame: fabric.PadMinFrame(f.Raw)}}
 	}
 	if dstPort >= CPUPort || s.activePorts()>>dstPort&1 == 0 {
 		return nil
 	}
-	frame := bytes.Clone(f.Raw)
+	if dstPort == srcPort || (s.asic.trunkOf(srcPort)>>dstPort)&1 != 0 {
+		return nil
+	}
+	frame := fabric.PadMinFrame(f.Raw)
 	tagCtrl := s.reg(RegCPUTagCtrl)
 	extMode := (tagCtrl >> CPUTagExtInsertShift) & CPUTagInsertMask
 	if tagCtrl&CPUTagExtEnBit != 0 &&
@@ -553,17 +581,8 @@ func (s *Switch) forward(p uint8, f *fabric.Frame, vid, limit uint16, keep bool)
 	return out
 }
 
-func (s *Switch) trunkMembers(g uint16) uint16 { return uint16(s.reg(RegTrkMbrCtrl+4*g)) & frontPorts }
-
 func (s *Switch) lagGroups() [trkGroups]fabric.LAGGroup {
-	var groups [trkGroups]fabric.LAGGroup
-	for g := range uint16(trkGroups) {
-		groups[g] = fabric.LAGGroup{
-			Members: s.trunkMembers(g),
-			HashSel: uint8(s.reg(RegTrkHashCtrl+4*g) & 0x7F),
-		}
-	}
-	return groups
+	return s.asic.lagGroups()
 }
 
 // lagSelect sends nothing back into the ingress trunk and replaces the copies for each other trunk with

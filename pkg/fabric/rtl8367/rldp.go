@@ -31,7 +31,7 @@ func (a *ASIC) RLDPPeriodMS() uint32 {
 
 // RLDPTxMask returns the mask of attached, admin-enabled front ports eligible to transmit RLDP probes.
 func (a *ASIC) RLDPTxMask() uint16 {
-	return a.frontPortMask & a.AdminEnabledMask() & a.AttachedFrontMask() & a.Regs[RegRLDPTxPortMask]
+	return a.frontPortMask & a.AdminEnabledMask() & a.PortAttachedMask() & a.Regs[RegRLDPTxPortMask]
 }
 
 // RLDPTick advances the 1 Hz RLDP check timer, updates RLDP_LOOP_PMSK (0x18F1) when a check period

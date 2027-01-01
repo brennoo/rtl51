@@ -167,6 +167,9 @@ func (f *fakeClockFabric) Reset() {
 }
 func (f *fakeClockFabric) SetPortAttached(uint8, bool)                 {}
 func (f *fakeClockFabric) SetPortSpeed(uint8, soc.PortSpeed)           {}
+func (f *fakeClockFabric) PortAttachedMask() uint16                    { return 0 }
+func (f *fakeClockFabric) LinkUpMask() uint16                          { return 1 << 3 }
+func (f *fakeClockFabric) AdminEnabledMask() uint16                    { return 0xF }
 func (f *fakeClockFabric) IngressActive(uint8) bool                    { return true }
 func (f *fakeClockFabric) Ingress(uint8, []byte) []soc.Egress          { return nil }
 func (f *fakeClockFabric) CPUTX([]byte, soc.CPUTag, bool) []soc.Egress { return nil }
