@@ -151,3 +151,93 @@ func TestPortMuxCPUMACAndPcap(t *testing.T) {
 		}
 	}
 }
+
+func TestPortMuxDrainIngressArrivalOrder(t *testing.T) {
+	mux := NewPortMux(8, 7)
+	dst := [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	fA := testEthFrame(dst, [6]byte{0x02, 0, 0, 0, 0, 0x0A}, -1, 0x0806)
+	fB := testEthFrame(dst, [6]byte{0x02, 0, 0, 0, 0, 0x0B}, -1, 0x0806)
+	fC := testEthFrame(dst, [6]byte{0x02, 0, 0, 0, 0, 0x0C}, -1, 0x0806)
+
+	mux.EnqueueIngress(2, fA)
+	mux.EnqueueIngress(0, fB)
+	mux.EnqueueIngress(2, fC)
+
+	if mux.IngressQueueLen(2) != 2 || mux.IngressQueueLen(0) != 1 {
+		t.Fatalf("queue lens = (p0:%d, p2:%d), want (1, 2)", mux.IngressQueueLen(0), mux.IngressQueueLen(2))
+	}
+
+	type seen struct {
+		port uint8
+		tag  byte
+	}
+	var got []seen
+	mux.DrainIngress(func(port uint8, frame []byte) {
+		got = append(got, seen{port: port, tag: frame[11]})
+	})
+	want := []seen{{2, 0x0A}, {0, 0x0B}, {2, 0x0C}}
+	if len(got) != len(want) {
+		t.Fatalf("drained = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("drained[%d] = %v, want %v (all=%v)", i, got[i], want[i], got)
+		}
+	}
+	if mux.IngressPending() || mux.IngressQueueLen(2) != 0 || mux.IngressQueueLen(0) != 0 {
+		t.Fatalf("queue not empty after drain: pending=%v p0=%d p2=%d",
+			mux.IngressPending(), mux.IngressQueueLen(0), mux.IngressQueueLen(2))
+	}
+}
+
+func TestPortMuxSynchronousEgressSink(t *testing.T) {
+	mux := NewPortMux(8, 7)
+	var pcapBuf bytes.Buffer
+	b := board.Profile{Name: "test", FrontToChip: []uint8{0, 1, 2, 3}}
+	sink, err := NewPcapSink(&pcapBuf, nil, b, 8, 7)
+	if err != nil {
+		t.Fatalf("NewPcapSink: %v", err)
+	}
+	mux.SetPcap(sink)
+	var ts uint64
+	mux.SetPcapClock(func() uint64 { return ts })
+
+	att := mux.Attach(3)
+	var got []int
+	mux.SetEgressSink(func(port uint8, frame []byte) {
+		if port != 3 {
+			t.Errorf("unexpected egress port %d", port)
+		}
+		got = append(got, int(frame[0])<<8|int(frame[1]))
+	})
+
+	const total = 400
+	for i := range total {
+		ts = uint64(i + 1)
+		f := make([]byte, 60)
+		f[0], f[1] = byte(i>>8), byte(i)
+		sent, dropped := mux.DeliverPort(3, f)
+		if !sent || dropped {
+			t.Fatalf("DeliverPort(%d) = (%v, %v), want (true, false)", i, sent, dropped)
+		}
+	}
+	if len(got) != total {
+		t.Fatalf("sink received %d frames, want %d", len(got), total)
+	}
+	for i, v := range got {
+		if v != i {
+			t.Fatalf("got[%d] = %d, want %d", i, v, i)
+		}
+	}
+	if mux.EgressDrops(3) != 0 || att.RXDrops.Load() != 0 || len(att.RX) != 0 {
+		t.Fatalf("egressDrops=%d att.RXDrops=%d len(att.RX)=%d, want all 0",
+			mux.EgressDrops(3), att.RXDrops.Load(), len(att.RX))
+	}
+	if err := sink.Close(); err != nil {
+		t.Fatalf("sink.Close: %v", err)
+	}
+	gotTS := extractEPBTimestamps(t, pcapBuf.Bytes())
+	if len(gotTS) != total {
+		t.Fatalf("pcap recorded %d frames, want %d", len(gotTS), total)
+	}
+}

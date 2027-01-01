@@ -1,6 +1,9 @@
 package rtl8367
 
 import (
+	"encoding/binary"
+	"hash"
+
 	"github.com/brennoo/rtl51/pkg/chip"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/mcs51"
@@ -158,4 +161,63 @@ func (f *Fabric) CountRXDrop(port uint8) {
 // CountTXDrop records an egress/CPU drop in port MIB counters.
 func (f *Fabric) CountTXDrop(port uint8) {
 	f.ASIC.CountTXDrop(port)
+}
+
+// WriteStateHash writes the deterministic serialized RTL8367 Fabric state to h.
+func (f *Fabric) WriteStateHash(h hash.Hash) {
+	a := f.ASIC
+	var buf [1024]byte
+	binary.LittleEndian.PutUint16(buf[0:2], a.chipID)
+	buf[2] = a.cpuPort
+	binary.LittleEndian.PutUint16(buf[3:5], a.frontPortMask)
+	_, _ = h.Write(buf[:5])
+
+	writeUint16Slice(h, a.Regs[:], &buf)
+	for i := range a.CVLAN {
+		writeUint16Slice(h, a.CVLAN[i][:], &buf)
+	}
+	for i := range a.L2Table {
+		writeUint16Slice(h, a.L2Table[i][:], &buf)
+	}
+	fabric.WriteSortedMapU32U16(h, a.PHYOCP, &buf)
+	fabric.WriteSortedMapU32U16(h, a.PHYRTCTSRAM, &buf)
+	for p := range a.MIB {
+		writeUint16Slice(h, a.MIB[p][:], &buf)
+	}
+	binary.LittleEndian.PutUint64(buf[:8], uint64(a.highestL2Idx))
+	_, _ = h.Write(buf[:8])
+	writeUint16Slice(h, a.l2PortLearnCnt[:], &buf)
+	for i, spd := range a.portPeerSpeed {
+		buf[i] = byte(spd)
+	}
+	_, _ = h.Write(buf[:len(a.portPeerSpeed)])
+	binary.LittleEndian.PutUint16(buf[0:2], a.attachedMask)
+	binary.LittleEndian.PutUint16(buf[2:4], a.portAdminDisabled)
+	buf[4] = a.bmsrLinkLatchedLow
+	binary.LittleEndian.PutUint64(buf[5:13], a.cyclesPerSecond.Load())
+	if a.ex0PrevPending {
+		buf[13] = 1
+	} else {
+		buf[13] = 0
+	}
+	_, _ = h.Write(buf[:14])
+
+	f.NIC.Core().WriteStateHash(h)
+
+	_, _ = h.Write(f.Switch.MAC[:])
+	f.Switch.ageClock.WriteStateHash(h)
+	f.Switch.rldp.WriteStateHash(h)
+}
+
+func writeUint16Slice(h hash.Hash, s []uint16, buf *[1024]byte) {
+	const perChunk = len(buf) / 2
+	for i := 0; i < len(s); i += perChunk {
+		end := min(i+perChunk, len(s))
+		off := 0
+		for _, v := range s[i:end] {
+			binary.LittleEndian.PutUint16(buf[off:off+2], v)
+			off += 2
+		}
+		_, _ = h.Write(buf[:off])
+	}
 }

@@ -178,7 +178,7 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			f.NIC.Core().WriteTXDMA(int(f.NIC.Core().TXSlot())*8, xdata, 0x1000, ((len(pkt)+7)/8)*8)
 			f.NIC.HandleASICWrite(rtl837x.RegNICTXCmd, 1)
 
-			m.SendSerial([]byte("xstale"))
+			m.UART.Send([]byte("xstale"))
 			m.UART.PumpRX(m.CPU)
 			m.CPU.WriteDirect(mcs51.SFR_SCON, 0x52)
 
@@ -267,7 +267,7 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 				t.Fatal("UART rxBuf or ingress queue not cleared on chip reset")
 			}
 			m.SendSerial([]byte{'A'})
-			m.UART.PumpRX(m.CPU)
+			m.StepBatch(1)
 			if m.CPU.RawSFR(mcs51.SFR_SCON)&0x01 == 0 {
 				t.Fatal("UART rxCooldown was not cleared on chip reset")
 			}

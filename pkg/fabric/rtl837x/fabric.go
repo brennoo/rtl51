@@ -1,6 +1,9 @@
 package rtl837x
 
 import (
+	"encoding/binary"
+	"hash"
+
 	"github.com/brennoo/rtl51/pkg/chip"
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/mcs51"
@@ -190,4 +193,73 @@ func (f *Fabric) CountRXDrop(port uint8) {
 // CountTXDrop records an egress/CPU drop in port MIB counters.
 func (f *Fabric) CountTXDrop(port uint8) {
 	f.ASIC.CountTXDrop(port)
+}
+
+// WriteStateHash writes the deterministic serialized RTL837x Fabric state to h.
+func (f *Fabric) WriteStateHash(h hash.Hash) {
+	a := f.ASIC
+	var buf [1024]byte
+	binary.LittleEndian.PutUint32(buf[:4], a.chipID)
+	_, _ = h.Write(buf[:4])
+
+	writeUint32Slice(h, a.Regs[:], &buf)
+	writeUint32Slice(h, a.VLANTable[:], &buf)
+	for i := range a.L2Table {
+		binary.LittleEndian.PutUint32(buf[0:4], a.L2Table[i][0])
+		binary.LittleEndian.PutUint32(buf[4:8], a.L2Table[i][1])
+		binary.LittleEndian.PutUint32(buf[8:12], a.L2Table[i][2])
+		_, _ = h.Write(buf[:12])
+	}
+	fabric.WriteSortedMapU32U16(h, a.SDSRegs, &buf)
+	fabric.WriteSortedMapU32U16(h, a.PHYRegs, &buf)
+	fabric.WriteSortedMapU32U16(h, a.PHYSRAM, &buf)
+	_, _ = h.Write(a.PSERegs[:])
+	for p := range a.MIB {
+		for id := range a.MIB[p] {
+			binary.LittleEndian.PutUint64(buf[:8], a.MIB[p][id])
+			_, _ = h.Write(buf[:8])
+		}
+	}
+	binary.LittleEndian.PutUint64(buf[:8], uint64(a.highestL2Idx))
+	binary.LittleEndian.PutUint32(buf[8:12], a.rngState)
+	_, _ = h.Write(buf[:12])
+	for i, att := range a.portAttached {
+		if att {
+			buf[i] = 1
+		} else {
+			buf[i] = 0
+		}
+	}
+	_, _ = h.Write(buf[:len(a.portAttached)])
+	for i, spd := range a.portPeerSpeed {
+		buf[i] = byte(spd)
+	}
+	_, _ = h.Write(buf[:len(a.portPeerSpeed)])
+	binary.LittleEndian.PutUint16(buf[0:2], a.portAdminDisabled)
+	if a.ex0PrevPending {
+		buf[2] = 1
+	} else {
+		buf[2] = 0
+	}
+	binary.LittleEndian.PutUint64(buf[3:11], a.cyclesPerSecond.Load())
+	_, _ = h.Write(buf[:11])
+
+	f.NIC.Core().WriteStateHash(h)
+
+	_, _ = h.Write(f.Switch.MAC[:])
+	f.Switch.ageClock.WriteStateHash(h)
+	f.Switch.rldp.WriteStateHash(h)
+}
+
+func writeUint32Slice(h hash.Hash, s []uint32, buf *[1024]byte) {
+	const perChunk = len(buf) / 4
+	for i := 0; i < len(s); i += perChunk {
+		end := min(i+perChunk, len(s))
+		off := 0
+		for _, v := range s[i:end] {
+			binary.LittleEndian.PutUint32(buf[off:off+4], v)
+			off += 4
+		}
+		_, _ = h.Write(buf[:off])
+	}
 }

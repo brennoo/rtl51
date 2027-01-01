@@ -242,3 +242,36 @@ func TestFlashControllerEmitsTraceFlash(t *testing.T) {
 		})
 	}
 }
+
+func TestTracerJSONLDeterministic(t *testing.T) {
+	ev := TraceEvent{
+		Op:     "test",
+		Target: "map",
+		Fields: map[string]any{
+			"zeta":  6,
+			"alpha": 1,
+			"delta": 4,
+			"beta":  2,
+			"gamma": 3,
+			"eps":   5,
+		},
+	}
+	var first []byte
+	for i := range 200 {
+		var buf bytes.Buffer
+		tr := NewTracer(&buf, TraceAll, TraceJSONL)
+		tr.Emit(TraceReg, ev)
+		got := buf.Bytes()
+		if i == 0 {
+			first = bytes.Clone(got)
+			wantFields := `"fields":{"alpha":1,"beta":2,"delta":4,"eps":5,"gamma":3,"zeta":6}`
+			if !strings.Contains(string(first), wantFields) {
+				t.Fatalf("JSONL fields not sorted: %s", first)
+			}
+			continue
+		}
+		if !bytes.Equal(got, first) {
+			t.Fatalf("iteration %d differed:\ngot:  %s\nwant: %s", i, got, first)
+		}
+	}
+}

@@ -224,7 +224,7 @@ func formatTraceLine(ev TraceEvent, format TraceFormat) ([]byte, error) {
 		if ev.HasValue {
 			rec.Value = new(ev.Value)
 		}
-		raw, err := json.Marshal(rec)
+		raw, err := json.Marshal(rec, json.Deterministic(true))
 		if err != nil {
 			return nil, err
 		}

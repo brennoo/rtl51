@@ -1,5 +1,10 @@
 package fabric
 
+import (
+	"encoding/binary"
+	"hash"
+)
+
 var (
 	broadcastMAC = [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 	zeroMAC      [6]byte
@@ -72,6 +77,13 @@ type AgeClock struct {
 // Reset zeroes the accumulated tick counter.
 func (c *AgeClock) Reset() {
 	c.ticks = 0
+}
+
+// WriteStateHash writes the deterministic serialized AgeClock state to h.
+func (c *AgeClock) WriteStateHash(h hash.Hash) {
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], c.ticks)
+	_, _ = h.Write(buf[:])
 }
 
 // Step advances c by 1 second and returns true whenever interval seconds have elapsed.

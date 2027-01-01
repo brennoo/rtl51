@@ -1,7 +1,9 @@
 package mcs51
 
 import (
+	"encoding/binary"
 	"fmt"
+	"hash"
 	"math/bits"
 )
 
@@ -1183,4 +1185,44 @@ func (c *CPU) dispatchISR(vec uint16, prioBit byte) {
 	c.PC = vec
 	c.Cycles += vectorCycles
 	c.advanceTimers(vectorCycles, false)
+}
+
+// WriteStateHash writes the deterministic serialized CPU state to h, normalizing the
+// potentially stale PSW parity bit on a local copy without mutating c.SFR.
+func (c *CPU) WriteStateHash(h hash.Hash) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint16(buf[:2], c.PC)
+	_, _ = h.Write(buf[:2])
+	binary.LittleEndian.PutUint64(buf[:], c.Cycles)
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write(c.IRAM[:])
+
+	sfr := c.SFR
+	if bits.OnesCount8(sfr[SFR_ACC-0x80])&1 == 1 {
+		sfr[SFR_PSW-0x80] |= PSW_P
+	} else {
+		sfr[SFR_PSW-0x80] &^= PSW_P
+	}
+	_, _ = h.Write(sfr[:])
+	_, _ = h.Write(c.XDATA[:])
+
+	buf[0] = c.irqActiveMask
+	buf[1] = boolByte(c.irqInhibit)
+	buf[2] = boolByte(c.serial0TXSkipStep)
+	buf[3] = boolByte(c.int0Low)
+	buf[4] = boolByte(c.int1Low)
+	buf[5] = boolByte(c.pfiPin)
+	buf[6] = boolByte(c.halted)
+	_, _ = h.Write(buf[:7])
+	binary.LittleEndian.PutUint32(buf[:4], c.clk12)
+	_, _ = h.Write(buf[:4])
+	binary.LittleEndian.PutUint64(buf[:], c.serial0TXRemaining)
+	_, _ = h.Write(buf[:])
+}
+
+func boolByte(v bool) byte {
+	if v {
+		return 1
+	}
+	return 0
 }

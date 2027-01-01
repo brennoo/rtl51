@@ -1,6 +1,11 @@
 package fabric
 
 import (
+	"encoding/binary"
+	"hash"
+	"maps"
+	"slices"
+
 	"github.com/brennoo/rtl51/pkg/chip"
 	"github.com/brennoo/rtl51/pkg/mcs51"
 	"github.com/brennoo/rtl51/pkg/soc"
@@ -55,4 +60,16 @@ type Fabric interface {
 	CountTX(port uint8, frame []byte)
 	CountRXDrop(port uint8)
 	CountTXDrop(port uint8)
+	WriteStateHash(h hash.Hash)
+}
+
+// WriteSortedMapU32U16 writes a length-prefixed map to h in deterministic ascending key order.
+func WriteSortedMapU32U16(h hash.Hash, m map[uint32]uint16, buf *[1024]byte) {
+	binary.LittleEndian.PutUint64(buf[:8], uint64(len(m)))
+	_, _ = h.Write(buf[:8])
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		binary.LittleEndian.PutUint32(buf[0:4], k)
+		binary.LittleEndian.PutUint16(buf[4:6], m[k])
+		_, _ = h.Write(buf[:6])
+	}
 }

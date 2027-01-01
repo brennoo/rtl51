@@ -3,6 +3,7 @@ package fabric
 import (
 	"bytes"
 	"encoding/binary"
+	"hash"
 
 	"github.com/brennoo/rtl51/pkg/soc"
 )
@@ -25,6 +26,14 @@ type RLDPState struct {
 func (r *RLDPState) Reset() {
 	r.ticks = 0
 	r.seen = 0
+}
+
+// WriteStateHash writes the deterministic serialized RLDPState state to h.
+func (r *RLDPState) WriteStateHash(h hash.Hash) {
+	var buf [6]byte
+	binary.LittleEndian.PutUint32(buf[0:4], r.ticks)
+	binary.LittleEndian.PutUint16(buf[4:6], r.seen)
+	_, _ = h.Write(buf[:])
 }
 
 // Tick advances the 1 Hz RLDP timer. When enabled and the configured period elapses,

@@ -3,6 +3,7 @@ package machine
 import (
 	"bytes"
 	"encoding/binary"
+	"hash"
 	"net"
 	"slices"
 	"strings"
@@ -176,6 +177,7 @@ func (f *fakeClockFabric) SetSwitchMAC([6]byte)                        {}
 func (f *fakeClockFabric) CountTX(uint8, []byte)                       {}
 func (f *fakeClockFabric) CountRXDrop(uint8)                           {}
 func (f *fakeClockFabric) CountTXDrop(uint8)                           {}
+func (f *fakeClockFabric) WriteStateHash(hash.Hash)                    {}
 
 func TestDynamicClockFractionalAccumulator(t *testing.T) {
 	// NOP; NOP; SJMP $-2 -> cycles per Step() = 1, 1, 3 (or simple NOP loop: 0x00, 0x00, ...).

@@ -1,6 +1,8 @@
 package soc
 
 import (
+	"encoding/binary"
+	"hash"
 	"math/bits"
 	"slices"
 
@@ -180,4 +182,12 @@ func (b *CodeBanker) ReadCode(pc uint16) byte {
 		psbank = b.cpu.RawSFR(mcs51.SFR_PSBANK)
 	}
 	return b.readBankedFlash(psbank, int(pc-0x4000))
+}
+
+// WriteStateHash writes the deterministic serialized CodeBanker state to h.
+func (b *CodeBanker) WriteStateHash(h hash.Hash) {
+	_, _ = h.Write(b.CommonCode[:])
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(b.flashAddrMask))
+	_, _ = h.Write(buf[:])
 }
