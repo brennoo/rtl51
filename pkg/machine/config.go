@@ -14,6 +14,9 @@ import (
 )
 
 // Options parameterizes machine construction, honoring flag > board/profile > chip-default precedence.
+// Callbacks and writers invoked during execution (SerialOut, Tracer's writer, and Unsupported's
+// onFirst callback) run synchronously while Machine's internal state lock is held and must not
+// call locking Machine methods (otherwise deadlock occurs).
 type Options struct {
 	SerialOut         io.Writer
 	ChipFamily        chip.Family

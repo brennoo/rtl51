@@ -2,6 +2,7 @@ package soc
 
 import (
 	"encoding/binary"
+	"hash"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -687,4 +688,36 @@ func writeTXRingDMA(ring []byte, txSlot, txHead uint16, ringOff int, xdata []byt
 		return end, false
 	}
 	return txHead, false
+}
+
+// WriteStateHash writes the deterministic serialized NICCore state to h.
+func (n *NICCore) WriteStateHash(h hash.Hash) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(n.rxQueue)))
+	_, _ = h.Write(buf[:])
+	for _, pkt := range n.rxQueue {
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(pkt)))
+		_, _ = h.Write(buf[:])
+		_, _ = h.Write(pkt)
+	}
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(n.rxRing)))
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write(n.rxRing)
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(n.txRing)))
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write(n.txRing)
+
+	binary.LittleEndian.PutUint16(buf[0:2], n.txBaseSlot)
+	binary.LittleEndian.PutUint16(buf[2:4], n.txSlot)
+	binary.LittleEndian.PutUint16(buf[4:6], n.txHead)
+	binary.LittleEndian.PutUint16(buf[6:8], n.txSlots)
+	_, _ = h.Write(buf[:])
+	buf[0] = n.rxSeq
+	_, _ = h.Write(buf[:1])
+	binary.LittleEndian.PutUint32(buf[:4], n.rxIntSts.Load())
+	_, _ = h.Write(buf[:4])
+	binary.LittleEndian.PutUint64(buf[:], n.txResyncs)
+	_, _ = h.Write(buf[:])
 }

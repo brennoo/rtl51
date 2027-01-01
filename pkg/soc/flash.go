@@ -3,6 +3,7 @@ package soc
 import (
 	"encoding/binary"
 	"fmt"
+	"hash"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
@@ -570,4 +571,44 @@ func (fc *FlashController) logUnhandled(cpu *mcs51.CPU, tconf, cmdW, cmdR byte) 
 	key := fmt.Sprintf("tconf=0x%02X,cmd=0x%02X,cmd_r=0x%02X", tconf, cmdW, cmdR)
 	detail := fmt.Sprintf("TCONF=0x%02X CMD=0x%02X CMD_R=0x%02X", tconf, cmdW, cmdR)
 	ReportUnsupported(fc.Unsupported, "spi-flash", key, detail, cpu)
+}
+
+// WriteStateHash writes the deterministic serialized FlashController state to h.
+func (fc *FlashController) WriteStateHash(h hash.Hash) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(fc.Data)))
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write(fc.Data)
+	_, _ = h.Write(fc.UID[:])
+	for i := range fc.SecReg {
+		_, _ = h.Write(fc.SecReg[i][:])
+	}
+	if fc.SecRegZeroAlias {
+		buf[0] = 1
+	} else {
+		buf[0] = 0
+	}
+	if fc.JEDECID != nil {
+		buf[1] = 1
+		buf[2], buf[3], buf[4] = fc.JEDECID[0], fc.JEDECID[1], fc.JEDECID[2]
+		_, _ = h.Write(buf[:5])
+	} else {
+		buf[1] = 0
+		_, _ = h.Write(buf[:2])
+	}
+	_, _ = h.Write(fc.SFDP[:])
+	buf[0] = fc.StatusReg
+	buf[1] = fc.StatusReg2
+	buf[2] = fc.StatusReg3
+	buf[3] = fc.nvStatusReg1
+	buf[4] = fc.nvStatusReg2
+	buf[5] = fc.nvStatusReg3
+	if fc.volSRWriteEn {
+		buf[6] = 1
+	} else {
+		buf[6] = 0
+	}
+	_, _ = h.Write(buf[:7])
+	binary.LittleEndian.PutUint64(buf[:], fc.busyUntil)
+	_, _ = h.Write(buf[:])
 }

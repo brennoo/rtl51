@@ -1,6 +1,8 @@
 package soc
 
 import (
+	"encoding/binary"
+	"hash"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -178,4 +180,22 @@ func (u *UARTConsole) Reset(cpu *mcs51.CPU) {
 		cpu.StartSerial0TX(0)
 		cpu.SetRawSFR(mcs51.SFR_SCON, 0x00)
 	}
+}
+
+// WriteStateHash writes the deterministic serialized UARTConsole state to h.
+func (u *UARTConsole) WriteStateHash(h hash.Hash) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(u.rxBuf)))
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write(u.rxBuf)
+	binary.LittleEndian.PutUint64(buf[:], uint64(u.rxCooldown))
+	_, _ = h.Write(buf[:])
+	if u.rxActive.Load() {
+		buf[0] = 1
+	} else {
+		buf[0] = 0
+	}
+	_, _ = h.Write(buf[:1])
 }

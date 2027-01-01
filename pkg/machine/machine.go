@@ -32,8 +32,10 @@ type Machine struct {
 	tracer       *soc.Tracer
 	unsupported  *soc.UnsupportedTracker
 
-	// stateMu serializes StepBatch, softReset, port/board mutations, and fabric inspection.
+	// stateMu serializes StepBatch, StepUntilCycle, softReset, port/board mutations, and fabric inspection.
 	stateMu           sync.Mutex
+	schedule          []InputEvent
+	schedHead         int
 	lastResetCycle    uint64
 	resetCount        atomic.Uint64
 	secCycleAccum     uint64
@@ -143,10 +145,21 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 }
 
 // InspectFabric runs fn with exclusive stateMu synchronization over m.Fabric.
+// fn must not call locking Machine methods (otherwise deadlock occurs).
 func (m *Machine) InspectFabric(fn func(fabric.Fabric)) {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
 	fn(m.Fabric)
+}
+
+// SetEgressSink registers an optional synchronous egress handler invoked for frames leaving
+// attached front ports, bypassing Attachment.RX channels (and preventing channel-full egress
+// drops and unread in-flight channel state). fn runs synchronously while stateMu is held and
+// must not call locking Machine methods (otherwise deadlock occurs).
+func (m *Machine) SetEgressSink(fn func(port uint8, frame []byte)) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.ports.SetEgressSink(fn)
 }
 
 func (m *Machine) softReset() {
@@ -207,12 +220,26 @@ func (m *Machine) strictUnsupportedHit() bool {
 	return hit
 }
 
-// StepBatch drains queued ingress through the fabric, then steps up to n DW8051 instructions
-// while advancing the dynamic-clock 1 Hz SecondTick accumulator. When StrictUnsupported is enabled,
-// execution halts immediately on the first recorded unsupported hardware access.
+// StepBatch drains queued ingress and due scheduled events, then steps up to n DW8051
+// instructions while applying scheduled events as their target cycle is reached and advancing
+// the dynamic-clock 1 Hz SecondTick accumulator. When StrictUnsupported is enabled, execution
+// halts immediately on the first recorded unsupported hardware access.
 func (m *Machine) StepBatch(n int) {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
+	m.stepLocked(n, 0, false)
+}
+
+// StepUntilCycle drains queued ingress and due scheduled events, then steps DW8051 instructions
+// until CPU.Cycles >= targetCycle (or StrictUnsupported halts execution). Any scheduled events
+// with Cycle <= CPU.Cycles are applied before returning.
+func (m *Machine) StepUntilCycle(targetCycle uint64) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.stepLocked(0, targetCycle, true)
+}
+
+func (m *Machine) stepLocked(maxSteps int, targetCycle uint64, byCycle bool) {
 	if m.strictUnsupportedHit() {
 		return
 	}
@@ -221,10 +248,28 @@ func (m *Machine) StepBatch(n int) {
 		return
 	}
 	cpu := m.CPU
+	nextSchedCycle := m.nextScheduledCycleLocked()
+	if cpu.Cycles >= nextSchedCycle {
+		m.applyScheduledLocked(cpu.Cycles)
+		if m.strictUnsupportedHit() {
+			return
+		}
+		nextSchedCycle = m.nextScheduledCycleLocked()
+	}
 	uart := m.UART
 	fab := m.Fabric
 	strict := m.strictUnsupported
-	for range n {
+	for {
+		if byCycle {
+			if cpu.Cycles >= targetCycle {
+				return
+			}
+		} else {
+			if maxSteps <= 0 {
+				return
+			}
+			maxSteps--
+		}
 		uart.PumpRX(cpu)
 		fab.PumpIRQ(cpu)
 		dt := uint64(cpu.Step())
@@ -233,15 +278,7 @@ func (m *Machine) StepBatch(n int) {
 		}
 		if cps := fab.CyclesPerSecond(); cps > 0 {
 			if cps != m.secRate {
-				if m.secRate > 0 {
-					m.advanceEmulatedTimeLocked(cpu.Cycles - dt)
-					m.rescaleEmulatedTimeRemLocked(m.secRate, cps)
-					if m.secCycleAccum > 0 {
-						hi, lo := bits.Mul64(m.secCycleAccum, cps)
-						m.secCycleAccum, _ = bits.Div64(hi, lo, m.secRate)
-					}
-				}
-				m.secRate = cps
+				m.rescaleSecRateLocked(cpu.Cycles-dt, cps)
 			}
 			m.secCycleAccum += dt
 			for m.secCycleAccum >= cps {
@@ -252,7 +289,26 @@ func (m *Machine) StepBatch(n int) {
 				}
 			}
 		}
+		if cpu.Cycles >= nextSchedCycle {
+			m.applyScheduledLocked(cpu.Cycles)
+			if strict && m.strictUnsupportedHit() {
+				return
+			}
+			nextSchedCycle = m.nextScheduledCycleLocked()
+		}
 	}
+}
+
+func (m *Machine) rescaleSecRateLocked(prevCycle, cps uint64) {
+	if m.secRate > 0 {
+		m.advanceEmulatedTimeLocked(prevCycle)
+		m.rescaleEmulatedTimeRemLocked(m.secRate, cps)
+		if m.secCycleAccum > 0 {
+			hi, lo := bits.Mul64(m.secCycleAccum, cps)
+			m.secCycleAccum, _ = bits.Div64(hi, lo, m.secRate)
+		}
+	}
+	m.secRate = cps
 }
 
 // Cycles returns the total DW8051 instruction cycles executed since power-on.
@@ -337,16 +393,25 @@ func (m *Machine) PreBootPatches() []string {
 	return out
 }
 
-// SendSerial queues input bytes for the 8051 UART receiver (SBUF / RI).
+// SendSerial queues input bytes for the 8051 UART receiver (SBUF / RI) at the current CPU cycle.
 func (m *Machine) SendSerial(data []byte) {
-	m.UART.Send(data)
+	if len(data) == 0 {
+		return
+	}
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.scheduleLocked(InputEvent{
+		Cycle: m.CPU.Cycles,
+		Kind:  InputSerial,
+		Data:  data,
+	})
 }
 
-// InputPending reports whether serial input or ingress frames are waiting.
+// InputPending reports whether serial input, ingress frames, or due scheduled events are waiting.
 func (m *Machine) InputPending() bool {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
-	return m.ports.IngressPending() || m.UART.Pending()
+	return m.ports.IngressPending() || m.UART.Pending() || m.scheduleDueLocked()
 }
 
 // BoardProfile returns a cloned copy of the machine's current front-to-chip board mapping.
@@ -451,10 +516,12 @@ func (m *Machine) IngressFrame(port uint8, frame []byte) {
 	}
 }
 
+func (m *Machine) switchIngressLocked(port uint8, frame []byte) {
+	m.routeEgressLocked(m.Fabric.Ingress(port, frame))
+}
+
 func (m *Machine) drainIngressLocked() {
-	m.ports.DrainIngress(func(port uint8, frame []byte) {
-		m.routeEgressLocked(m.Fabric.Ingress(port, frame))
-	})
+	m.ports.DrainIngress(m.switchIngressLocked)
 }
 
 func (m *Machine) handleCPUTX(eth []byte, tag soc.CPUTag, hasTag bool) {
