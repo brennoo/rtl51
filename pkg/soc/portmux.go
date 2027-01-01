@@ -87,7 +87,11 @@ func (m *PortMux) SetPcapClock(fn func() uint64) { m.pcapClock = fn }
 func (m *PortMux) SetEgressSink(fn func(port uint8, frame []byte)) { m.egressSink = fn }
 
 // DeliverIngress records an inbound frame to the configured pcapng sink (if any) and passes it to fn.
+// Out-of-range ports are ignored (matching EnqueueIngress).
 func (m *PortMux) DeliverIngress(port uint8, frame []byte, fn func(port uint8, frame []byte)) {
+	if port >= m.numPorts {
+		return
+	}
 	if m.pcap != nil {
 		m.pcap.Record(port, PcapInbound, m.pcapMicros(), frame)
 	}

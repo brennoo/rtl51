@@ -241,3 +241,30 @@ func TestPortMuxSynchronousEgressSink(t *testing.T) {
 		t.Fatalf("pcap recorded %d frames, want %d", len(gotTS), total)
 	}
 }
+
+func TestPortMuxDeliverIngressIgnoresOutOfRangePort(t *testing.T) {
+	mux := NewPortMux(8, 7)
+	var pcapBuf bytes.Buffer
+	b := board.Profile{Name: "test", FrontToChip: []uint8{0, 1, 2, 3}}
+	sink, err := NewPcapSink(&pcapBuf, nil, b, 8, 7)
+	if err != nil {
+		t.Fatalf("NewPcapSink: %v", err)
+	}
+	mux.SetPcap(sink)
+
+	clockCalls := 0
+	mux.SetPcapClock(func() uint64 {
+		clockCalls++
+		return 42
+	})
+	fnCalls := 0
+	mux.DeliverIngress(8, make([]byte, 60), func(uint8, []byte) {
+		fnCalls++
+	})
+	if err := sink.Close(); err != nil {
+		t.Fatalf("sink.Close: %v", err)
+	}
+	if clockCalls != 0 || fnCalls != 0 {
+		t.Fatalf("out-of-range DeliverIngress invoked clock=%d fn=%d, want (0, 0)", clockCalls, fnCalls)
+	}
+}
