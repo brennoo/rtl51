@@ -158,20 +158,22 @@ func (a *ASIC) emitPHYTrace(op string, key uint32, val uint16) {
 }
 
 func (a *ASIC) setPHYOCP(key uint32, val uint16) {
-	if !fabric.SetBoundedMapU32U16(a.PHYOCP, key, val, maxPHYOCPEntries) {
+	if !fabric.SetBoundedMapU32U16(a.PHYOCP, key, val, maxPHYOCPEntries) && a.unsupported != nil {
 		soc.ReportUnsupported(a.unsupported, "rtl8367-phy", "phy-ocp-cap", fmt.Sprintf("key=0x%08X", key), a.cpu)
 	}
 }
 
 func (a *ASIC) setPHYRTCTSRAM(key uint32, val uint16) {
-	if !fabric.SetBoundedMapU32U16(a.PHYRTCTSRAM, key, val, maxPHYRTCTSRAMEntries) {
+	if !fabric.SetBoundedMapU32U16(a.PHYRTCTSRAM, key, val, maxPHYRTCTSRAMEntries) && a.unsupported != nil {
 		soc.ReportUnsupported(a.unsupported, "rtl8367-phy", "phy-rtct-cap", fmt.Sprintf("key=0x%08X", key), a.cpu)
 	}
 }
 
 func (a *ASIC) readPHYOCP(phy uint8, ocpAddr uint16) uint16 {
 	if phy >= maxFrontPorts {
-		soc.ReportUnsupportedKind(a.unsupported, soc.UnsupportedRead, "rtl8367-phy", "phy-out-of-range", fmt.Sprintf("phy=%d ocp=0x%04X", phy, ocpAddr), a.cpu)
+		if a.unsupported != nil {
+			soc.ReportUnsupportedKind(a.unsupported, soc.UnsupportedRead, "rtl8367-phy", "phy-out-of-range", fmt.Sprintf("phy=%d ocp=0x%04X", phy, ocpAddr), a.cpu)
+		}
 		return 0
 	}
 	key := (uint32(phy) << 16) | uint32(ocpAddr)
@@ -207,7 +209,9 @@ func (a *ASIC) readPHYOCP(phy uint8, ocpAddr uint16) uint16 {
 
 func (a *ASIC) writePHYOCP(phy uint8, ocpAddr, val uint16) {
 	if phy >= maxFrontPorts {
-		soc.ReportUnsupported(a.unsupported, "rtl8367-phy", "phy-out-of-range", fmt.Sprintf("phy=%d ocp=0x%04X", phy, ocpAddr), a.cpu)
+		if a.unsupported != nil {
+			soc.ReportUnsupported(a.unsupported, "rtl8367-phy", "phy-out-of-range", fmt.Sprintf("phy=%d ocp=0x%04X", phy, ocpAddr), a.cpu)
+		}
 		return
 	}
 	key := (uint32(phy) << 16) | uint32(ocpAddr)

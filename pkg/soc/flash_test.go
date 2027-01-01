@@ -620,4 +620,13 @@ func TestFlashUnknownReadCmdDoesNotReadData(t *testing.T) {
 	if tracker.Len() > 6 {
 		t.Fatalf("flash unhandled keys unbounded: Len()=%d, want <= 6 (%+v)", tracker.Len(), tracker.Snapshot())
 	}
+
+	// Zero-allocation fast path when no UnsupportedReporter is attached.
+	fc.Unsupported = nil
+	allocs := testing.AllocsPerRun(50, func() {
+		fc.logUnhandled(cpu, "single-cmd", 0x18, 0x99, 0x00)
+	})
+	if allocs != 0 {
+		t.Fatalf("logUnhandled with nil reporter allocated %v", allocs)
+	}
 }

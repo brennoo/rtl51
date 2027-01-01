@@ -108,6 +108,40 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 		3, 0x06, 0x00, 0x44,
 	})
 
+	// Independent test-owned expectations (do not reuse rtl8367RegAccess helpers).
+	knownRO := map[uint16]bool{
+		RegTableAccessStatus: true, RegChipID: true, RegChipVer: true, RegRLDPLoopPortMask: true,
+		RegNICRXRDRL: true, RegNICRXRDRH: true, RegNICTXASRL: true, RegNICTXASRH: true,
+		RegNICCRXCPRL: true, RegNICCRXCPRH: true, RegNICCTXCPRL: true, RegNICCTXCPRH: true,
+		RegNICSTXCURPKTRL: true, RegNICSTXCURPKTRH: true,
+		RegGPIOIn0: true, RegGPIOIn1: true, RegGPIOIn2: true, RegGPIOIn3: true,
+		RegIndrectAccessStatus: true, RegIndrectAccessReadData: true,
+	}
+	for r := uint16(RegTableReadData0); r <= RegTableReadData0+9; r++ {
+		knownRO[r] = true
+	}
+	for r := uint16(RegMIBCounter0); r <= RegMIBCounter0+3; r++ {
+		knownRO[r] = true
+	}
+	for r := uint16(RegPort0Status); r < RegPort0Status+mibMaxPorts; r++ {
+		knownRO[r] = true
+	}
+	knownUnmodeled := func(reg uint16) bool {
+		switch {
+		case reg == RegQoSCtrl || (reg >= RegQoSPriSelBase && reg <= RegQoSPriSelEnd):
+			return true
+		case reg >= RegStormCtrlBase && reg <= RegStormCtrlEnd:
+			return true
+		case reg >= RegRateIngressBase && reg <= RegRateIngressEnd && (reg-RegRateIngressBase)%RateIngressStride == 0:
+			return true
+		case reg >= RegRateEgressBase && reg <= RegRateEgressEnd && (reg-RegRateEgressBase)%RateEgressStride == 0:
+			return true
+		case reg == RegMirrorCtrl2 || reg == RegSWC0 || reg == 0x1234 || reg == 0x1B00:
+			return true
+		}
+		return false
+	}
+
 	f.Fuzz(func(t *testing.T, chipSel byte, ops []byte) {
 		if len(ops) > 1024 {
 			return
@@ -121,13 +155,14 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 			ChipID:      uint32(chipID),
 			Unsupported: tracker,
 		}, fabric.Callbacks{})
+		initialTopo := fab.Topology()
 		a := fab.ASIC
 		regs := []uint16{
 			RegTableAccessCtrl, RegTableAccessAddr, RegTableWriteData0, RegTableWriteData0 + 1, RegTableWriteData0 + 2,
 			RegL2FlushCtrl0, RegL2FlushCtrl1, RegL2FlushCtrl2, RegL2FlushCtrl3,
 			RegMIBAddress, RegMIBCtrl0, RegIntrCtrl, RegIntrStatus, RegPortLinkDownInd, RegPortLinkUpInd,
 			RegIndrectAccessCtrl, RegIndrectAccessAddr,
-			RegDW8051Rdy, 0x09DA, 0x0302, 0x0900, 0x1410, 0x000F, 0x038C,
+			RegDW8051Rdy, 0x09DA, 0x0302, 0x0900, 0x1410, 0x000F, 0x038C, 0x1200, 0x1234, 0x1B00,
 			RegChipID, RegChipVer, RegPort0Status, RegRLDPLoopPortMask, RegTableAccessStatus, RegMIBCounter0, RegGPIOIn0,
 		}
 		for i := 0; i+4 <= len(ops); i += 4 {
@@ -139,20 +174,30 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 				reg = regs[int(ops[i+1])%len(regs)]
 			}
 			val := binary.LittleEndian.Uint16(ops[i+2 : i+4])
-			ro := isRegReadOnly(reg)
-			unmodeled := !isRegModeled(reg)
 			beforeRaw := a.Regs[reg]
+			var beforeRead uint16
+			if isWrite && knownRO[reg] {
+				beforeRead = a.ReadReg16(reg)
+			}
 			beforeHits := tracker.TotalHits()
+			beforeEnabling := tracker.EnablingLen()
 			if isWrite {
 				a.WriteReg16(reg, val)
-				if ro && a.Regs[reg] != beforeRaw {
-					t.Fatalf("RO reg 0x%04X mutated from 0x%X to 0x%X", reg, beforeRaw, a.Regs[reg])
+				if knownRO[reg] && (a.Regs[reg] != beforeRaw || a.ReadReg16(reg) != beforeRead) {
+					t.Fatalf("RO reg 0x%04X mutated: raw 0x%X->0x%X read 0x%X->0x%X",
+						reg, beforeRaw, a.Regs[reg], beforeRead, a.ReadReg16(reg))
 				}
 			} else {
 				_ = a.ReadReg16(reg)
+				if tracker.EnablingLen() != beforeEnabling {
+					t.Fatalf("read of reg 0x%04X tripped EnablingLen", reg)
+				}
 			}
-			if unmodeled && tracker.TotalHits() <= beforeHits {
+			if knownUnmodeled(reg) && tracker.TotalHits() <= beforeHits {
 				t.Fatalf("unmodeled reg 0x%04X (write=%v) not reported", reg, isWrite)
+			}
+			if fab.Topology() != initialTopo {
+				t.Fatalf("Topology mutated from %+v to %+v after reg 0x%04X", initialTopo, fab.Topology(), reg)
 			}
 			if a.highestL2Idx < 0 || a.highestL2Idx >= len(a.L2Table) {
 				t.Fatalf("highestL2Idx out of range: %d", a.highestL2Idx)

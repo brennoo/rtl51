@@ -353,10 +353,6 @@ var (
 	}()
 )
 
-func isRegReadOnly(reg uint16) bool {
-	return rtl837xRegAccess[reg]&regFlagRO != 0
-}
-
 func isRegModeled(reg uint16) bool {
 	return rtl837xRegAccess[reg]&regFlagModeled != 0
 }
@@ -567,19 +563,19 @@ func (a *ASIC) initNICDefaults() {
 }
 
 func (a *ASIC) setSDSReg(key uint32, val uint16) {
-	if !fabric.SetBoundedMapU32U16(a.SDSRegs, key, val, maxSDSRegEntries) {
+	if !fabric.SetBoundedMapU32U16(a.SDSRegs, key, val, maxSDSRegEntries) && a.unsupported != nil {
 		soc.ReportUnsupported(a.unsupported, "rtl837x-phy", "sds-reg-cap", fmt.Sprintf("key=0x%08X", key), a.cpu)
 	}
 }
 
 func (a *ASIC) setPHYReg(key uint32, val uint16) {
-	if !fabric.SetBoundedMapU32U16(a.PHYRegs, key, val, maxPHYRegEntries) {
+	if !fabric.SetBoundedMapU32U16(a.PHYRegs, key, val, maxPHYRegEntries) && a.unsupported != nil {
 		soc.ReportUnsupported(a.unsupported, "rtl837x-phy", "phy-reg-cap", fmt.Sprintf("key=0x%08X", key), a.cpu)
 	}
 }
 
 func (a *ASIC) setPHYSRAM(key uint32, val uint16) {
-	if !fabric.SetBoundedMapU32U16(a.PHYSRAM, key, val, maxPHYSRAMEntries) {
+	if !fabric.SetBoundedMapU32U16(a.PHYSRAM, key, val, maxPHYSRAMEntries) && a.unsupported != nil {
 		soc.ReportUnsupported(a.unsupported, "rtl837x-phy", "phy-sram-cap", fmt.Sprintf("key=0x%08X", key), a.cpu)
 	}
 }
@@ -630,7 +626,9 @@ func isClause45IDDev(dev uint32) bool {
 
 func (a *ASIC) readPHY(phyID, dev, reg uint32) uint16 {
 	if phyID >= 16 {
-		soc.ReportUnsupportedKind(a.unsupported, soc.UnsupportedRead, "rtl837x-phy", "phy-out-of-range", fmt.Sprintf("phy=%d dev=%d reg=0x%04X", phyID, dev&0x1F, reg), a.cpu)
+		if a.unsupported != nil {
+			soc.ReportUnsupportedKind(a.unsupported, soc.UnsupportedRead, "rtl837x-phy", "phy-out-of-range", fmt.Sprintf("phy=%d dev=%d reg=0x%04X", phyID, dev&0x1F, reg), a.cpu)
+		}
 		return 0
 	}
 	dev &= 0x1F
@@ -664,7 +662,9 @@ func (a *ASIC) readPHY(phyID, dev, reg uint32) uint16 {
 
 func (a *ASIC) writePHY(phyID, dev, reg uint32, val uint16) {
 	if phyID >= 16 {
-		soc.ReportUnsupported(a.unsupported, "rtl837x-phy", "phy-out-of-range", fmt.Sprintf("phy=%d dev=%d reg=0x%04X", phyID, dev&0x1F, reg), a.cpu)
+		if a.unsupported != nil {
+			soc.ReportUnsupported(a.unsupported, "rtl837x-phy", "phy-out-of-range", fmt.Sprintf("phy=%d dev=%d reg=0x%04X", phyID, dev&0x1F, reg), a.cpu)
+		}
 		return
 	}
 	dev &= 0x1F

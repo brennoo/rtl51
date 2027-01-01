@@ -569,6 +569,9 @@ func (fc *FlashController) erase(cpu *mcs51.CPU, base, n int, busyCycles uint64)
 // logUnhandled reports an unmodeled SPI flash command bucketed by transfer class so fuzzing
 // cannot grow the UnsupportedTracker key space without bound.
 func (fc *FlashController) logUnhandled(cpu *mcs51.CPU, class string, tconf, cmdW, cmdR byte) {
+	if fc.Unsupported == nil {
+		return
+	}
 	key := "unhandled-" + class
 	detail := fmt.Sprintf("tconf=0x%02X cmd=0x%02X cmd_r=0x%02X", tconf, cmdW, cmdR)
 	ReportUnsupported(fc.Unsupported, "spi-flash", key, detail, cpu)

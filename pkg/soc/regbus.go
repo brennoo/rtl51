@@ -91,16 +91,11 @@ func emitBusTrace(backend any, cat TraceMask, c *mcs51.CPU, op, target string, a
 	})
 }
 
-func reportBusUnsupported(backend any, kind UnsupportedKind, key, detail string, c *mcs51.CPU) {
-	src, ok := backend.(unsupportedSource)
-	if !ok {
-		return
+func getBusReporter(has bool, src unsupportedSource) UnsupportedReporter {
+	if !has {
+		return nil
 	}
-	r := src.Unsupported()
-	if r == nil {
-		return
-	}
-	r.ReportUnsupportedKind(kind, "regbus", key, detail, c)
+	return src.Unsupported()
 }
 
 // AttachRegBus32 hooks the 32-bit switchcore (plus optional SDS and SMI) indirect SFR bus onto cpu
@@ -109,6 +104,7 @@ func reportBusUnsupported(backend any, kind UnsupportedKind, key, detail string,
 func AttachRegBus32(cpu *mcs51.CPU, backend RegBackend32) {
 	sds, hasSDS := backend.(SDSBackend)
 	smi, hasSMI := backend.(SMIBackend)
+	unsupSrc, hasUnsupSrc := backend.(unsupportedSource)
 
 	cpu.SetSFRHooks(SFR_EXEC_STATUS, func(c *mcs51.CPU, addr byte) byte {
 		return 0 // Always ready
@@ -147,16 +143,16 @@ func AttachRegBus32(cpu *mcs51.CPU, backend RegBackend32) {
 				val := sds.ReadSDS(sdsPage, sdsReg)
 				set16(val)
 				emitBusTrace(backend, TracePHY, c, "read", "sds", uint32(sdsPage)<<8|uint32(sdsReg), uint32(val))
-			} else {
-				reportBusUnsupported(backend, UnsupportedEnabling, "unsupported-sds", fmt.Sprintf("cmd=0x%02X page=0x%02X reg=0x%02X", cmd, sdsPage, sdsReg), c)
+			} else if r := getBusReporter(hasUnsupSrc, unsupSrc); r != nil {
+				r.ReportUnsupportedKind(UnsupportedRead, "regbus", "unsupported-sds", fmt.Sprintf("cmd=0x%02X page=0x%02X reg=0x%02X", cmd, sdsPage, sdsReg), c)
 			}
 
 		case ExecWriteSDS:
 			if hasSDS {
 				sds.WriteSDS(sdsPage, sdsReg, val16)
 				emitBusTrace(backend, TracePHY, c, "write", "sds", uint32(sdsPage)<<8|uint32(sdsReg), uint32(val16))
-			} else {
-				reportBusUnsupported(backend, UnsupportedEnabling, "unsupported-sds", fmt.Sprintf("cmd=0x%02X page=0x%02X reg=0x%02X", cmd, sdsPage, sdsReg), c)
+			} else if r := getBusReporter(hasUnsupSrc, unsupSrc); r != nil {
+				r.ReportUnsupportedKind(UnsupportedEnabling, "regbus", "unsupported-sds", fmt.Sprintf("cmd=0x%02X page=0x%02X reg=0x%02X", cmd, sdsPage, sdsReg), c)
 			}
 
 		case ExecReadSMI:
@@ -165,8 +161,8 @@ func AttachRegBus32(cpu *mcs51.CPU, backend RegBackend32) {
 				val := smi.ReadSMI(phyID, dev, smiReg)
 				set16(val)
 				emitBusTrace(backend, TracePHY, c, "read", "smi", uint32(phyID)<<24|uint32(dev)<<16|uint32(smiReg), uint32(val))
-			} else {
-				reportBusUnsupported(backend, UnsupportedEnabling, "unsupported-smi", fmt.Sprintf("cmd=0x%02X dev=%d reg=0x%04X", cmd, dev, smiReg), c)
+			} else if r := getBusReporter(hasUnsupSrc, unsupSrc); r != nil {
+				r.ReportUnsupportedKind(UnsupportedRead, "regbus", "unsupported-smi", fmt.Sprintf("cmd=0x%02X dev=%d reg=0x%04X", cmd, dev, smiReg), c)
 			}
 
 		case ExecWriteSMI:
@@ -174,15 +170,17 @@ func AttachRegBus32(cpu *mcs51.CPU, backend RegBackend32) {
 				phyMask := uint16(c.RawSFR(SFR_SMI_PHYMASK)) | uint16(c.RawSFR(SFR_SMI_DEV)&1)<<8
 				smi.WriteSMI(phyMask, dev, smiReg, val16)
 				emitBusTrace(backend, TracePHY, c, "write", "smi", uint32(phyMask)<<20|uint32(dev)<<16|uint32(smiReg), uint32(val16))
-			} else {
-				reportBusUnsupported(backend, UnsupportedEnabling, "unsupported-smi", fmt.Sprintf("cmd=0x%02X dev=%d reg=0x%04X", cmd, dev, smiReg), c)
+			} else if r := getBusReporter(hasUnsupSrc, unsupSrc); r != nil {
+				r.ReportUnsupportedKind(UnsupportedEnabling, "regbus", "unsupported-smi", fmt.Sprintf("cmd=0x%02X dev=%d reg=0x%04X", cmd, dev, smiReg), c)
 			}
 
 		default:
-			if cmd == 0 {
-				reportBusUnsupported(backend, UnsupportedBenignWrite, "exec-cmd-zero", fmt.Sprintf("cmd=0x00 addr=0x%04X", regAddr), c)
-			} else {
-				reportBusUnsupported(backend, UnsupportedEnabling, "unknown-cmd-reg32", fmt.Sprintf("cmd=0x%02X addr=0x%04X", cmd, regAddr), c)
+			if r := getBusReporter(hasUnsupSrc, unsupSrc); r != nil {
+				if cmd == 0 {
+					r.ReportUnsupportedKind(UnsupportedBenignWrite, "regbus", "exec-cmd-zero", fmt.Sprintf("cmd=0x00 addr=0x%04X", regAddr), c)
+				} else {
+					r.ReportUnsupportedKind(UnsupportedEnabling, "regbus", "unknown-cmd-reg32", fmt.Sprintf("cmd=0x%02X addr=0x%04X", cmd, regAddr), c)
+				}
 			}
 		}
 	})
@@ -191,6 +189,7 @@ func AttachRegBus32(cpu *mcs51.CPU, backend RegBackend32) {
 // AttachSplitRegBus16 hooks the split-staged 16-bit switchcore SFR bus (0xA4:0xA5 write, 0xA6:0xA7 read)
 // onto cpu and traces register reads/writes (TraceReg) when backend implements Tracer() *Tracer.
 func AttachSplitRegBus16(cpu *mcs51.CPU, backend RegBackend16) {
+	unsupSrc, hasUnsupSrc := backend.(unsupportedSource)
 	cpu.SetRawSFR(SFR_EXEC_GO, 0)
 	cpu.SetSFRHooks(SFR_EXEC_STATUS, func(c *mcs51.CPU, addr byte) byte {
 		return 0 // Always ready
@@ -216,10 +215,12 @@ func AttachSplitRegBus16(cpu *mcs51.CPU, backend RegBackend16) {
 			emitBusTrace(backend, TraceReg, c, "write", "reg16", uint32(regAddr), uint32(val))
 
 		default:
-			if cmd == 0 {
-				reportBusUnsupported(backend, UnsupportedBenignWrite, "exec-cmd-zero", fmt.Sprintf("cmd=0x00 addr=0x%04X", regAddr), c)
-			} else {
-				reportBusUnsupported(backend, UnsupportedEnabling, "unknown-cmd-reg16", fmt.Sprintf("cmd=0x%02X addr=0x%04X", cmd, regAddr), c)
+			if r := getBusReporter(hasUnsupSrc, unsupSrc); r != nil {
+				if cmd == 0 {
+					r.ReportUnsupportedKind(UnsupportedBenignWrite, "regbus", "exec-cmd-zero", fmt.Sprintf("cmd=0x00 addr=0x%04X", regAddr), c)
+				} else {
+					r.ReportUnsupportedKind(UnsupportedEnabling, "regbus", "unknown-cmd-reg16", fmt.Sprintf("cmd=0x%02X addr=0x%04X", cmd, regAddr), c)
+				}
 			}
 		}
 	})

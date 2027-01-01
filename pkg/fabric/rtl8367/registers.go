@@ -500,10 +500,6 @@ var rtl8367RegAccess = func() [65536]uint8 {
 	return access
 }()
 
-func isRegReadOnly(reg uint16) bool {
-	return rtl8367RegAccess[reg]&regFlagRO != 0
-}
-
 func isRegModeled(reg uint16) bool {
 	return rtl8367RegAccess[reg]&regFlagModeled != 0
 }

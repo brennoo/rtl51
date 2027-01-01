@@ -112,7 +112,7 @@ Like the standard 8051, the DW8051 separates memory into distinct address spaces
 
 `WriteBit` on an SFR (`bitAddr >= 0x80`) reads `sfrAddr = bitAddr & 0xF8` via `ReadDirect`, modifies `1 << (bitAddr & 7)`, and writes back via `WriteDirect`, invoking registered peripheral `SFRWriteHook` callbacks identically to byte writes.
 
-On RTL837x, `AttachRegBus32` dispatches 32-bit switchcore registers (`0xA4..0xA7`), indirect SerDes (`0x93`–`0x94`), and SMI/MDIO (`0xC2`–`0xC5`); split-staged 16-bit targets use `AttachSplitRegBus16`, where `ExecReadReg` (`0x01`) writes `0xA6:0xA7` without altering `0xA4:0xA5` and `ExecWriteReg` (`0x03`) reads `0xA4:0xA5` without altering `0xA6:0xA7`. When a backend implements `Unsupported() UnsupportedReporter`, unknown `SFR_EXEC_GO` commands report under subsystem `regbus` (`exec-cmd-zero` as `UnsupportedBenignWrite`, other unknown commands and missing SDS/SMI backends as `UnsupportedEnabling`).
+On RTL837x, `AttachRegBus32` dispatches 32-bit switchcore registers (`0xA4..0xA7`), indirect SerDes (`0x93`–`0x94`), and SMI/MDIO (`0xC2`–`0xC5`); split-staged 16-bit targets use `AttachSplitRegBus16`, where `ExecReadReg` (`0x01`) writes `0xA6:0xA7` without altering `0xA4:0xA5` and `ExecWriteReg` (`0x03`) reads `0xA4:0xA5` without altering `0xA6:0xA7`. When a backend implements `Unsupported() UnsupportedReporter` returning a non-nil reporter, unknown `SFR_EXEC_GO` commands report under subsystem `regbus` (`exec-cmd-zero` as `UnsupportedBenignWrite`, missing SDS/SMI reads as `UnsupportedRead`, and missing SDS/SMI writes or other unknown commands as `UnsupportedEnabling`).
 
 ### Tests
 

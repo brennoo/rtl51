@@ -577,6 +577,20 @@ func TestRegisterAccessMasksSaturateAndBoundedMaps(t *testing.T) {
 			t.Fatalf("missing event %q; snapshot=%+v", want, tracker.Snapshot())
 		}
 	}
+
+	// Zero-allocation fast path when no UnsupportedReporter is attached.
+	a.unsupported = nil
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = a.ReadReg16(0x1234)
+		a.WriteReg16(0x1234, 0xBEEF)
+		_ = a.readPHYOCP(maxFrontPorts, OCPMIIBMCR)
+		a.writePHYOCP(maxFrontPorts, OCPMIIBMCR, 0x1234)
+		a.setPHYOCP(0xFFFFFF, 1)
+		a.setPHYRTCTSRAM(0xFFFFFF, 1)
+	})
+	if allocs != 0 {
+		t.Fatalf("rtl8367 unsupported paths with nil reporter allocated %v", allocs)
+	}
 }
 
 func TestRTL8367SSiliconDefaultsIPMCAndLUT(t *testing.T) {
