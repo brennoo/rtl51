@@ -2647,13 +2647,12 @@ func TestCPUOnUnsupported(t *testing.T) {
 		events = append(events, key+":"+detail)
 	}
 
-	// Quiet writes: PCON (Idle/Stop/SMOD0), SPC_FNC=0, SCON1=0/0x80, SBUF1=0x55, EICON=0x00/0x40/0x08.
+	// Quiet writes: PCON (Idle/Stop/SMOD0), SPC_FNC=0, SCON1=0/0x80, EICON=0x00/0x40/0x08.
 	cpu.WriteDirect(SFR_PCON, 0x81)
 	cpu.WriteDirect(SFR_PCON, 0x02)
 	cpu.WriteDirect(SFR_SPC_FNC, 0x00)
 	cpu.WriteDirect(SFR_SCON1, 0x00)
 	cpu.WriteDirect(SFR_SCON1, 0x80)
-	cpu.WriteDirect(SFR_SBUF1, 0x55)
 	cpu.WriteDirect(SFR_EICON, 0x00)
 	cpu.WriteDirect(SFR_EICON, 0x40)
 	cpu.WriteDirect(SFR_EICON, 0x08)
@@ -2661,8 +2660,9 @@ func TestCPUOnUnsupported(t *testing.T) {
 		t.Fatalf("modeled writes emitted unsupported events: %v", events)
 	}
 
-	// Positive write for remaining unmodeled SPC_FNC.0 (WRS).
+	// Positive writes for remaining unmodeled SPC_FNC.0 (WRS) and stubbed SBUF1.
 	cpu.WriteDirect(SFR_SPC_FNC, 0x01)
+	cpu.WriteDirect(SFR_SBUF1, 0x55)
 
 	// Reset preserves OnUnsupported callback.
 	cpu.Reset()
@@ -2670,6 +2670,7 @@ func TestCPUOnUnsupported(t *testing.T) {
 
 	want := []string{
 		"spc-fnc:SPC_FNC=0x01",
+		"sbuf1:SBUF1=0x55",
 		"spc-fnc:SPC_FNC=0x01",
 	}
 	if len(events) != len(want) {
@@ -3852,6 +3853,304 @@ func TestResetPreservesPinsAndDefersInsideStep(t *testing.T) {
 						tc.name, c.PC, c.clk12, c.irqActiveMask, c.SP(), c.IRAM[0x30])
 				}
 			})
+		}
+	})
+}
+
+func TestLivenessPredicatesStoppedHaltedIdleNoWake(t *testing.T) {
+	c := newFlatCPU(nil)
+	if c.Halted() || c.Stopped() || c.IdleNoWake() {
+		t.Fatalf("initial liveness: halted=%v stopped=%v idleNoWake=%v", c.Halted(), c.Stopped(), c.IdleNoWake())
+	}
+
+	// Idle with EA=0, EPFI=0 -> IdleNoWake is true.
+	c.WriteDirect(SFR_PCON, pconIdle)
+	if !c.IdleNoWake() || c.Stopped() || c.Halted() {
+		t.Fatalf("idle with no wake: halted=%v stopped=%v idleNoWake=%v", c.Halted(), c.Stopped(), c.IdleNoWake())
+	}
+
+	// Idle with EA=1 but IE[6:0]=0 and EIE[4:0]=0 -> still IdleNoWake.
+	c.WriteDirect(SFR_IE, 0x80)
+	c.WriteDirect(SFR_EIE, 0x00)
+	if !c.IdleNoWake() {
+		t.Fatal("idle with EA=1 and no enabled sources should report IdleNoWake")
+	}
+
+	// Enabling any standard IRQ (e.g., EX1) clears IdleNoWake.
+	c.WriteDirect(SFR_IE, 0x84)
+	if c.IdleNoWake() {
+		t.Fatal("idle with EX1 enabled should not report IdleNoWake")
+	}
+
+	// Enabling only an extended IRQ (e.g., EX2) clears IdleNoWake.
+	c.WriteDirect(SFR_IE, 0x80)
+	c.WriteDirect(SFR_EIE, 0x01)
+	if c.IdleNoWake() {
+		t.Fatal("idle with EX2 enabled should not report IdleNoWake")
+	}
+
+	// Inside a low-priority ISR, low-priority EX2 cannot wake Idle -> IdleNoWake is true.
+	c.irqActiveMask = irqPrioLow
+	if !c.IdleNoWake() {
+		t.Fatal("idle inside low-prio ISR with only low-prio EX2 should report IdleNoWake")
+	}
+	// Promoting EX2 to high priority allows wakeup.
+	c.WriteDirect(SFR_EIP, 0x01)
+	if c.IdleNoWake() {
+		t.Fatal("idle inside low-prio ISR with high-prio EX2 should not report IdleNoWake")
+	}
+
+	// Inside a high-priority ISR, only EPFI can wake Idle.
+	c.irqActiveMask = irqPrioHigh
+	if !c.IdleNoWake() {
+		t.Fatal("idle inside high-prio ISR without EPFI should report IdleNoWake")
+	}
+	c.WriteDirect(SFR_EICON, eiconEPFI)
+	if c.IdleNoWake() {
+		t.Fatal("idle inside high-prio ISR with EPFI enabled should not report IdleNoWake")
+	}
+
+	// Inside PFI ISR, nothing can wake Idle even with EPFI=1.
+	c.irqActiveMask = irqPrioHighest
+	if !c.IdleNoWake() {
+		t.Fatal("idle inside PFI ISR should report IdleNoWake")
+	}
+
+	// Mainline with EPFI=1 and EA=0 wakes on PFI.
+	c.irqActiveMask = 0
+	c.WriteDirect(SFR_IE, 0x00)
+	c.WriteDirect(SFR_EIE, 0x00)
+	if c.IdleNoWake() {
+		t.Fatal("idle with EPFI=1 and EA=0 should not report IdleNoWake")
+	}
+
+	// Stop Mode and external Halt take precedence over Idle.
+	c.WriteDirect(SFR_EICON, 0x00)
+	c.WriteDirect(SFR_PCON, pconIdle|pconStop)
+	if !c.Stopped() || c.IdleNoWake() || c.Halted() {
+		t.Fatalf("stop+idle: halted=%v stopped=%v idleNoWake=%v", c.Halted(), c.Stopped(), c.IdleNoWake())
+	}
+	c.Reset()
+	if c.Stopped() || c.IdleNoWake() || c.Halted() {
+		t.Fatalf("after Reset: halted=%v stopped=%v idleNoWake=%v", c.Halted(), c.Stopped(), c.IdleNoWake())
+	}
+	c.WriteDirect(SFR_PCON, pconIdle)
+	c.Halt()
+	if !c.Halted() || c.Stopped() || c.IdleNoWake() {
+		t.Fatalf("halt+idle: halted=%v stopped=%v idleNoWake=%v", c.Halted(), c.Stopped(), c.IdleNoWake())
+	}
+}
+
+func TestStepResultFaultsAndIRQReporting(t *testing.T) {
+	t.Run("fault_string", func(t *testing.T) {
+		if got := StepFault(0).String(); got != "none" {
+			t.Fatalf("StepFault(0).String() = %q, want none", got)
+		}
+		if got := (FaultReservedOpcode | FaultStrayRETI).String(); got != "reserved-opcode|stray-reti" {
+			t.Fatalf("String() = %q, want reserved-opcode|stray-reti", got)
+		}
+	})
+
+	t.Run("reserved_opcode_and_stray_reti", func(t *testing.T) {
+		rom := make([]byte, 0x40)
+		rom[0x10] = 0xA5 // reserved opcode
+		rom[0x11] = 0x32 // RETI (with irqActiveMask == 0 -> stray)
+		rom[0x12] = 0x32 // RETI (with irqActiveMask != 0 -> valid)
+		c := newFlatCPU(rom)
+		c.PC = 0x10
+		res := c.StepWithResult()
+		if !res.Executed || res.Opcode != 0xA5 || res.Faults != FaultReservedOpcode || res.PC != 0x10 {
+			t.Fatalf("reserved opcode StepResult = %+v", res)
+		}
+		c.SetSP(0x20)
+		c.IRAM[0x1F], c.IRAM[0x20] = 0x12, 0x00
+		res = c.StepWithResult()
+		if res.Faults != FaultStrayRETI || res.Opcode != 0x32 {
+			t.Fatalf("stray RETI StepResult = %+v", res)
+		}
+		c.irqActiveMask = irqPrioLow
+		res = c.StepWithResult()
+		if res.Faults != 0 {
+			t.Fatalf("valid RETI unexpected fault: %+v", res)
+		}
+	})
+
+	t.Run("sp_overflow_underflow_and_active_bank_collision", func(t *testing.T) {
+		rom := make([]byte, 0x40)
+		rom[0x10], rom[0x11] = 0xC0, SFR_ACC // PUSH ACC
+		rom[0x12], rom[0x13] = 0xD0, SFR_ACC // POP ACC
+		rom[0x14], rom[0x15], rom[0x16] = 0x12, 0x00, 0x20
+		rom[0x20] = 0x22 // RET
+		rom[0x21] = 0x00 // NOP (IRQ entry test)
+		c := newFlatCPU(rom)
+
+		// Keil C51 puts stack at 0x08+ while Bank 0 is active -> must NOT fault.
+		c.SetSP(0x07)
+		c.PC = 0x10
+		if res := c.StepWithResult(); res.Faults != 0 {
+			t.Fatalf("Keil Bank-0 SP=0x07->0x08 push falsely faulted: %+v", res)
+		}
+
+		// Active Bank 1 (0x08..0x0F): pushing into 0x08 must fault.
+		c.SetRawSFR(SFR_PSW, PSW_RS0)
+		c.SetSP(0x07)
+		c.PC = 0x10
+		if res := c.StepWithResult(); res.Faults != FaultSPBankCollision {
+			t.Fatalf("Bank-1 collision push = %+v, want FaultSPBankCollision", res)
+		}
+
+		// Active Bank 3 (0x18..0x1F): pushing into 0x1F must fault.
+		c.SetRawSFR(SFR_PSW, PSW_RS1|PSW_RS0)
+		c.SetSP(0x1E)
+		c.PC = 0x10
+		if res := c.StepWithResult(); res.Faults != FaultSPBankCollision {
+			t.Fatalf("Bank-3 collision push = %+v, want FaultSPBankCollision", res)
+		}
+
+		// PUSH overflow 0xFF -> 0x00 with Bank 0 active triggers both FaultSPOverflow and FaultSPBankCollision.
+		c.SetRawSFR(SFR_PSW, 0x00)
+		c.SetSP(0xFF)
+		c.PC = 0x10
+		if res := c.StepWithResult(); res.Faults != (FaultSPOverflow | FaultSPBankCollision) {
+			t.Fatalf("SP overflow push = %+v, want sp-overflow|sp-bank-collision", res)
+		}
+
+		// POP underflow 0x00 -> 0xFF.
+		c.SetSP(0x00)
+		c.PC = 0x12
+		if res := c.StepWithResult(); res.Faults != FaultSPUnderflow {
+			t.Fatalf("SP underflow pop = %+v, want FaultSPUnderflow", res)
+		}
+
+		// LCALL overflow 0xFF -> 0x00 -> 0x01.
+		c.SetSP(0xFF)
+		c.PC = 0x14
+		if res := c.StepWithResult(); res.Faults != (FaultSPOverflow | FaultSPBankCollision) {
+			t.Fatalf("LCALL SP overflow = %+v", res)
+		}
+
+		// RET underflow 0x01 -> 0x00 -> 0xFF.
+		c.SetSP(0x01)
+		c.PC = 0x20
+		if res := c.StepWithResult(); res.Faults != FaultSPUnderflow {
+			t.Fatalf("RET SP underflow = %+v", res)
+		}
+
+		// dispatchISR overflow 0xFF -> 0x00 -> 0x01 and IRQ vector reporting.
+		c.SetSP(0xFF)
+		c.SetRawSFR(SFR_IE, 0x82)
+		c.SetRawSFR(SFR_TCON, tconTF0)
+		c.PC = 0x21
+		res := c.StepWithResult()
+		if !res.IRQTaken || res.IRQVector != VecTimer0 || res.Faults&(FaultSPOverflow|FaultSPBankCollision) != (FaultSPOverflow|FaultSPBankCollision) {
+			t.Fatalf("dispatchISR overflow/IRQ = %+v", res)
+		}
+	})
+
+	t.Run("unmapped_fetch_provenance_not_opcode_ff", func(t *testing.T) {
+		rom := make([]byte, 0x5000)
+		rom[0x10] = 0xFF // MOV R7, A (valid opcode byte 0xFF!)
+		rom[0x4000] = 0x00
+		c := newFlatCPU(rom)
+		c.SetRawSFR(SFR_PSBANK, 1)
+		c.PC = 0x10
+		if res := c.StepWithResult(); res.Faults != 0 || res.Opcode != 0xFF {
+			t.Fatalf("valid MOV R7, A (0xFF) faulted: %+v", res)
+		}
+
+		// Default provenance check rejects pc >= 0x4000 && PSBANK == 0.
+		c.SetRawSFR(SFR_PSBANK, 0)
+		c.PC = 0x4000
+		if res := c.StepWithResult(); res.Faults != FaultUnmappedFetch {
+			t.Fatalf("PSBANK==0 fetch = %+v, want FaultUnmappedFetch", res)
+		}
+
+		// Custom CodeFetchValid callback overrides default check.
+		c.CodeFetchValid = func(pc uint16, bank byte) bool {
+			return pc == 0x10 && bank == 1
+		}
+		c.SetRawSFR(SFR_PSBANK, 2)
+		c.PC = 0x10
+		if res := c.StepWithResult(); res.Faults != FaultUnmappedFetch {
+			t.Fatalf("custom CodeFetchValid reject = %+v, want FaultUnmappedFetch", res)
+		}
+		c.SetRawSFR(SFR_PSBANK, 1)
+		c.PC = 0x10
+		if res := c.StepWithResult(); res.Faults != 0 {
+			t.Fatalf("custom CodeFetchValid allow = %+v, want no fault", res)
+		}
+	})
+
+	t.Run("idle_wakeup_irq_hook_filtering_and_deferred_reset", func(t *testing.T) {
+		rom := make([]byte, 0x40)
+		rom[0x10] = 0xA5                                     // reserved opcode
+		rom[0x11] = 0x00                                     // NOP
+		rom[0x12], rom[0x13], rom[0x14] = 0x75, SFR_P2, 0x01 // MOV P2, #1 -> triggers Reset()
+		rom[0x15] = 0x00
+		rom[VecTimer0] = 0x32
+		c := newFlatCPU(rom)
+		c.SetSFRHooks(SFR_P2, nil, func(cpu *CPU, _, _ byte) {
+			cpu.ReportFault(FaultBankStackRange)
+			cpu.Reset()
+		})
+
+		// Idle wakeup reports Executed=false, IRQTaken=true, IRQVector=VecTimer0.
+		c.SetRawSFR(SFR_PCON, pconIdle)
+		c.SetRawSFR(SFR_IE, 0x82)
+		c.SetRawSFR(SFR_TCON, tconTF0)
+		c.PC = 0x11
+		res := c.StepWithResult()
+		if res.Executed || !res.IRQTaken || res.IRQVector != VecTimer0 || res.Faults != 0 {
+			t.Fatalf("idle wakeup StepResult = %+v", res)
+		}
+
+		// StepNotifyFaults filters out clean steps.
+		var got []StepResult
+		c.Reset()
+		c.SetStepHook(StepNotifyFaults, func(r StepResult) { got = append(got, r) })
+		c.PC = 0x11
+		c.Step() // clean NOP -> filtered
+		c.PC = 0x10
+		c.Step() // 0xA5 -> reported
+		if len(got) != 1 || got[0].Faults != FaultReservedOpcode {
+			t.Fatalf("StepNotifyFaults got %+v", got)
+		}
+
+		// Deferred Reset() inside Step() preserves the faulting step's StepResult and hook.
+		got = got[:0]
+		c.PC = 0x12
+		c.Step()
+		if c.PC != VecReset || len(got) != 1 || got[0].Faults != FaultBankStackRange || got[0].PC != 0x12 {
+			t.Fatalf("deferred reset StepResult: PC=0x%04X got=%+v", c.PC, got)
+		}
+
+		// StepNotifyIRQ reports only IRQ entries.
+		got = got[:0]
+		c.SetStepHook(StepNotifyIRQ, func(r StepResult) { got = append(got, r) })
+		c.PC = 0x10
+		c.Step() // fault only -> filtered
+		c.SetRawSFR(SFR_IE, 0x82)
+		c.SetRawSFR(SFR_TCON, tconTF0)
+		c.PC = 0x11
+		c.Step() // IRQ taken -> reported
+		if len(got) != 1 || !got[0].IRQTaken || got[0].IRQVector != VecTimer0 {
+			t.Fatalf("StepNotifyIRQ got %+v", got)
+		}
+
+		// StepNotifyAll reports every step; nil disables.
+		got = got[:0]
+		c.SetStepHook(StepNotifyAll, func(r StepResult) { got = append(got, r) })
+		c.PC = 0x11
+		c.Step()
+		if len(got) != 1 || !got[0].Executed || got[0].Opcode != 0x00 {
+			t.Fatalf("StepNotifyAll got %+v", got)
+		}
+		got = got[:0]
+		c.SetStepHook(StepNotifyAll, nil)
+		c.PC = 0x10
+		c.Step()
+		if len(got) != 0 || c.trackStep {
+			t.Fatalf("SetStepHook(nil) did not disable tracking: got=%+v track=%v", got, c.trackStep)
 		}
 	})
 }

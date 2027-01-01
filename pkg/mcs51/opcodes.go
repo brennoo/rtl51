@@ -52,12 +52,25 @@ func InstructionLen(op byte) int {
 // Step executes a single 8051 instruction at c.PC, updates flags/registers, and advances timers/interrupts.
 func (c *CPU) Step() uint32 {
 	before := c.Cycles
+	track := c.trackStep
+	var startPC uint16
+	var startBank byte
+	if track {
+		startPC = c.PC
+		startBank = c.SFR[SFR_PSBANK-0x80]
+		c.stepFaults = 0
+		c.stepIRQTaken = false
+		c.stepIRQVector = 0
+	}
 	c.irqInhibit = false
 	pcon := c.SFR[SFR_PCON-0x80]
 	if c.inStopMode() {
 		// DW8051 Stop Mode (PCON.1) or external Halt(): CPU core and on-chip timers remain halted until Reset().
 		// Advance CPU.Cycles by 1 so cycle-bounded callers (StepBatch, -max-cycles, pacing) remain monotonic.
 		c.Cycles++
+		if track {
+			c.finishStep(1, startPC, startBank, 0, false)
+		}
 		return 1
 	}
 	if (pcon & pconIdle) != 0 {
@@ -66,10 +79,17 @@ func (c *CPU) Step() uint32 {
 		preFlags := c.pendingIRQMaskFor(enMask)
 		c.Cycles++
 		c.stepTimersAndInterrupts(1, preFlags, enMask)
-		return uint32(c.Cycles - before)
+		dt := uint32(c.Cycles - before)
+		if track {
+			c.finishStep(dt, startPC, startBank, 0, false)
+		}
+		return dt
 	}
 	enMask := c.dispatchableIRQMask()
 	preFlags := c.pendingIRQMaskFor(enMask)
+	if track {
+		c.checkCodeFetch(startPC, startBank)
+	}
 	op := c.fetch8()
 	cyc := uint32(dwCycles[op])
 	if cyc == 0 { // MOVX
@@ -165,6 +185,10 @@ func (c *CPU) Step() uint32 {
 		c.irqInhibit = true
 		c.PopPC()
 		switch {
+		case c.irqActiveMask == 0:
+			if track {
+				c.stepFaults |= FaultStrayRETI
+			}
 		case (c.irqActiveMask & irqPrioHighest) != 0:
 			c.irqActiveMask &^= irqPrioHighest
 		case (c.irqActiveMask & irqPrioHigh) != 0:
@@ -344,6 +368,9 @@ func (c *CPU) Step() uint32 {
 		}
 		c.SFR[SFR_PSW-0x80] = psw
 	case 0xA5: // Reserved opcode
+		if track {
+			c.stepFaults |= FaultReservedOpcode
+		}
 	case 0xA6, 0xA7: // MOV @Ri, direct
 		src := c.fetch8()
 		c.WriteIndirect(c.R(op&1), c.ReadDirect(src))
@@ -480,12 +507,22 @@ func (c *CPU) Step() uint32 {
 
 	c.Cycles += uint64(cyc)
 	if c.pendingReset {
+		faults := c.stepFaults
 		c.pendingReset = false
 		c.resetNow()
-		return uint32(c.Cycles - before)
+		dt := uint32(c.Cycles - before)
+		if track {
+			c.stepFaults = faults
+			c.finishStep(dt, startPC, startBank, op, true)
+		}
+		return dt
 	}
 	c.stepTimersAndInterrupts(cyc, preFlags, enMask)
-	return uint32(c.Cycles - before) // includes the vectoring LCALL when an interrupt was taken
+	dt := uint32(c.Cycles - before) // includes the vectoring LCALL when an interrupt was taken
+	if track {
+		c.finishStep(dt, startPC, startBank, op, true)
+	}
+	return dt
 }
 
 func (c *CPU) jumpRel(rel int8) {

@@ -615,3 +615,123 @@ func TestCodeBankerAttachCPUIdempotentAndCPUScoped(t *testing.T) {
 		t.Fatalf("cpu2 mutated by cpu1.Reset: x97=0x%02X ptr=0x%04X", cpu2.RawSFR(SFR_XDATA_BANK), bankStackPtr(cpu2))
 	}
 }
+
+func TestCodeBankerCodeFetchValidAndBankStackRangeFault(t *testing.T) {
+	// 128 KB flash, all erased (0xFF) except CommonCode page 0 (0x0002..0x0FFF) and bank 1 page at 0x4000.
+	raw := bytes.Repeat([]byte{0xFF}, 0x20000)
+	raw[0], raw[1] = 0x00, 0x40
+	raw[2+0x0010] = 0xFF // valid MOV R7, A inside programmed CommonCode page 0
+	raw[2+0x0011] = 0x00 // NOP so page 0 is not erased
+	raw[0x004000] = 0x00 // programmed bank 1 page 0x04
+
+	fc := NewFlashController(FlashMedia{Data: raw})
+	banker := NewCodeBanker(fc)
+	cpu := mcs51.NewCPU(banker.ReadCode)
+	banker.AttachCPU(cpu)
+	fc.AttachSFRs(cpu)
+
+	// Valid opcode 0xFF inside a programmed page does NOT fault.
+	cpu.PC = 0x0010
+	if res := cpu.StepWithResult(); res.Faults != 0 || res.Opcode != 0xFF {
+		t.Fatalf("valid 0xFF in programmed CommonCode page 0 faulted: %+v", res)
+	}
+
+	// Erased CommonCode page 1 (0x1000..0x1FFF) faults.
+	cpu.PC = 0x1000
+	if res := cpu.StepWithResult(); res.Faults != mcs51.FaultUnmappedFetch {
+		t.Fatalf("erased CommonCode page 1 = %+v, want FaultUnmappedFetch", res)
+	}
+
+	// PSBANK == 0, PSBANK > MaxCodeBank, and offset past len(flash.Data) all fault.
+	for _, tc := range []struct {
+		name string
+		bank byte
+		pc   uint16
+		want bool
+	}{
+		{"bank0", 0x00, 0x4000, false},
+		{"bank1_programmed", 0x01, 0x4000, true},
+		{"bank1_erased_page", 0x01, 0x6000, false},
+		{"bank_over_max", MaxCodeBank + 1, 0x4000, false},
+		{"past_flash_end", 0x04, 0x4000, false},
+	} {
+		if got := banker.CodeFetchValid(tc.pc, tc.bank); got != tc.want {
+			t.Errorf("%s: CodeFetchValid(0x%04X, 0x%02X) = %v, want %v", tc.name, tc.pc, tc.bank, got, tc.want)
+		}
+	}
+
+	// Verify SPI PageProgram and SectorErase invalidate FlashController's lazy erased-page cache.
+	if banker.CodeFetchValid(0x6000, 0x01) {
+		t.Fatal("bank 1 offset 0x6000 (flash 0x6000) should start erased")
+	}
+	writeFlashCmd := func(tconf, cmd byte, addr uint32, data byte) {
+		cpu.SetRawSFR(SFR_FLASH_TCONF, tconf)
+		cpu.SetRawSFR(SFR_FLASH_CMD, cmd)
+		cpu.SetRawSFR(SFR_FLASH_ADDR0, byte(addr))
+		cpu.SetRawSFR(SFR_FLASH_ADDR8, byte(addr>>8))
+		cpu.SetRawSFR(SFR_FLASH_ADDR16, byte(addr>>16))
+		cpu.SetRawSFR(SFR_FLASH_DATA0, data)
+		fc.execCommand(cpu)
+		cpu.Cycles += flashBusyEraseCycles
+	}
+	writeFlashCmd(0x18, SPICmdWriteEnable, 0, 0)
+	writeFlashCmd(0x09, SPICmdPageProgram, 0x006000, 0x00)
+	if !banker.CodeFetchValid(0x6000, 0x01) {
+		t.Fatal("CodeFetchValid stayed stale after SPI PageProgram")
+	}
+	writeFlashCmd(0x18, SPICmdWriteEnable, 0, 0)
+	writeFlashCmd(0x08, SPICmdSectorErase, 0x006000, 0)
+	if banker.CodeFetchValid(0x6000, 0x01) {
+		t.Fatal("CodeFetchValid stayed stale after SPI SectorErase")
+	}
+
+	// Reload clears CommonCode page cache.
+	copy(fc.Data[2+0x1000:], []byte{0x00})
+	if banker.CodeFetchValid(0x1000, 0x01) {
+		t.Fatal("CommonCode page 1 should still be cached erased before Reload")
+	}
+	banker.Reload()
+	if !banker.CodeFetchValid(0x1000, 0x01) {
+		t.Fatal("CommonCode page 1 should become valid after Reload")
+	}
+
+	// Bank-stack (SFR_BANK_RET 0xBB) range checks:
+	// Valid 0x8000 push/pop and boundary 0xC000 -> 0xBFFF -> 0xC000 must not fault.
+	banker.CommonCode[0x0020], banker.CommonCode[0x0021], banker.CommonCode[0x0022] = 0x75, SFR_BANK_RET, 0x05 // MOV 0xBB, #5
+	banker.CommonCode[0x0023], banker.CommonCode[0x0024] = 0xE5, SFR_BANK_RET                                  // MOV A, 0xBB
+	banker.commonPageStatus[0] = 0
+
+	cpu.SetRawSFR(SFR_BANK_SP_L, 0x00)
+	cpu.SetRawSFR(SFR_BANK_SP_H, 0x80)
+	cpu.PC = 0x0020
+	if res := cpu.StepWithResult(); res.Faults != 0 {
+		t.Fatalf("valid push from 0x8000 faulted: %+v", res)
+	}
+	if res := cpu.StepWithResult(); res.Faults != 0 {
+		t.Fatalf("valid pop from 0x7FFF faulted: %+v", res)
+	}
+
+	cpu.SetRawSFR(SFR_BANK_SP_L, 0x00)
+	cpu.SetRawSFR(SFR_BANK_SP_H, 0xC0)
+	cpu.PC = 0x0020
+	if res := cpu.StepWithResult(); res.Faults != 0 || bankStackPtr(cpu) != 0xBFFF {
+		t.Fatalf("push 0xC000->0xBFFF faulted or wrong ptr: %+v ptr=0x%04X", res, bankStackPtr(cpu))
+	}
+	if res := cpu.StepWithResult(); res.Faults != 0 || bankStackPtr(cpu) != 0xC000 {
+		t.Fatalf("pop 0xBFFF->0xC000 faulted or wrong ptr: %+v ptr=0x%04X", res, bankStackPtr(cpu))
+	}
+
+	// Pop at 0xC000 (old >= XDATASRAMLimit) faults.
+	cpu.PC = 0x0023
+	if res := cpu.StepWithResult(); res.Faults != mcs51.FaultBankStackRange {
+		t.Fatalf("pop at 0xC000 = %+v, want FaultBankStackRange", res)
+	}
+
+	// Push from 0xC001 (ptr=0xC000 >= XDATASRAMLimit) faults.
+	cpu.SetRawSFR(SFR_BANK_SP_L, 0x01)
+	cpu.SetRawSFR(SFR_BANK_SP_H, 0xC0)
+	cpu.PC = 0x0020
+	if res := cpu.StepWithResult(); res.Faults != mcs51.FaultBankStackRange {
+		t.Fatalf("push from 0xC001 = %+v, want FaultBankStackRange", res)
+	}
+}

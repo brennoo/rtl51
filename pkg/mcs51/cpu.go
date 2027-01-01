@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash"
 	"math/bits"
+	"strings"
 )
 
 // Standard 8051 & DW8051 SFR addresses.
@@ -176,6 +177,68 @@ type ResetHook func(cpu *CPU)
 // CodeBankReader translates a 16-bit PC into a code byte.
 type CodeBankReader func(pc uint16) byte
 
+// StepFault is a bitmask of silent architectural faults or suspicious events observed during a CPU step.
+type StepFault uint16
+
+const (
+	FaultReservedOpcode  StepFault = 1 << iota // Reserved opcode 0xA5 executed
+	FaultSPOverflow                            // PushByte wrapped SP from 0xFF to 0x00
+	FaultSPUnderflow                           // PopByte wrapped SP from 0x00 to 0xFF
+	FaultSPBankCollision                       // PushByte wrote into the active register bank (PSW.RS1:RS0)
+	FaultStrayRETI                             // RETI (0x32) executed with no interrupt in service
+	FaultUnmappedFetch                         // Instruction fetch from an unmapped or erased code region/bank
+	FaultBankStackRange                        // Hardware bank-stack (SFR_BANK_RET 0xBB) push/pop out of XDATA SRAM bounds
+)
+
+// String returns a "|"-separated list of set fault names, or "none" when f is zero.
+func (f StepFault) String() string {
+	if f == 0 {
+		return "none"
+	}
+	var names []string
+	for _, entry := range [...]struct {
+		bit  StepFault
+		name string
+	}{
+		{FaultReservedOpcode, "reserved-opcode"},
+		{FaultSPOverflow, "sp-overflow"},
+		{FaultSPUnderflow, "sp-underflow"},
+		{FaultSPBankCollision, "sp-bank-collision"},
+		{FaultStrayRETI, "stray-reti"},
+		{FaultUnmappedFetch, "unmapped-fetch"},
+		{FaultBankStackRange, "bank-stack-range"},
+	} {
+		if f&entry.bit != 0 {
+			names = append(names, entry.name)
+		}
+	}
+	if len(names) == 0 {
+		return fmt.Sprintf("0x%X", uint16(f))
+	}
+	return strings.Join(names, "|")
+}
+
+// StepResult reports per-step execution metadata, faults, and interrupt-entry state when step tracking is enabled.
+type StepResult struct {
+	Cycles    uint32
+	PC        uint16
+	Bank      byte
+	Opcode    byte
+	Executed  bool
+	IRQTaken  bool
+	IRQVector uint16
+	Faults    StepFault
+}
+
+// StepNotify selects which StepResult events invoke the callback installed via SetStepHook.
+type StepNotify uint8
+
+const (
+	StepNotifyFaults StepNotify = 1 << iota // Invoke hook when StepResult.Faults != 0
+	StepNotifyIRQ                           // Invoke hook when StepResult.IRQTaken is true
+	StepNotifyAll                           // Invoke hook after every step
+)
+
 // CPU models a Synopsys DesignWare DW8051 core with 256B IRAM, 64KB XDATA, and hookable SFRs/code banking.
 type CPU struct {
 	PC     uint16
@@ -189,6 +252,10 @@ type CPU struct {
 
 	// OnUnsupported is invoked when firmware writes to enable an unmodeled DW8051 core feature.
 	OnUnsupported func(key, detail string)
+
+	// CodeFetchValid optionally validates (pc, psbank) fetch provenance when step tracking is active.
+	// Returning false sets FaultUnmappedFetch. When nil, pc >= 0x4000 && psbank == 0 faults.
+	CodeFetchValid func(pc uint16, bank byte) bool
 
 	sfrReadHooks    [128]SFRReadHook
 	sfrWriteHooks   [128]SFRWriteHook
@@ -212,6 +279,15 @@ type CPU struct {
 	int1Low bool
 	pfiPin  bool
 	halted  bool // latched by external CPU-halt control (e.g. RTL837x RegReset bit 4) until Reset()
+
+	// Optional per-step observer state (excluded from WriteStateHash).
+	stepHook      func(StepResult)
+	stepNotify    StepNotify
+	trackStep     bool
+	lastStep      StepResult
+	stepFaults    StepFault
+	stepIRQTaken  bool
+	stepIRQVector uint16
 }
 
 // NewCPU creates and resets a DW8051 CPU instance.
@@ -415,11 +491,80 @@ func (c *CPU) Halted() bool {
 	return c.halted
 }
 
+// Stopped reports whether the CPU core is in DW8051 Stop Mode (PCON.1 == 1).
+func (c *CPU) Stopped() bool {
+	return (c.SFR[SFR_PCON-0x80] & pconStop) != 0
+}
+
+// IdleNoWake reports whether the CPU core is in Idle Mode (PCON.0 == 1) with no enabled
+// interrupt source capable of waking it (accounting for current ISR priority nesting and EPFI).
+// Returns false when externally halted or in Stop Mode.
+func (c *CPU) IdleNoWake() bool {
+	return !c.inStopMode() && (c.SFR[SFR_PCON-0x80]&pconIdle) != 0 && c.dispatchableIRQMask() == 0
+}
+
+// ReportFault records f in the current step's StepResult when step tracking is active.
+func (c *CPU) ReportFault(f StepFault) {
+	if c.trackStep {
+		c.stepFaults |= f
+	}
+}
+
+// SetStepHook registers an optional per-step observer filtered by notify.
+// Passing fn == nil or notify == 0 disables step tracking with zero per-step overhead.
+func (c *CPU) SetStepHook(notify StepNotify, fn func(StepResult)) {
+	c.stepHook = fn
+	c.stepNotify = notify
+	c.trackStep = fn != nil && notify != 0
+}
+
+// StepWithResult executes one step with tracking enabled and returns its StepResult.
+func (c *CPU) StepWithResult() StepResult {
+	c.trackStep = true
+	c.Step()
+	res := c.lastStep
+	c.trackStep = c.stepHook != nil && c.stepNotify != 0
+	return res
+}
+
+func (c *CPU) checkCodeFetch(pc uint16, bank byte) {
+	if c.CodeFetchValid != nil {
+		if !c.CodeFetchValid(pc, bank) {
+			c.stepFaults |= FaultUnmappedFetch
+		}
+		return
+	}
+	if pc >= 0x4000 && bank == 0 {
+		c.stepFaults |= FaultUnmappedFetch
+	}
+}
+
+func (c *CPU) finishStep(cycles uint32, pc uint16, bank, op byte, executed bool) {
+	res := StepResult{
+		Cycles:    cycles,
+		PC:        pc,
+		Bank:      bank,
+		Opcode:    op,
+		Executed:  executed,
+		IRQTaken:  c.stepIRQTaken,
+		IRQVector: c.stepIRQVector,
+		Faults:    c.stepFaults,
+	}
+	c.lastStep = res
+	if c.stepHook != nil {
+		n := c.stepNotify
+		if (n&StepNotifyAll) != 0 || ((n&StepNotifyFaults) != 0 && res.Faults != 0) || ((n&StepNotifyIRQ) != 0 && res.IRQTaken) {
+			c.stepHook(res)
+		}
+	}
+}
+
 func (c *CPU) inStopMode() bool {
 	return c.halted || (c.SFR[SFR_PCON-0x80]&pconStop) != 0
 }
 
 // SetPFI drives the active-high external power-fail interrupt input (EICON.4 PFI).
+// Unwired on RTL837x/RTL8367 SoCs (no production callers; unit-test / fuzz-only injection point).
 func (c *CPU) SetPFI(high bool) {
 	c.pfiPin = high
 	if high && !c.inStopMode() {
@@ -428,6 +573,7 @@ func (c *CPU) SetPFI(high bool) {
 }
 
 // TriggerWDTI simulates a rising edge on the external DW8051 wdti pin, latching EICON.3 (WDTI).
+// Unwired on RTL837x/RTL8367 SoCs (no production callers; unit-test / fuzz-only injection point).
 func (c *CPU) TriggerWDTI() {
 	if !c.inStopMode() {
 		c.SFR[SFR_EICON-0x80] |= eiconWDTI
@@ -436,6 +582,7 @@ func (c *CPU) TriggerWDTI() {
 
 // ReceiveSerial1 delivers a received byte into Serial Port 1 (SBUF1) and asserts SCON1.0 (RI_1)
 // when REN_1 (SCON1.4) is set and RI_1 is clear.
+// Unwired on RTL837x/RTL8367 SoCs (no production callers; unit-test / fuzz-only injection point).
 func (c *CPU) ReceiveSerial1(b byte) bool {
 	if c.inStopMode() {
 		return false
@@ -450,6 +597,7 @@ func (c *CPU) ReceiveSerial1(b byte) bool {
 }
 
 // PulseT0 simulates a falling edge on the external t0 counter pin when C/T0 = 1.
+// Unwired on RTL837x/RTL8367 SoCs (no production callers; unit-test / fuzz-only injection point).
 func (c *CPU) PulseT0() {
 	if c.inStopMode() {
 		return
@@ -466,6 +614,7 @@ func (c *CPU) PulseT0() {
 }
 
 // PulseT1 simulates a falling edge on the external t1 counter pin when C/T1 = 1.
+// Unwired on RTL837x/RTL8367 SoCs (no production callers; unit-test / fuzz-only injection point).
 func (c *CPU) PulseT1() {
 	if c.inStopMode() {
 		return
@@ -484,6 +633,7 @@ func (c *CPU) PulseT1() {
 }
 
 // PulseT2 simulates a falling edge on the external t2 counter pin when C/T2 = 1.
+// Unwired on RTL837x/RTL8367 SoCs (no production callers; unit-test / fuzz-only injection point).
 func (c *CPU) PulseT2() {
 	if c.inStopMode() {
 		return
@@ -496,6 +646,7 @@ func (c *CPU) PulseT2() {
 }
 
 // TriggerT2EX simulates a falling edge on the external t2ex pin when T2CON.3 (EXEN2) is set.
+// Unwired on RTL837x/RTL8367 SoCs (no production callers; unit-test / fuzz-only injection point).
 func (c *CPU) TriggerT2EX() {
 	if c.inStopMode() {
 		return
@@ -569,6 +720,9 @@ func (c *CPU) WriteDirect(addr, val byte) {
 		c.updateParity()
 	case SFR_SBUF1:
 		c.SFR[SFR_SCON1-0x80] |= sconTI
+		if c.OnUnsupported != nil {
+			c.OnUnsupported("sbuf1", fmt.Sprintf("SBUF1=0x%02X", val))
+		}
 	case SFR_IE, SFR_IP, SFR_EIE, SFR_EIP, SFR_EICON:
 		c.irqInhibit = true
 	}
@@ -746,13 +900,25 @@ func (c *CPU) setPSWFlag(mask byte, v bool) {
 }
 
 func (c *CPU) PushByte(v byte) {
-	sp := c.SP() + 1
+	old := c.SP()
+	sp := old + 1
+	if c.trackStep {
+		if old == 0xFF {
+			c.stepFaults |= FaultSPOverflow
+		}
+		if (sp & 0xF8) == c.regBankBase() {
+			c.stepFaults |= FaultSPBankCollision
+		}
+	}
 	c.SetSP(sp)
 	c.IRAM[sp] = v
 }
 
 func (c *CPU) PopByte() byte {
 	sp := c.SP()
+	if c.trackStep && sp == 0x00 {
+		c.stepFaults |= FaultSPUnderflow
+	}
 	v := c.IRAM[sp]
 	c.SetSP(sp - 1)
 	return v
@@ -1272,6 +1438,10 @@ func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, detected uint16, highP
 func (c *CPU) dispatchISR(vec uint16, prioBit byte) {
 	c.SFR[SFR_PCON-0x80] &^= pconIdle // Any enabled interrupt wakes the CPU from Idle Mode (PCON.0).
 	c.irqActiveMask |= prioBit
+	if c.trackStep {
+		c.stepIRQTaken = true
+		c.stepIRQVector = vec
+	}
 	c.PushPC()
 	c.PC = vec
 	c.Cycles += vectorCycles

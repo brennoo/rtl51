@@ -35,11 +35,12 @@ const (
 // (0x4000..0xFFFF via SFR_PSBANK 0x96), the XDATA-backed SFR_BANK_RET (0xBB) / 0xBA:0xB9 LIFO stack,
 // and the SFR_XDATA_BANK (0x97) read-only flash-to-XDATA window (0x4000..0xBFFF).
 type CodeBanker struct {
-	CommonCode    [0x4000]byte
-	flash         *FlashController
-	cpu           *mcs51.CPU
-	hookedCPUs    []*mcs51.CPU
-	flashAddrMask int // enclosing power-of-two SPI NOR address mask (chipSize - 1), cached at init
+	CommonCode       [0x4000]byte
+	flash            *FlashController
+	cpu              *mcs51.CPU
+	hookedCPUs       []*mcs51.CPU
+	flashAddrMask    int      // enclosing power-of-two SPI NOR address mask (chipSize - 1), cached at init
+	commonPageStatus [4]uint8 // lazy 4 KB cache: 0=unknown, 1=programmed, 2=erased (not hashed)
 }
 
 // NewCodeBanker initializes a CodeBanker backed by flash and loads the 16 KB CommonCode window.
@@ -117,10 +118,15 @@ func (b *CodeBanker) AttachCPU(cpu *mcs51.CPU) {
 	}
 	windows := b.buildBankWindows()
 	cpu.SetCodeWindows(&b.CommonCode, &windows)
+	cpu.CodeFetchValid = b.CodeFetchValid
 	resetBankerSFRs(cpu)
 	cpu.SetSFRHooks(SFR_BANK_RET, func(c *mcs51.CPU, addr byte) byte {
 		val := c.RawSFR(SFR_BANK_RET)
-		ptr := bankStackPtr(c) + 1
+		old := bankStackPtr(c)
+		if old >= XDATASRAMLimit {
+			c.ReportFault(mcs51.FaultBankStackRange)
+		}
+		ptr := old + 1
 		c.SetRawSFR(SFR_BANK_SP_L, byte(ptr))
 		c.SetRawSFR(SFR_BANK_SP_H, byte(ptr>>8))
 		var next byte
@@ -135,6 +141,8 @@ func (b *CodeBanker) AttachCPU(cpu *mcs51.CPU) {
 		c.SetRawSFR(SFR_BANK_SP_H, byte(ptr>>8))
 		if ptr < XDATASRAMLimit {
 			c.XDATA[ptr] = val // bypasses 0x97 flash-to-XDATA mapping (confirmed on silicon)
+		} else {
+			c.ReportFault(mcs51.FaultBankStackRange)
 		}
 		c.SetRawSFR(SFR_BANK_RET, val)
 	})
@@ -154,11 +162,41 @@ func (b *CodeBanker) AttachCPU(cpu *mcs51.CPU) {
 	}
 }
 
+// CodeFetchValid reports whether an instruction fetch at (pc, bank) targets a mapped,
+// non-erased 4 KB code page. Used by CPU step tracking to detect FaultUnmappedFetch
+// by address/bank provenance rather than opcode value 0xFF.
+func (b *CodeBanker) CodeFetchValid(pc uint16, bank byte) bool {
+	if pc < 0x4000 {
+		page := pc >> 12
+		if s := b.commonPageStatus[page]; s != 0 {
+			return s == 1
+		}
+		start := int(page) << 12
+		for _, v := range b.CommonCode[start : start+0x1000] {
+			if v != 0xFF {
+				b.commonPageStatus[page] = 1
+				return true
+			}
+		}
+		b.commonPageStatus[page] = 2
+		return false
+	}
+	if bank == 0 || bank > MaxCodeBank || b.flash == nil {
+		return false
+	}
+	off := 0x004000 + (int(bank)-1)*0xC000 + int(pc-0x4000)
+	if off >= len(b.flash.Data) {
+		return false
+	}
+	return !b.flash.PageErased(off >> 12)
+}
+
 // Reload copies the 16 KB CommonCode from flash offset 0x0002..0x4001.
 func (b *CodeBanker) Reload() {
 	if b.flash != nil && len(b.flash.Data) >= 2+len(b.CommonCode) {
 		copy(b.CommonCode[:], b.flash.Data[2:2+len(b.CommonCode)])
 	}
+	clear(b.commonPageStatus[:])
 }
 
 // Reset reloads CommonCode from flash and restores SFR_BANK_SP_L/H, SFR_BANK_RET, and SFR_XDATA_BANK defaults.
