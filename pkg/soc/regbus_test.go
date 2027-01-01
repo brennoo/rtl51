@@ -273,8 +273,8 @@ type fakeUnsupportedBackend32 struct {
 	rep  UnsupportedReporter
 }
 
-func (b *fakeUnsupportedBackend32) ReadReg(reg uint16) uint32       { return b.regs[reg] }
-func (b *fakeUnsupportedBackend32) WriteReg(reg uint16, val uint32) { b.regs[reg] = val }
+func (b *fakeUnsupportedBackend32) ReadReg(reg uint16) uint32        { return b.regs[reg] }
+func (b *fakeUnsupportedBackend32) WriteReg(reg uint16, val uint32)  { b.regs[reg] = val }
 func (b *fakeUnsupportedBackend32) Unsupported() UnsupportedReporter { return b.rep }
 
 type fakeUnsupportedBackend16 struct {

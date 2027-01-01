@@ -243,16 +243,16 @@ func TestReportUnsupportedHelpers(t *testing.T) {
 		gotMap[string(ev.Kind)+":"+ev.Subsystem+":"+ev.Key] = ev.Detail
 	}
 	want := map[string]string{
-		"read:test-acl:acl-rule-7":             "",
-		"read:default:reg-0x9999":              "",
-		"benign-write:test-acl:acl-rule-7":     "val=0x000000FF",
-		"benign-write:test-rate:rate-0x002F":   "val=0xFFFF",
-		"benign-write:default:reg-0x9999":      "val=0x0000",
-		"enabling:test-acl:acl-rule-7":         "val=0x00000020",
-		"enabling:direct:k1":                   "d1",
-		"enabling:default:reg-0x4930":          "val=0x00000024",
-		"enabling:default:reg-0x484A":          "val=0x00000024",
-		"enabling:test-rate:rate-0x000F":       "val=0x0100",
+		"read:test-acl:acl-rule-7":           "",
+		"read:default:reg-0x9999":            "",
+		"benign-write:test-acl:acl-rule-7":   "val=0x000000FF",
+		"benign-write:test-rate:rate-0x002F": "val=0xFFFF",
+		"benign-write:default:reg-0x9999":    "val=0x0000",
+		"enabling:test-acl:acl-rule-7":       "val=0x00000020",
+		"enabling:direct:k1":                 "d1",
+		"enabling:default:reg-0x4930":        "val=0x00000024",
+		"enabling:default:reg-0x484A":        "val=0x00000024",
+		"enabling:test-rate:rate-0x000F":     "val=0x0100",
 	}
 	if len(gotMap) != len(want) {
 		t.Fatalf("got %v, want %v", gotMap, want)
