@@ -33,7 +33,7 @@ func makeSyntheticTPLinkUpdate(t *testing.T, magic, reserved uint32, b3Extra []b
 func makeSyntheticTPLinkFullWithKey(t *testing.T, magic, reserved uint32, pub *rsa.PublicKey) []byte {
 	t.Helper()
 	upd := makeSyntheticTPLinkUpdate(t, magic, reserved, nil)
-	full, err := assembleFullFlash(upd)
+	full, _, err := assembleFullFlash(upd)
 	if err != nil {
 		t.Fatalf("assembleFullFlash: %v", err)
 	}
@@ -414,8 +414,8 @@ func TestSignCheckKeyAndSignature(t *testing.T) {
 	if len(otpBlobs) != 1 || !verifySignCheckSignature(otpBlobs[0].pub, defaultUIDV2, otpProv.Data[0x1FC026:0x1FC0A6]) {
 		t.Fatal("OTPAlgoV2_1 SignCheck signature failed verification against defaultUIDV2")
 	}
-	if len(otpProv.Patches) != 3 {
-		t.Fatalf("expected 3 patches for OTPAlgoV2_1 donor image, got %v", otpProv.Patches)
+	if len(otpProv.Patches) != 4 || otpProv.Patches[0].Kind != FlashPatchOTPProvision {
+		t.Fatalf("expected 4 patches (OTP + 3 SignCheck) for OTPAlgoV2_1 donor image, got %+v", otpProv.Patches)
 	}
 }
 
@@ -614,8 +614,15 @@ func TestTPLinkFactoryAndSignCheckMetadata(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ProvisionFlash(expanded): %v", err)
 		}
-		if len(expProv.Patches) != 3 {
-			t.Fatalf("expected 3 patches after ExpandUpdateToFull + ProvisionFlash, got %+v", expProv.Patches)
+		if len(expProv.Patches) != 7 ||
+			expProv.Patches[0].Kind != FlashPatchVectorStubs || !expProv.Patches[0].SyntheticCode ||
+			expProv.Patches[1].Kind != FlashPatchHandoffStub || !expProv.Patches[1].SyntheticCode ||
+			expProv.Patches[2].Kind != FlashPatchSeededMAC || expProv.Patches[2].SyntheticCode ||
+			expProv.Patches[3].Kind != FlashPatchSeededFactory || expProv.Patches[3].SyntheticCode ||
+			expProv.Patches[4].Kind != FlashPatchSignCheckPublicKey || expProv.Patches[4].SyntheticCode ||
+			expProv.Patches[5].Kind != FlashPatchSignCheckSignature || expProv.Patches[5].SyntheticCode ||
+			expProv.Patches[6].Kind != FlashPatchRuntimeChecksum || expProv.Patches[6].SyntheticCode {
+			t.Fatalf("expected 7 patches after ExpandUpdateToFull + ProvisionFlash, got %+v", expProv.Patches)
 		}
 	})
 

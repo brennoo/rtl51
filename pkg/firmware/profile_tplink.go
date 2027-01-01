@@ -115,7 +115,9 @@ func (tplinkProfile) PopulateInfo(data []byte, info *ImageInfo) {
 
 	if info.Kind == ImageKindFullManaged && len(data) >= ConfigMACOffset+6 {
 		info.MACOffset = ConfigMACOffset
-		info.MAC = bytes.Clone(data[ConfigMACOffset : ConfigMACOffset+6])
+		if mac := data[ConfigMACOffset : ConfigMACOffset+6]; isValidUnicastMAC(mac) {
+			info.MAC = bytes.Clone(mac)
+		}
 		for _, magic := range tplinkConfigMagics {
 			if ip, _, ok := readFlashConfigIP(magic, data, tplinkUserConfigOffset, true, true); ok {
 				info.IP = net.IPv4(ip[0], ip[1], ip[2], ip[3])
@@ -140,7 +142,7 @@ func (tplinkProfile) PopulateInfo(data []byte, info *ImageInfo) {
 	info.SignCheck = inspectSignCheck(data, info.Container)
 }
 
-func (tplinkProfile) SeedExpandedNVRAM(full []byte, info ImageInfo) error {
+func (tplinkProfile) SeedExpandedNVRAM(full []byte, info ImageInfo) ([]FlashPatch, error) {
 	copy(full[ConfigMACOffset:ConfigMACOffset+6], []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF})
 	clear(full[tplinkFactoryOffset : tplinkFactoryOffset+tplinkFactorySize])
 
@@ -150,7 +152,28 @@ func (tplinkProfile) SeedExpandedNVRAM(full []byte, info ImageInfo) error {
 		copy(full[tplinkFactoryOffset+0x40:tplinkFactoryOffset+0x80], fmt.Sprintf("%s %d.0", model, hwRev))
 	}
 	copy(full[tplinkFactoryOffset+0x80:tplinkFactoryOffset+tplinkFactorySize], "1.0.0")
-	return nil
+	return []FlashPatch{
+		{
+			Kind:    FlashPatchSeededMAC,
+			Offset:  ConfigMACOffset,
+			Length:  6,
+			Summary: fmt.Sprintf("seeded default MAC AA:BB:CC:DD:EE:FF at flash 0x%06X..0x%06X", ConfigMACOffset, ConfigMACOffset+5),
+		},
+		{
+			Kind:    FlashPatchSeededFactory,
+			Offset:  tplinkFactoryOffset,
+			Length:  tplinkFactorySize,
+			Summary: fmt.Sprintf("seeded TP-Link factory identity (%s) at flash 0x%06X..0x%06X", model, tplinkFactoryOffset, tplinkFactoryOffset+tplinkFactorySize-1),
+		},
+	}, nil
+}
+
+func (tplinkProfile) LegitimateWriteSectors(_ ImageInfo) []FlashSectorRange {
+	return []FlashSectorRange{
+		{Start: 0x1FC000, Length: 0x1000, Purpose: "factory-mac-signcheck-nvram"},
+		{Start: 0x1FD000, Length: 0x1000, Purpose: "factory-identity-nvram"},
+		{Start: 0x1FF000, Length: 0x1000, Purpose: "user-config-nvram"},
+	}
 }
 
 func (tplinkProfile) ResolveBoard(info ImageInfo) (board.Profile, bool) {

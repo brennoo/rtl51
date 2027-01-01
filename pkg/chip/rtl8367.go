@@ -41,7 +41,7 @@ var specRTL8367 = Spec{
 	Caps: CapTable{m: map[FeatureID]FeatureSupport{
 		FeatureDW8051Core:    {Status: StatusSupported, Notes: "4-clock core, dual DPTR, CKCON, Timers 0-2 (incl. T0 Mode 3, GATE, C/T, T2EX), Idle/Stop modes, all 13 IRQs (PFI, ES1, WDTI, INT0-5)"},
 		FeatureCodeBanking:   {Status: StatusSupported, Notes: "16 KB common + banked code via PSBANK + SFR_BANK_RET"},
-		FeatureSPIFlash:      {Status: StatusSupported, Notes: "In-memory copy-on-write NOR, 0x4B UID, 0x48 SecReg, 0x5A SFDP, 0x9F JEDEC ID"},
+		FeatureSPIFlash:      {Status: StatusSupported, Notes: "In-memory copy-on-write NOR, aliasing, 256B page wrap, BP/TB/SEC/CMP protect, 0x4B UID, 0x48 SecReg, 0x5A SFDP, 0x9F JEDEC ID"},
 		FeatureUART:          {Status: StatusSupported, Notes: "UART0 polling console (SCON/SBUF)"},
 		FeatureRegBus:        {Status: StatusSupported, Notes: "16-bit split-staged switchcore SFR bus (0xA0..0xA7)"},
 		FeatureDynamicClock:  {Status: StatusSupported, Notes: "RegDW8051Rdy (0x1336) strap divider"},

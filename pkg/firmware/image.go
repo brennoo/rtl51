@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 
 	"github.com/brennoo/rtl51/pkg/chip"
 )
@@ -90,6 +91,7 @@ type ImageInfo struct {
 	BoardPortMap       []uint8        // optional 1-based front-to-chip port map from RTLPlayground struct machine
 	Factory            *FactoryInfo   // optional NVRAM factory metadata (e.g., TP-Link 0x1FD000)
 	SignCheck          *SignCheckInfo // optional RSA-1024 SignCheck status
+	Patches            []FlashPatch   // pre-boot modifications applied prior to ProvisionFlash (expansion, seeding, MAC override)
 	Warnings           []string       // non-fatal structural or bootability warnings surfaced by Inspect
 }
 
@@ -225,15 +227,17 @@ func ExpandUpdateToFull(update []byte) ([]byte, ImageInfo, error) {
 		return nil, info, errors.New("image is not a standalone update image")
 	}
 
-	full, err := assembleFullFlash(update)
+	full, patches, err := assembleFullFlash(update)
 	if err != nil {
 		return nil, info, err
 	}
 	if prof, ok := profileByID(info.Profile); ok {
 		if seeder, ok := prof.(UpdateSeeder); ok {
-			if err := seeder.SeedExpandedNVRAM(full, info); err != nil {
+			seedPatches, err := seeder.SeedExpandedNVRAM(full, info)
+			if err != nil {
 				return nil, info, err
 			}
+			patches = append(patches, seedPatches...)
 		}
 	}
 
@@ -241,6 +245,7 @@ func ExpandUpdateToFull(update []byte) ([]byte, ImageInfo, error) {
 	if err != nil {
 		return nil, fullInfo, err
 	}
+	fullInfo.Patches = patches
 	return full, fullInfo, nil
 }
 
@@ -259,6 +264,7 @@ func OverrideMAC(rawImage []byte, info ImageInfo, mac net.HardwareAddr) ([]byte,
 
 	var img []byte
 	var macOffset int
+	var patches []FlashPatch
 	if info.Container == ContainerUpdate {
 		var expandedInfo ImageInfo
 		var err error
@@ -267,19 +273,31 @@ func OverrideMAC(rawImage []byte, info ImageInfo, mac net.HardwareAddr) ([]byte,
 			return nil, info, err
 		}
 		macOffset = expandedInfo.MACOffset
+		patches = expandedInfo.Patches
 	} else {
 		img = bytes.Clone(rawImage)
 		macOffset = info.MACOffset
+		patches = slices.Clone(info.Patches)
 	}
 	if macOffset == 0 {
 		macOffset = ConfigMACOffset
 	}
+	changed := macOffset >= 0 && macOffset+6 <= len(img) && !bytes.Equal(img[macOffset:macOffset+6], mac)
 	if err := patchMACAt(img, macOffset, mac); err != nil {
 		return nil, info, err
+	}
+	if changed {
+		patches = append(patches, FlashPatch{
+			Kind:    FlashPatchMACOverride,
+			Offset:  macOffset,
+			Length:  6,
+			Summary: fmt.Sprintf("overrode switch MAC at flash 0x%06X..0x%06X to %s", macOffset, macOffset+5, mac),
+		})
 	}
 	newInfo, err := Inspect(img, info.Path)
 	if err != nil {
 		return nil, info, err
 	}
+	newInfo.Patches = patches
 	return img, newInfo, nil
 }

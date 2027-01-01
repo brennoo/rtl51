@@ -3,7 +3,6 @@ package soc
 import (
 	"encoding/binary"
 	"hash"
-	"math/bits"
 	"slices"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
@@ -47,9 +46,7 @@ type CodeBanker struct {
 func NewCodeBanker(flash *FlashController) *CodeBanker {
 	b := &CodeBanker{flash: flash}
 	if flash != nil {
-		if n := len(flash.Data); n > 1 {
-			b.flashAddrMask = (1 << bits.Len(uint(n-1))) - 1
-		}
+		b.flashAddrMask = int(flashAddrMask(len(flash.Data)))
 	}
 	b.Reload()
 	return b

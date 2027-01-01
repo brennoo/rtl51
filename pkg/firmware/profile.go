@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
+	"slices"
 
 	"github.com/brennoo/rtl51/pkg/board"
 )
@@ -32,26 +33,52 @@ type HeaderMatcher interface {
 	ValidateHeader(h RuntimeHeader) (matched bool, err error)
 }
 
-// UpdateSeeder populates profile-specific NVRAM defaults when expanding an update image.
+// UpdateSeeder populates profile-specific NVRAM defaults when expanding an update image
+// and returns structured descriptions of every modified byte range.
 type UpdateSeeder interface {
-	SeedExpandedNVRAM(full []byte, info ImageInfo) error
+	SeedExpandedNVRAM(full []byte, info ImageInfo) ([]FlashPatch, error)
 }
 
-// FlashPatchKind classifies a pre-boot in-memory modification applied during FlashProvisioner.ProvisionFlash.
+// FlashSectorRange describes a contiguous range of flash bytes (4 KB sector aligned)
+// that a firmware profile legitimately writes during normal operation (config, logs, branding).
+type FlashSectorRange struct {
+	Start   int    `json:"start"`
+	Length  int    `json:"length"`
+	Purpose string `json:"purpose"`
+}
+
+// WriteSectorProvider reports the flash sector ranges a firmware profile legitimately writes.
+type WriteSectorProvider interface {
+	LegitimateWriteSectors(info ImageInfo) []FlashSectorRange
+}
+
+// FlashPatchKind classifies a pre-boot in-memory modification applied during image expansion,
+// NVRAM seeding, MAC override, or FlashProvisioner.ProvisionFlash.
 type FlashPatchKind string
 
 const (
+	FlashPatchVectorStubs        FlashPatchKind = "vector-stubs"
+	FlashPatchHandoffStub        FlashPatchKind = "handoff-stub"
+	FlashPatchSeededMAC          FlashPatchKind = "seeded-mac"
+	FlashPatchSeededPSE          FlashPatchKind = "seeded-pse"
+	FlashPatchSeededFactory      FlashPatchKind = "seeded-factory"
+	FlashPatchMACOverride        FlashPatchKind = "mac-override"
+	FlashPatchOTPProvision       FlashPatchKind = "otp-provision"
 	FlashPatchSignCheckPublicKey FlashPatchKind = "signcheck-public-key"
 	FlashPatchSignCheckSignature FlashPatchKind = "signcheck-signature"
 	FlashPatchRuntimeChecksum    FlashPatchKind = "runtime-header-checksum"
 )
 
-// FlashPatch describes a contiguous byte range in FlashImage.Data rewritten before boot.
+// FlashPatch describes a contiguous byte range rewritten before boot.
+// Offset and Length denote a byte range in FlashImage.Data, except for FlashPatchOTPProvision,
+// where they denote SecReg[0][Offset:Offset+Length]. SyntheticCode marks emulator-authored
+// 8051 code ranges (in CommonCode, CODE PC = Offset - 2).
 type FlashPatch struct {
-	Kind    FlashPatchKind `json:"kind"`
-	Offset  int            `json:"offset"`
-	Length  int            `json:"length"`
-	Summary string         `json:"summary"`
+	Kind          FlashPatchKind `json:"kind"`
+	Offset        int            `json:"offset"`
+	Length        int            `json:"length"`
+	SyntheticCode bool           `json:"synthetic_code,omitzero"`
+	Summary       string         `json:"summary"`
 }
 
 func (p FlashPatch) String() string {
@@ -189,10 +216,11 @@ func populateOTP(data []byte, info *ImageInfo) {
 	info.OTPAlgo = otpAlgo
 }
 
-func defaultFlashImage(raw []byte) FlashImage {
+func defaultFlashImage(raw []byte, prior []FlashPatch) FlashImage {
 	img := FlashImage{
-		Data: bytes.Clone(raw),
-		UID:  defaultUIDV1,
+		Data:    bytes.Clone(raw),
+		UID:     defaultUIDV1,
+		Patches: slices.Clone(prior),
 	}
 	for r := range img.SecReg {
 		for i := range img.SecReg[r] {
@@ -222,28 +250,48 @@ func provisionOTP(img *FlashImage, algo OTPAlgo) error {
 	// Realtek OEM firmwares target FM25Q16A Security Register 0 at 0x000000 via SPI 0x48,
 	// so provision SecReg[0] and enable the 0x000000 alias alongside W25Q16JV 0x001000.
 	img.SecRegZeroAlias = true
+	otpLen := len(otpBytes)
 	if v2 {
 		// v100.x/v200.x firmware formats the 32 encrypted bytes as 64 lowercase ASCII hex characters
 		// and compares them against the 64 bytes at offset 0 of the Security Register (command 0x48).
 		hex.Encode(img.SecReg[0][:64], otpBytes)
+		otpLen = 64
 	} else {
 		copy(img.SecReg[0][:], otpBytes)
 	}
+	img.Patches = append(img.Patches, FlashPatch{
+		Kind:    FlashPatchOTPProvision,
+		Offset:  0,
+		Length:  otpLen,
+		Summary: fmt.Sprintf("provisioned SPI NOR UID (%x) and OTP SecReg[0][0x00..0x%02X] (%s)", img.UID, otpLen-1, algo),
+	})
 	return nil
 }
 
-// ProvisionFlash clones raw and populates SPI NOR UID/OTP defaults according to the image's profile.
+// ProvisionFlash clones raw and populates SPI NOR UID/OTP defaults according to the image's profile,
+// carrying forward any prior patches recorded in info.Patches.
 func ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, error) {
 	if prof, ok := profileByID(info.Profile); ok {
 		if fp, ok := prof.(FlashProvisioner); ok {
 			return fp.ProvisionFlash(raw, info)
 		}
 	}
-	img := defaultFlashImage(raw)
+	img := defaultFlashImage(raw, info.Patches)
 	if err := provisionOTP(&img, info.OTPAlgo); err != nil {
 		return FlashImage{}, err
 	}
 	return img, nil
+}
+
+// LegitimateWriteSectors returns the 4 KB-aligned flash sector ranges that info's firmware profile
+// legitimately writes during normal operation, or nil if unknown/unmanaged.
+func LegitimateWriteSectors(info ImageInfo) []FlashSectorRange {
+	if prof, ok := profileByID(info.Profile); ok {
+		if wp, ok := prof.(WriteSectorProvider); ok {
+			return slices.Clone(wp.LegitimateWriteSectors(info))
+		}
+	}
+	return nil
 }
 
 // ResolveBoard returns the board port layout for info when known from image metadata or profile signatures.

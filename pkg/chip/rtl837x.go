@@ -10,7 +10,7 @@ var specRTL837x = Spec{
 	Caps: CapTable{m: map[FeatureID]FeatureSupport{
 		FeatureDW8051Core:    {Status: StatusSupported, Notes: "4-clock core, dual DPTR, CKCON, Timers 0-2 (incl. T0 Mode 3, GATE, C/T, T2EX), Idle/Stop modes, all 13 IRQs (PFI, ES1, WDTI, INT0-5)"},
 		FeatureCodeBanking:   {Status: StatusSupported, Notes: "16 KB common + 85 banks (4 MB max) via PSBANK + SFR_BANK_RET"},
-		FeatureSPIFlash:      {Status: StatusSupported, Notes: "In-memory copy-on-write NOR, 0x4B UID, 0x48 SecReg, 0x5A SFDP, 0x9F JEDEC ID"},
+		FeatureSPIFlash:      {Status: StatusSupported, Notes: "In-memory copy-on-write NOR, aliasing, 256B page wrap, BP/TB/SEC/CMP protect, 0x4B UID, 0x48 SecReg, 0x5A SFDP, 0x9F JEDEC ID"},
 		FeatureUART:          {Status: StatusSupported, Notes: "UART0 polling and IRQ-driven TX/RX"},
 		FeatureRegBus:        {Status: StatusSupported, Notes: "32-bit switchcore + SDS (0x93/0x94) + SMI (0xC2..0xC5)"},
 		FeatureDynamicClock:  {Status: StatusSupported, Notes: "Reg 0x6040[5:4] clock divider (125 / 62.5 / 31.25 / 20.8 MHz)"},

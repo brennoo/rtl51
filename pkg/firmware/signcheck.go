@@ -296,7 +296,7 @@ func inspectSignCheck(data []byte, container ContainerKind) *SignCheckInfo {
 }
 
 func (tplinkProfile) ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, error) {
-	img := defaultFlashImage(raw)
+	img := defaultFlashImage(raw, info.Patches)
 	if err := provisionOTP(&img, info.OTPAlgo); err != nil {
 		return FlashImage{}, err
 	}

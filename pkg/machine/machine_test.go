@@ -1494,3 +1494,100 @@ func TestMachineLivenessAndStepHook(t *testing.T) {
 		t.Fatalf("liveness in halt: idle=%v stopped=%v halted=%v", mHooked.IdleNoWake(), mHooked.Stopped(), mHooked.Halted())
 	}
 }
+
+func makeSyntheticOEMUpdate(tb testing.TB) []byte {
+	tb.Helper()
+	b3Body := 0x100
+	total := firmware.UpdatePayloadBlock3Offset + firmware.HeaderLength + b3Body
+	upd := bytes.Repeat([]byte{0xFF}, total)
+	copy(upd[firmware.UpdatePayloadBlock1Offset:], []byte{0x80, 0xFE}) // SJMP $ at CODE 0x1000
+	hdr := firmware.RuntimeHeader{
+		Magic:    firmware.HeaderMagic,
+		Length:   uint32(total - firmware.HeaderLength),
+		Reserved: firmware.HeaderReserved,
+	}.Encode()
+	copy(upd[:firmware.HeaderLength], hdr[:])
+	copy(upd[firmware.UpdatePayloadBlock3Offset:], hdr[:])
+	sealed, _, err := firmware.UpdateChecksum(upd)
+	if err != nil {
+		tb.Fatalf("UpdateChecksum: %v", err)
+	}
+	return sealed
+}
+
+func TestMachineErasedNVRAMMACAndCompleteFlashPatches(t *testing.T) {
+	upd := makeSyntheticOEMUpdate(t)
+	full, _, err := firmware.ExpandUpdateToFull(upd)
+	if err != nil {
+		t.Fatalf("ExpandUpdateToFull: %v", err)
+	}
+	// Erase NVRAM MAC to FFx6: Inspect must leave info.MAC nil and machine.New must not set broadcast SwitchMAC.
+	copy(full[firmware.ConfigMACOffset:firmware.ConfigMACOffset+6], []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF})
+	info, err := firmware.Inspect(full, "erased-mac.bin")
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if info.MAC != nil {
+		t.Fatalf("Inspect accepted erased MAC: %v", info.MAC)
+	}
+	m, err := New(full, info, Options{})
+	if err != nil {
+		t.Fatalf("New(erased NVRAM MAC): %v", err)
+	}
+	if mac := m.SwitchMAC(); mac[0]&1 != 0 {
+		t.Fatalf("SwitchMAC is multicast/broadcast: %x", mac)
+	}
+
+	// Defense-in-depth: direct ImageInfo with FFx6 MAC passed to machine.New is also ignored.
+	badInfo := info
+	badInfo.MAC = []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	m2, err := New(full, badInfo, Options{})
+	if err != nil {
+		t.Fatalf("New(badInfo): %v", err)
+	}
+	if mac := m2.SwitchMAC(); mac[0]&1 != 0 {
+		t.Fatalf("SwitchMAC with direct FFx6 ImageInfo.MAC is multicast/broadcast: %x", mac)
+	}
+
+	// Update image + MAC override + OTP provisioning records every pre-boot modification in m.FlashPatches.
+	updInfo, err := firmware.Inspect(upd, "oem-upd.bin")
+	if err != nil {
+		t.Fatalf("Inspect(upd): %v", err)
+	}
+	updInfo.OTPAlgo = firmware.OTPAlgoV1_1
+	overrideMAC := []byte{0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01}
+	mUpd, err := New(upd, updInfo, Options{MAC: overrideMAC})
+	if err != nil {
+		t.Fatalf("New(upd): %v", err)
+	}
+	// Note: OverrideMAC re-Inspects the expanded full image, so OTPAlgo is recomputed (OTPAlgoNone for synthetic stub).
+	wantKinds := []firmware.FlashPatchKind{
+		firmware.FlashPatchVectorStubs,
+		firmware.FlashPatchHandoffStub,
+		firmware.FlashPatchSeededMAC,
+		firmware.FlashPatchSeededPSE,
+		firmware.FlashPatchMACOverride,
+	}
+	if len(mUpd.FlashPatches) != len(wantKinds) {
+		t.Fatalf("mUpd.FlashPatches = %+v, want %v", mUpd.FlashPatches, wantKinds)
+	}
+	for i, kind := range wantKinds {
+		if mUpd.FlashPatches[i].Kind != kind {
+			t.Fatalf("mUpd.FlashPatches[%d].Kind = %s, want %s", i, mUpd.FlashPatches[i].Kind, kind)
+		}
+	}
+	if !mUpd.FlashPatches[0].SyntheticCode || !mUpd.FlashPatches[1].SyntheticCode || mUpd.FlashPatches[4].SyntheticCode {
+		t.Fatalf("unexpected SyntheticCode flags: %+v", mUpd.FlashPatches)
+	}
+
+	// Direct full image with OTPAlgoV1_1 records FlashPatchOTPProvision.
+	fullOTPInfo := info
+	fullOTPInfo.OTPAlgo = firmware.OTPAlgoV1_1
+	mOTP, err := New(full, fullOTPInfo, Options{})
+	if err != nil {
+		t.Fatalf("New(fullOTP): %v", err)
+	}
+	if len(mOTP.FlashPatches) != 1 || mOTP.FlashPatches[0].Kind != firmware.FlashPatchOTPProvision {
+		t.Fatalf("mOTP.FlashPatches = %+v, want single OTP patch", mOTP.FlashPatches)
+	}
+}

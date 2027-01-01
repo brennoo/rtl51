@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash"
+	"math/bits"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
@@ -57,13 +58,17 @@ const (
 )
 
 const (
-	sr1Busy byte = 0x01
-	sr1WEL  byte = 0x02
+	sr1Busy   byte = 0x01
+	sr1WEL    byte = 0x02
+	sr1BPMask byte = 0x1C // BP2:BP0 (bits 4..2)
+	sr1TB     byte = 0x20 // TB (bit 5): 0 = Top, 1 = Bottom
+	sr1SEC    byte = 0x40 // SEC (bit 6): 0 = 64 KB blocks, 1 = 4 KB sectors
 
 	sr2LockLB1      byte = 0x08
 	sr2LockLB2      byte = 0x10
 	sr2LockLB3      byte = 0x20
 	sr2LockMask     byte = sr2LockLB1 | sr2LockLB2 | sr2LockLB3
+	sr2CMP          byte = 0x40 // CMP (bit 6): Complement Protect
 	sr2WritableMask byte = 0x7B // CMP (bit 6), LB3..LB1 (bits 5..3), QE (bit 1), SRL (bit 0)
 
 	sr3Default      byte = 0x60 // W25Q16JV default DRV1:DRV0 = 11b (25%)
@@ -125,12 +130,88 @@ func (fc *FlashController) SetTracer(t *Tracer) {
 
 // Reset clears volatile SPI flash controller state while preserving flash contents, UID, Security Registers,
 // non-volatile status registers (including OTP lock bits LB1-LB3), JEDEC ID, and SFDP.
+// Program and erase commands commit atomically at command issue time (no partial state), and Reset drops
+// BUSY, WEL, and volatile status bits. Whether an external SPI NOR chip physically resets during an SoC
+// soft reset is Uncertain (unprobed on physical hardware).
 func (fc *FlashController) Reset() {
 	fc.StatusReg = fc.nvStatusReg1
 	fc.StatusReg2 = fc.nvStatusReg2
 	fc.StatusReg3 = fc.nvStatusReg3
 	fc.volSRWriteEn = false
 	fc.busyUntil = 0
+}
+
+// flashAddrMask returns the enclosing power-of-two SPI NOR address mask (chipSize - 1)
+// for a buffer of length n.
+func flashAddrMask(n int) uint32 {
+	if n <= 1 {
+		return 0
+	}
+	return uint32((uint64(1) << bits.Len(uint(n-1))) - 1)
+}
+
+func (fc *FlashController) addrMask() uint32 {
+	return flashAddrMask(len(fc.Data))
+}
+
+func (fc *FlashController) chipSize() int {
+	if len(fc.Data) == 0 {
+		return 0
+	}
+	return int(fc.addrMask()) + 1
+}
+
+// protectedRange returns the byte range [start, end) currently write-protected by Winbond W25Qxx
+// SR1 (BP2..BP0, TB, SEC) and SR2 (CMP) bits over the enclosing power-of-two chip capacity.
+func (fc *FlashController) protectedRange() (start, end int) {
+	size := fc.chipSize()
+	if size == 0 {
+		return 0, 0
+	}
+	bp := (fc.StatusReg & sr1BPMask) >> 2
+	tb := (fc.StatusReg & sr1TB) != 0
+	sec := (fc.StatusReg & sr1SEC) != 0
+	cmp := (fc.StatusReg2 & sr2CMP) != 0
+
+	var protSize int
+	switch {
+	case bp == 0:
+		protSize = 0
+	case bp == 7:
+		protSize = size
+	case sec:
+		protSize = min(size, 0x1000<<min(bp-1, 3))
+	default:
+		protSize = min(size, 0x10000<<(bp-1))
+	}
+
+	if protSize == 0 {
+		if cmp {
+			return 0, size
+		}
+		return 0, 0
+	}
+	if protSize >= size {
+		if cmp {
+			return 0, 0
+		}
+		return 0, size
+	}
+	if tb {
+		if cmp {
+			return protSize, size
+		}
+		return 0, protSize
+	}
+	if cmp {
+		return 0, size - protSize
+	}
+	return size - protSize, size
+}
+
+func (fc *FlashController) rangeProtected(base, n int) bool {
+	protStart, protEnd := fc.protectedRange()
+	return n > 0 && protStart < protEnd && base < protEnd && base+n > protStart
 }
 
 // AttachSFRs hooks the SPI flash SFRs (0x80) onto the DW8051 CPU.
@@ -219,7 +300,7 @@ func (fc *FlashController) writeStatus(cpu *mcs51.CPU, cmdW, tconf byte) {
 		return
 	}
 	in := fc.getDataBytes(cpu)
-	volatile := fc.volSRWriteEn
+	volatile := !wel
 	fc.volSRWriteEn = false
 
 	applySR2 := func(val byte) {
@@ -310,13 +391,13 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 			}
 		case SPICmdVolSRWriteEn:
 			op = "vol-sr-write-enable"
-			if !busy {
+			if !busy && !wel {
 				fc.volSRWriteEn = true
 			}
 		case SPICmdChipErase, SPICmdChipErase2:
 			op = "chip-erase"
 			if !busy {
-				fc.erase(cpu, 0, len(fc.Data), flashBusyChipEraseCycles)
+				fc.erase(cpu, 0, fc.chipSize(), flashBusyChipEraseCycles)
 			}
 		default:
 			fc.logUnhandled(cpu, "single-cmd", tconf, cmdW, cmdR)
@@ -346,26 +427,27 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 		fc.writeStatus(cpu, cmdW, tconf)
 
 	case tconf == 0x08:
+		masked := addr & fc.addrMask()
 		switch cmdW {
 		case SPICmdSectorErase: // 4 KB
 			op = "sector-erase"
 			if !busy {
-				fc.erase(cpu, int(addr&0xFFF000), 0x1000, flashBusyEraseCycles)
+				fc.erase(cpu, int(masked&^0xFFF), 0x1000, flashBusyEraseCycles)
 			}
 		case SPICmdBlockErase32: // 32 KB
 			op = "block-erase-32k"
 			if !busy {
-				fc.erase(cpu, int(addr&0xFF8000), 0x8000, flashBusyEraseCycles)
+				fc.erase(cpu, int(masked&^0x7FFF), 0x8000, flashBusyEraseCycles)
 			}
 		case SPICmdBlockErase64: // 64 KB
 			op = "block-erase-64k"
 			if !busy {
-				fc.erase(cpu, int(addr&0xFF0000), 0x10000, flashBusyEraseCycles)
+				fc.erase(cpu, int(masked&^0xFFFF), 0x10000, flashBusyEraseCycles)
 			}
 		case SPICmdChipErase, SPICmdChipErase2:
 			op, hasAddr = "chip-erase", false
 			if !busy {
-				fc.erase(cpu, 0, len(fc.Data), flashBusyChipEraseCycles)
+				fc.erase(cpu, 0, fc.chipSize(), flashBusyChipEraseCycles)
 			}
 		case SPICmdEraseSecReg:
 			op = "erase-secreg"
@@ -404,14 +486,31 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 		in := fc.getDataBytes(cpu)
 		switch cmdW {
 		case SPICmdPageProgram:
+			if len(fc.Data) == 0 {
+				fc.StatusReg &^= sr1WEL
+				break
+			}
+			mask := fc.addrMask()
+			masked := addr & mask
+			pageBase := masked &^ 0xFF
+			if fc.rangeProtected(int(pageBase), 256) {
+				fc.StatusReg &^= sr1WEL
+				break
+			}
+			wrote := false
 			for i := range count {
-				idx := int(addr) + i
-				if idx >= 0 && idx < len(fc.Data) {
+				idx := int((pageBase | ((masked + uint32(i)) & 0xFF)) & mask)
+				if idx < len(fc.Data) {
 					fc.Data[idx] &= in[i]
+					wrote = true
 				}
 			}
-			fc.invalidatePages(int(addr), count)
-			fc.startBusy(cpu, flashBusyProgramCycles)
+			if wrote {
+				fc.invalidatePages(int(pageBase), 256)
+				fc.startBusy(cpu, flashBusyProgramCycles)
+			} else {
+				fc.StatusReg &^= sr1WEL
+			}
 		case SPICmdProgSecReg:
 			if idx, ok := fc.secRegIndex(addr); ok && !fc.secRegLocked(idx) {
 				pageOff := int(addr) & 0xFF
@@ -467,11 +566,13 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 					fc.setData32(cpu, [4]byte{fc.JEDECID[0], fc.JEDECID[1], fc.JEDECID[2], 0x00})
 					break
 				}
-				// Winbond W25Q16JV (0xEF 0x40 0x15 for 2MB, 0x16 for 4MB, 0x13 for 512KB)
+				// Winbond W25Qxx (0xEF 0x40 0x13 for 512KB, 0x14 for 1MB, 0x15 for 2MB, 0x16 for 4MB)
 				capCode := byte(0x15)
 				switch len(fc.Data) {
 				case 0x80000:
 					capCode = 0x13
+				case 0x100000:
+					capCode = 0x14
 				case 0x400000:
 					capCode = 0x16
 				}
@@ -481,13 +582,14 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 		case SPICmdReadData, SPICmdFastRead, SPICmdFastReadDIO:
 			op = "read-data"
 			if !busy {
-				var out [4]byte
-				for i := range 4 {
-					idx := int(addr) + i
-					if idx >= 0 && idx < len(fc.Data) {
-						out[i] = fc.Data[idx]
-					} else {
-						out[i] = 0xFF
+				out := [4]byte{0xFF, 0xFF, 0xFF, 0xFF}
+				if len(fc.Data) > 0 {
+					mask := fc.addrMask()
+					for i := range 4 {
+						idx := int((addr + uint32(i)) & mask)
+						if idx < len(fc.Data) {
+							out[i] = fc.Data[idx]
+						}
 					}
 				}
 				fc.setData32(cpu, out)
@@ -606,10 +708,19 @@ func (fc *FlashController) erase(cpu *mcs51.CPU, base, n int, busyCycles uint64)
 		return
 	}
 	fc.volSRWriteEn = false
-	for idx := base; idx < base+n && idx < len(fc.Data); idx++ {
+	if len(fc.Data) == 0 || n <= 0 || fc.rangeProtected(base, n) {
+		fc.StatusReg &^= sr1WEL
+		return
+	}
+	end := min(base+n, len(fc.Data))
+	if base >= end {
+		fc.StatusReg &^= sr1WEL
+		return
+	}
+	for idx := base; idx < end; idx++ {
 		fc.Data[idx] = 0xFF
 	}
-	fc.invalidatePages(base, n)
+	fc.invalidatePages(base, end-base)
 	fc.startBusy(cpu, busyCycles)
 }
 

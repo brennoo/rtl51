@@ -13,6 +13,7 @@ const (
 	rtlPlaygroundDefaultConfigOffset = 0x06f000
 	rtlPlaygroundConfigOffset        = 0x070000
 	rtlPlaygroundConfigLength        = 0x001000
+	rtlPlaygroundMinFlashSize        = 0x200000 // 2 MB W25Q16JV physical SPI NOR capacity
 
 	rtlPlaygroundMachineSize = 162 // full SDCC struct machine through mac_flash_offset, flash_sio, mdi_cfg
 )
@@ -25,6 +26,33 @@ func (rtlPlaygroundProfile) ID() ProfileID {
 
 func (rtlPlaygroundProfile) Match(data []byte, kind ContainerKind, hdr *RuntimeHeader) bool {
 	return kind == ContainerFull && hdr == nil && isRTLPlayground(data)
+}
+
+func (rtlPlaygroundProfile) LegitimateWriteSectors(_ ImageInfo) []FlashSectorRange {
+	return []FlashSectorRange{
+		{Start: rtlPlaygroundDefaultConfigOffset, Length: 0x1000, Purpose: "default-config"},
+		{Start: rtlPlaygroundConfigOffset, Length: 0x1000, Purpose: "user-config"},
+	}
+}
+
+// ProvisionFlash pads RTLPlayground images smaller than 2 MB to rtlPlaygroundMinFlashSize with
+// erased 0xFF bytes without recording a FlashPatch (representing physical W25Q16JV chip capacity).
+// Confirmed: rtlplayground_v0_1_alpha_4c_2s.bin@0x217a reads 0x100000 for a staged 0x00 0x40 OTA
+// image (and erases 0x100000 on bad checksum at @0x243d), which would alias 0x000000 on a 512 KB chip.
+func (rtlPlaygroundProfile) ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, error) {
+	img := defaultFlashImage(raw, info.Patches)
+	if len(img.Data) < rtlPlaygroundMinFlashSize {
+		padded := make([]byte, rtlPlaygroundMinFlashSize)
+		copy(padded, img.Data)
+		for i := len(img.Data); i < len(padded); i++ {
+			padded[i] = 0xFF
+		}
+		img.Data = padded
+	}
+	if err := provisionOTP(&img, info.OTPAlgo); err != nil {
+		return FlashImage{}, err
+	}
+	return img, nil
 }
 
 func (rtlPlaygroundProfile) PopulateInfo(data []byte, info *ImageInfo) {
