@@ -178,9 +178,10 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			f.NIC.Core().WriteTXDMA(int(f.NIC.Core().TXSlot())*8, xdata, 0x1000, ((len(pkt)+7)/8)*8)
 			f.NIC.HandleASICWrite(rtl837x.RegNICTXCmd, 1)
 
+			m.CPU.WriteDirect(mcs51.SFR_SCON, 0x50) // enable REN so 'x' latches (RI=1)
 			m.UART.Send([]byte("xstale"))
 			m.UART.PumpRX(m.CPU)
-			m.CPU.WriteDirect(mcs51.SFR_SCON, 0x52)
+			m.CPU.WriteDirect(mcs51.SFR_SCON, 0x52) // clear RI to arm rxReadyCycle
 
 			m.StepBatch(7)
 
@@ -268,8 +269,13 @@ func TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments(t *test
 			}
 			m.SendSerial([]byte{'A'})
 			m.StepBatch(1)
-			if m.CPU.RawSFR(mcs51.SFR_SCON)&0x01 == 0 {
-				t.Fatal("UART rxCooldown was not cleared on chip reset")
+			if m.CPU.RawSFR(mcs51.SFR_SCON)&0x01 != 0 || !m.UART.Pending() {
+				t.Fatal("UART delivered RX byte while REN == 0 after chip reset")
+			}
+			m.CPU.WriteDirect(mcs51.SFR_SCON, 0x50) // enable REN
+			m.StepBatch(1)
+			if m.CPU.RawSFR(mcs51.SFR_SCON)&0x01 == 0 || m.CPU.RawSFR(mcs51.SFR_SBUF) != 'A' {
+				t.Fatal("UART rxReadyCycle was not cleared on chip reset")
 			}
 		})
 	}
