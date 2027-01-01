@@ -565,20 +565,28 @@ func (n *NICCore) ClearIntStatus(mask uint32) {
 	n.rxIntSts.And(^mask)
 }
 
-// PumpIRQ asserts External Interrupt 1 (TCON.3 / IE1) when rxIEEnabled, RXIS, and IE.EX1 are all set,
-// emitting a rising-edge TraceIRQ event when enabled.
+// PumpIRQ drives External Interrupt 1 (int1_n / TCON.3 IE1) from rxIEEnabled && RXIS,
+// independent of IE.EX1, emitting TraceIRQ events on IE1 transitions when enabled.
 func (n *NICCore) PumpIRQ(cpu *mcs51.CPU, rxIEEnabled bool) {
-	if !rxIEEnabled || (n.rxIntSts.Load()&n.cfg.RXIntBit) == 0 {
+	if cpu == nil {
 		return
 	}
-	if (cpu.RawSFR(mcs51.SFR_IE) & (1 << 2)) == 0 {
+	pending := rxIEEnabled && (n.rxIntSts.Load()&n.cfg.RXIntBit) != 0
+	if pending != cpu.INT1Low() {
+		n.pumpIRQChange(cpu, pending)
+	}
+}
+
+func (n *NICCore) pumpIRQChange(cpu *mcs51.CPU, pending bool) {
+	tr := n.tracer.Load()
+	if !tr.Enabled(TraceIRQ) {
+		cpu.SetINT1Pin(!pending)
 		return
 	}
-	tcon := cpu.RawSFR(mcs51.SFR_TCON)
-	if (tcon & (1 << 3)) != 0 {
-		return
-	}
-	updateTCONIRQ(cpu, tcon|(1<<3), n.tracer.Load(), "assert", "nic-rx", "EX1/IE1")
+	before := cpu.EffectiveTCON()
+	cpu.SetINT1Pin(!pending)
+	after := cpu.EffectiveTCON()
+	traceTCONIRQDelta(cpu, before, after, 1<<3, 0x04, tr, "nic-rx", "EX1/IE1")
 }
 
 func (n *NICCore) stageNextRXLocked() {

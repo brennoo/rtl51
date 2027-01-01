@@ -43,6 +43,10 @@ type Machine struct {
 	emuTimeUs         uint64 // monotonic emulated microseconds accumulated up to emuTimeCycle
 	emuTimeRem        uint64 // fractional microsecond remainder in [0, secRate)
 	emuTimeCycle      uint64 // CPU.Cycles snapshot at last emulated-time checkpoint
+	inStep            bool
+	pendingSoftReset  bool
+	pendingResetPC    uint16
+	pendingResetBank  byte
 	strictUnsupported bool
 }
 
@@ -117,7 +121,7 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 		fabCfg.SwitchMAC = [6]byte(info.MAC)
 	}
 	fab, err := desc.FabricCtor(fabCfg, fabric.Callbacks{
-		OnSoftReset: m.softReset,
+		OnSoftReset: m.requestSoftReset,
 		OnCPUHalt:   m.cpuHalt,
 		OnCPUTX:     m.handleCPUTX,
 	})
@@ -162,15 +166,26 @@ func (m *Machine) SetEgressSink(fn func(port uint8, frame []byte)) {
 	m.ports.SetEgressSink(fn)
 }
 
+func (m *Machine) requestSoftReset() {
+	if m.inStep {
+		m.pendingSoftReset = true
+		m.pendingResetPC = m.CPU.PC
+		m.pendingResetBank = m.CPU.RawSFR(mcs51.SFR_PSBANK)
+		m.CPU.Reset() // defers until opcode end and suppresses post-opcode timers/IRQs
+		return
+	}
+	m.softResetAt(m.CPU.PC, m.CPU.RawSFR(mcs51.SFR_PSBANK), false)
+}
+
 func (m *Machine) softReset() {
-	var prePC uint16
-	var preBank byte
+	m.softResetAt(m.CPU.PC, m.CPU.RawSFR(mcs51.SFR_PSBANK), false)
+}
+
+func (m *Machine) softResetAt(prePC uint16, preBank byte, cpuAlreadyReset bool) {
 	var preCycle uint64
 	traceReset := m.tracer.Enabled(soc.TraceReset)
 	if traceReset {
 		preCycle = m.CPU.Cycles
-		prePC = m.CPU.PC
-		preBank = m.CPU.RawSFR(mcs51.SFR_PSBANK)
 	}
 	m.advanceEmulatedTimeLocked(m.CPU.Cycles)
 	oldRate := m.secRate
@@ -179,9 +194,12 @@ func (m *Machine) softReset() {
 	m.ports.Reset()
 	clear(m.CPU.IRAM[:])
 	clear(m.CPU.XDATA[:])
-	m.CPU.Reset()
+	if !cpuAlreadyReset {
+		m.CPU.Reset()
+	}
 	m.Banker.Reset()
 	m.Fabric.AttachCPU(m.CPU)
+	m.Fabric.PumpIRQ(m.CPU)
 	m.UART.Reset(m.CPU)
 	m.lastResetCycle = m.CPU.Cycles
 	m.secCycleAccum = 0
@@ -272,20 +290,30 @@ func (m *Machine) stepLocked(maxSteps int, targetCycle uint64, byCycle bool) {
 		}
 		uart.PumpRX(cpu)
 		fab.PumpIRQ(cpu)
+		m.inStep = true
 		dt := uint64(cpu.Step())
-		if strict && m.strictUnsupportedHit() {
-			return
-		}
-		if cps := fab.CyclesPerSecond(); cps > 0 {
-			if cps != m.secRate {
-				m.rescaleSecRateLocked(cpu.Cycles-dt, cps)
+		m.inStep = false
+		if m.pendingSoftReset {
+			m.pendingSoftReset = false
+			m.softResetAt(m.pendingResetPC, m.pendingResetBank, true)
+			if strict && m.strictUnsupportedHit() {
+				return
 			}
-			m.secCycleAccum += dt
-			for m.secCycleAccum >= cps {
-				m.secCycleAccum -= cps
-				m.routeEgressLocked(fab.SecondTick())
-				if strict && m.strictUnsupportedHit() {
-					return
+		} else {
+			if strict && m.strictUnsupportedHit() {
+				return
+			}
+			if cps := fab.CyclesPerSecond(); cps > 0 {
+				if cps != m.secRate {
+					m.rescaleSecRateLocked(cpu.Cycles-dt, cps)
+				}
+				m.secCycleAccum += dt
+				for m.secCycleAccum >= cps {
+					m.secCycleAccum -= cps
+					m.routeEgressLocked(fab.SecondTick())
+					if strict && m.strictUnsupportedHit() {
+						return
+					}
 				}
 			}
 		}

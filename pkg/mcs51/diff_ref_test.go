@@ -78,12 +78,34 @@ func (r *ref8051) normSFR(addr, val byte) byte {
 	return val
 }
 
+func (r *ref8051) effectiveTCON() byte {
+	tcon := r.sfr[SFR_TCON-0x80]
+	if (tcon & tconIT0) == 0 {
+		if r.int0Low {
+			tcon |= tconIE0
+		} else {
+			tcon &^= tconIE0
+		}
+	}
+	if (tcon & tconIT1) == 0 {
+		if r.int1Low {
+			tcon |= tconIE1
+		} else {
+			tcon &^= tconIE1
+		}
+	}
+	return tcon
+}
+
 func (r *ref8051) rdDirect(addr byte) byte {
 	if addr < 0x80 {
 		return r.iram[addr]
 	}
 	if addr == SFR_PSW {
 		r.sfr[SFR_PSW-0x80] = (r.sfr[SFR_PSW-0x80] &^ PSW_P) | r.parity()
+	}
+	if addr == SFR_TCON {
+		return r.effectiveTCON()
 	}
 	return r.normSFR(addr, r.sfr[addr-0x80])
 }
@@ -94,6 +116,22 @@ func (r *ref8051) wrDirect(addr, val byte) {
 		return
 	}
 	v := r.normSFR(addr, val)
+	if addr == SFR_TCON {
+		if (v & tconIT0) == 0 {
+			if r.int0Low {
+				v |= tconIE0
+			} else {
+				v &^= tconIE0
+			}
+		}
+		if (v & tconIT1) == 0 {
+			if r.int1Low {
+				v |= tconIE1
+			} else {
+				v &^= tconIE1
+			}
+		}
+	}
 	if addr == SFR_SBUF && r.onSBUFWrite != nil {
 		r.onSBUFWrite(r, v)
 		return
@@ -466,17 +504,17 @@ func (r *ref8051) pendingIRQMaskFor(enMask uint16) uint16 {
 		return 0
 	}
 	var mask uint16
-	tcon := r.sfr[SFR_TCON-0x80]
-	if tcon&(1<<1) != 0 {
+	tcon := r.effectiveTCON()
+	if tcon&tconIE0 != 0 {
 		mask |= irqBitExt0
 	}
-	if tcon&(1<<5) != 0 {
+	if tcon&tconTF0 != 0 {
 		mask |= irqBitTimer0
 	}
-	if tcon&(1<<3) != 0 {
+	if tcon&tconIE1 != 0 {
 		mask |= irqBitExt1
 	}
-	if tcon&(1<<7) != 0 {
+	if tcon&tconTF1 != 0 {
 		mask |= irqBitTimer1
 	}
 	if r.sfr[SFR_SCON-0x80]&(sconRI|sconTI) != 0 {
@@ -531,28 +569,28 @@ func (r *ref8051) checkInterruptsMask(detected uint16) {
 
 func (r *ref8051) tryDispatchPriorityLevel(ie, prioMask byte, detected uint16, prioBit byte) bool {
 	mask := ie & prioMask
-	tcon := r.sfr[SFR_TCON-0x80]
-	if (mask&(1<<0)) != 0 && (detected&irqBitExt0) != 0 && (tcon&(1<<1)) != 0 {
-		if (tcon&0x01) != 0 || !r.int0Low {
-			r.sfr[SFR_TCON-0x80] &^= 1 << 1
+	tcon := r.effectiveTCON()
+	if (mask&(1<<0)) != 0 && (detected&irqBitExt0) != 0 && (tcon&tconIE0) != 0 {
+		if (tcon & tconIT0) != 0 {
+			r.sfr[SFR_TCON-0x80] &^= tconIE0
 		}
 		r.dispatchISR(VecExt0, prioBit)
 		return true
 	}
-	if (mask&(1<<1)) != 0 && (detected&irqBitTimer0) != 0 && (tcon&(1<<5)) != 0 {
-		r.sfr[SFR_TCON-0x80] &^= 1 << 5
+	if (mask&(1<<1)) != 0 && (detected&irqBitTimer0) != 0 && (tcon&tconTF0) != 0 {
+		r.sfr[SFR_TCON-0x80] &^= tconTF0
 		r.dispatchISR(VecTimer0, prioBit)
 		return true
 	}
-	if (mask&(1<<2)) != 0 && (detected&irqBitExt1) != 0 && (tcon&(1<<3)) != 0 {
-		if (tcon&0x04) != 0 || !r.int1Low {
-			r.sfr[SFR_TCON-0x80] &^= 1 << 3
+	if (mask&(1<<2)) != 0 && (detected&irqBitExt1) != 0 && (tcon&tconIE1) != 0 {
+		if (tcon & tconIT1) != 0 {
+			r.sfr[SFR_TCON-0x80] &^= tconIE1
 		}
 		r.dispatchISR(VecExt1, prioBit)
 		return true
 	}
-	if (mask&(1<<3)) != 0 && (detected&irqBitTimer1) != 0 && (tcon&(1<<7)) != 0 {
-		r.sfr[SFR_TCON-0x80] &^= 1 << 7
+	if (mask&(1<<3)) != 0 && (detected&irqBitTimer1) != 0 && (tcon&tconTF1) != 0 {
+		r.sfr[SFR_TCON-0x80] &^= tconTF1
 		r.dispatchISR(VecTimer1, prioBit)
 		return true
 	}

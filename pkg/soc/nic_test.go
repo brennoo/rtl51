@@ -188,21 +188,35 @@ func TestNICCoreControlPreemptionAndIRQ(t *testing.T) {
 	}
 
 	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
-	cpu.SetRawSFR(mcs51.SFR_IE, 1<<2) // EX1=1
+	// IE1 reflects RXIE && RXIS on the int1_n pin even when IE.EX1 == 0 (polling).
 	n.PumpIRQ(cpu, false)
-	if cpu.RawSFR(mcs51.SFR_TCON)&(1<<3) != 0 {
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) != 0 {
 		t.Fatal("IE1 asserted while RXIE disabled")
 	}
 	n.PumpIRQ(cpu, true)
-	if cpu.RawSFR(mcs51.SFR_TCON)&(1<<3) == 0 {
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) == 0 {
+		t.Fatal("IE1 not asserted while RXIE and RXIS set with IE.EX1=0")
+	}
+	// Masking RXIE de-asserts int1_n / IE1 immediately.
+	n.PumpIRQ(cpu, false)
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) != 0 {
+		t.Fatal("IE1 stayed asserted after RXIE disabled")
+	}
+	cpu.SetRawSFR(mcs51.SFR_IE, 1<<2) // EX1=1
+	n.PumpIRQ(cpu, true)
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) == 0 {
 		t.Fatal("IE1 not asserted when RXIE and EX1 enabled")
 	}
 
-	// W1C clears RXIS, ConsumeRX re-arms while frames remain, and stages the prioritized BPDU next.
-	cpu.SetRawSFR(mcs51.SFR_TCON, 0)
+	// W1C clears RXIS, PumpIRQ de-asserts IE1, ConsumeRX re-arms while frames remain,
+	// and stages the prioritized BPDU next.
 	n.ClearIntStatus(0x02)
 	if n.IntStatus()&0x02 != 0 {
 		t.Fatal("RXIS not cleared after ClearIntStatus")
+	}
+	n.PumpIRQ(cpu, true)
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) != 0 {
+		t.Fatal("IE1 stayed asserted after RXIS cleared")
 	}
 	n.ConsumeRX()
 	if n.IntStatus()&0x02 == 0 {
@@ -292,10 +306,10 @@ func TestNICCoreTraceNICAndIRQ(t *testing.T) {
 		t.Fatal("InjectRXFrameWithReason failed")
 	}
 
-	// Rising-edge IRQ emits once across repeated PumpIRQ calls while TCON.3 stays set.
+	// Level-driven IRQ emits assert once while held, deassert on drop, and assert again on re-drive.
 	n.PumpIRQ(cpu, true)
 	n.PumpIRQ(cpu, true)
-	cpu.SetRawSFR(mcs51.SFR_TCON, cpu.RawSFR(mcs51.SFR_TCON)&^byte(1<<3))
+	n.PumpIRQ(cpu, false)
 	n.PumpIRQ(cpu, true)
 
 	// DMA RX read via SFRs captures CPU context and dma-rx.
@@ -324,7 +338,7 @@ func TestNICCoreTraceNICAndIRQ(t *testing.T) {
 		Category string `json:"category"`
 		Op       string `json:"op"`
 	}
-	var irqCount int
+	var irqAssertCount, irqDeassertCount int
 	ops := make(map[string]int)
 	for line := range strings.SplitSeq(strings.TrimSpace(buf.String()), "\n") {
 		var rec traceLine
@@ -332,12 +346,15 @@ func TestNICCoreTraceNICAndIRQ(t *testing.T) {
 			t.Fatalf("unmarshal trace line %q: %v", line, err)
 		}
 		if rec.Category == "irq" && rec.Op == "assert" {
-			irqCount++
+			irqAssertCount++
+		}
+		if rec.Category == "irq" && rec.Op == "deassert" {
+			irqDeassertCount++
 		}
 		ops[rec.Category+":"+rec.Op]++
 	}
-	if irqCount != 2 {
-		t.Fatalf("irq assert count = %d, want 2 (rising-edge filtered)\nlog:\n%s", irqCount, buf.String())
+	if irqAssertCount != 2 || irqDeassertCount != 1 {
+		t.Fatalf("irq assert=%d deassert=%d, want 2 and 1\nlog:\n%s", irqAssertCount, irqDeassertCount, buf.String())
 	}
 	for _, want := range []string{"nic:rx-drop", "nic:rx-inject", "nic:dma-rx", "nic:rx-consume", "nic:dma-tx", "nic:tx-drain"} {
 		if ops[want] == 0 {

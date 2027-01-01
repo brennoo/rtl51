@@ -479,6 +479,11 @@ func (c *CPU) Step() uint32 {
 	c.inStep = false
 
 	c.Cycles += uint64(cyc)
+	if c.pendingReset {
+		c.pendingReset = false
+		c.resetNow()
+		return uint32(c.Cycles - before)
+	}
 	c.stepTimersAndInterrupts(cyc, preFlags, enMask)
 	return uint32(c.Cycles - before) // includes the vectoring LCALL when an interrupt was taken
 }

@@ -113,7 +113,12 @@ func (f *Fabric) SetTracer(t *soc.Tracer) {
 
 // PumpIRQ asserts EX0 (IE0) on port link changes and EX1 (IE1) when NIC RX interrupts are pending and enabled.
 func (f *Fabric) PumpIRQ(cpu *mcs51.CPU) {
-	f.ASIC.PumpEX0IRQ(cpu)
+	if cpu == nil {
+		return
+	}
+	if pending := f.ASIC.EX0Pending(); pending != cpu.INT0Low() {
+		soc.PumpEX0IRQ(cpu, pending, f.ASIC.tracer.Load(), "rtl837x-link")
+	}
 	f.NIC.PumpIRQ(cpu)
 }
 
@@ -236,13 +241,8 @@ func (f *Fabric) WriteStateHash(h hash.Hash) {
 	}
 	_, _ = h.Write(buf[:len(a.portPeerSpeed)])
 	binary.LittleEndian.PutUint16(buf[0:2], a.portAdminDisabled)
-	if a.ex0PrevPending {
-		buf[2] = 1
-	} else {
-		buf[2] = 0
-	}
-	binary.LittleEndian.PutUint64(buf[3:11], a.cyclesPerSecond.Load())
-	_, _ = h.Write(buf[:11])
+	binary.LittleEndian.PutUint64(buf[2:10], a.cyclesPerSecond.Load())
+	_, _ = h.Write(buf[:10])
 
 	f.NIC.Core().WriteStateHash(h)
 

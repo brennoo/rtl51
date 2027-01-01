@@ -255,13 +255,14 @@ func (n *NIC) InjectRXFrameWithReason(ethFrame []byte, srcPort, reason byte) boo
 	return n.core.InjectRXFrameWithReason(ethFrame, srcPort, reason)
 }
 
-// PumpIRQ asserts External Interrupt 1 (TCON.3 / IE1) while NIC_INT_STS.RXIS is set
-// and both NIC_INT_MSK.RXIE and IE.EX1 are enabled.
+// PumpIRQ drives External Interrupt 1 (int1_n / TCON.3 IE1) from NIC_INT_MSK.RXIE && NIC_INT_STS.RXIS,
+// independent of IE.EX1.
 func (n *NIC) PumpIRQ(cpu *mcs51.CPU) {
-	if n.asic == nil || (n.asic.Regs[RegNICIntMsk]&NICIntRXIE) == 0 {
+	rxIE := n.asic != nil && (n.asic.Regs[RegNICIntMsk]&NICIntRXIE) != 0
+	if !rxIE && (cpu == nil || !cpu.INT1Low()) {
 		return
 	}
-	n.core.PumpIRQ(cpu, true)
+	n.core.PumpIRQ(cpu, rxIE)
 }
 
 // TXResyncs counts TX ring pointer resyncs: bad or overlong descriptors and writes behind txSlot.

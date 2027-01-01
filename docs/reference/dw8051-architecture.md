@@ -178,14 +178,14 @@ Neither `por_n` nor `rst_in_n` clears external or internal RAM (`IRAM` contents 
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.Reset`, `sfrClearMask`, `sfrSetMask`, `CPU.ReadDirect`, `CPU.WriteDirect`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`Machine.softReset`), [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.Reset`)
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.Reset`, `CPU.resetNow`, `sfrClearMask`, `sfrSetMask`, `CPU.ReadDirect`, `CPU.WriteDirect`), [`pkg/mcs51/opcodes.go`](../../pkg/mcs51/opcodes.go) (`CPU.Step`), [`pkg/machine/machine.go`](../../pkg/machine/machine.go) (`Machine.requestSoftReset`, `Machine.softReset`), [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.Reset`)
 - Relevant constants: `VecReset = 0x0000`, `ckconReset = 0x01`, `pconReset = 0x30`, `exifReset = 0x08`, `ipReset = 0x80`, `eiconReset = 0x40`, `eieReset = 0xE0`, `eipReset = 0xE0`
 
 ### Tests
 
 - Existing:
-  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestDW8051InstructionCycles` (verifies `CKCON` reset value `0x01`), `TestResetPreservesIRAM`, `TestSFRResetDefaultsAndHardwiredBits` (verifies Table 2-6/2-7 reset values and hardwired `0`/`1` bit masks)
-  - [`pkg/machine/reset_rtl837x_test.go`](../../pkg/machine/reset_rtl837x_test.go): `TestNICResetBitResetsOnlyNIC`, `TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments`; [`pkg/fabric/rtl837x/registers_test.go`](../../pkg/fabric/rtl837x/registers_test.go): `TestStandaloneASICResetBits`
+  - [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go): `TestDW8051InstructionCycles` (verifies `CKCON` reset value `0x01`), `TestResetPreservesIRAM`, `TestResetPreservesPinsAndDefersInsideStep`, `TestSFRResetDefaultsAndHardwiredBits` (verifies Table 2-6/2-7 reset values and hardwired `0`/`1` bit masks)
+  - [`pkg/machine/reset_rtl837x_test.go`](../../pkg/machine/reset_rtl837x_test.go): `TestNICResetBitResetsOnlyNIC`, `TestChipSoftResetClearsVolatileStateAndPreservesNVRAMAndAttachments`, `TestSoftResetDeferredToStepBoundary`; [`pkg/fabric/rtl837x/registers_test.go`](../../pkg/fabric/rtl837x/registers_test.go): `TestStandaloneASICResetBits`
 
 ### References
 
@@ -194,5 +194,5 @@ Neither `por_n` nor `rst_in_n` clears external or internal RAM (`IRAM` contents 
 
 ### Caveats
 
-- Reset pin pulse-width sampling (`2 clk` vs. `8 clk`) is not modeled; `CPU.Reset()` and `SoC.softReset()` take effect synchronously.
-- On the switch SoC wrapper (`Machine.softReset()`), `CPU.IRAM` and `CPU.XDATA` (`64 KB`) are cleared in addition to calling `CPU.Reset()` and `UARTConsole.Reset()` (leaving `SCON = 0x00`).
+- Reset pin pulse-width sampling (`2 clk` vs. `8 clk`) is not modeled. When triggered during instruction execution inside `CPU.Step()` or `Machine.stepLocked()`, both `CPU.Reset()` and `Machine.requestSoftReset()` defer the reset until the step boundary (after `CPU.Step()` finishes its opcode and before timers/interrupts or `secCycleAccum` run) so `PC = 0x0000`, `SP = 0x07`, `clk12 = 0`, `lastResetCycle = CPU.Cycles`, and no `DJNZ`/`JBC` branch or pre-reset interrupt executes post-reset.
+- `CPU.Reset()` preserves external input pin levels (`int0_n`, `int1_n`, `pfi`) and reflects active levels into `TCON.IE0`/`IE1` and `EICON.PFI`. On the switch SoC wrapper (`Machine.softReset()`), `CPU.IRAM` and `CPU.XDATA` (`64 KB`) are cleared in addition to calling `CPU.Reset()`, `Fabric.PumpIRQ(CPU)` (to re-sync preserved pins to the reset switchcore/NIC), and `UARTConsole.Reset()` (leaving `SCON = 0x00`).

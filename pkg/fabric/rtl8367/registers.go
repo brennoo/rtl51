@@ -393,10 +393,9 @@ type ASIC struct {
 	bmsrLinkLatchedLow uint8
 	cyclesPerSecond    atomic.Uint64
 
-	cpu            *mcs51.CPU
-	ex0PrevPending bool
-	tracer         atomic.Pointer[soc.Tracer]
-	unsupported    soc.UnsupportedReporter
+	cpu         *mcs51.CPU
+	tracer      atomic.Pointer[soc.Tracer]
+	unsupported soc.UnsupportedReporter
 
 	OnRegRead     func(reg uint16) (uint16, bool)
 	OnRegWrite    func(reg uint16, val uint16)
@@ -497,7 +496,6 @@ func (a *ASIC) Reset() {
 	a.Regs[RegIntrStatus] = 0
 	a.Regs[RegPortLinkDownInd] = 0
 	a.Regs[RegPortLinkUpInd] = 0
-	a.ex0PrevPending = false
 }
 
 func (a *ASIC) initDefaults() {
@@ -863,15 +861,12 @@ func (a *ASIC) EX0Pending() bool {
 	return (a.Regs[RegIntrStatus] & a.Regs[RegIntrCtrl]) != 0
 }
 
-// PumpEX0IRQ drives cpu's EX0 (TCON.1 / IE0) from EX0Pending and emits TraceIRQ events on transitions.
+// PumpEX0IRQ drives cpu's EX0 (int0_n / TCON.1 IE0) from EX0Pending and emits TraceIRQ events on transitions.
 func (a *ASIC) PumpEX0IRQ(cpu *mcs51.CPU) {
 	if cpu == nil {
 		return
 	}
-	pending := a.EX0Pending()
-	if !pending && !a.ex0PrevPending && (cpu.RawSFR(mcs51.SFR_TCON)&0x02) == 0 {
-		cpu.SetINT0Pin(true)
-		return
+	if pending := a.EX0Pending(); pending != cpu.INT0Low() {
+		soc.PumpEX0IRQ(cpu, pending, a.tracer.Load(), "rtl8367-link")
 	}
-	soc.PumpEX0IRQ(cpu, pending, &a.ex0PrevPending, a.tracer.Load(), "rtl8367-link")
 }

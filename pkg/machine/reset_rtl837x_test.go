@@ -378,3 +378,80 @@ func TestRegResetBit4HaltsCPUAndBit5Reboots(t *testing.T) {
 		t.Fatal("bit 5 did not reset switchcore and NIC state")
 	}
 }
+
+func TestSoftResetDeferredToStepBoundary(t *testing.T) {
+	t.Run("clk12_phase_and_sec_accum_reset", func(t *testing.T) {
+		for _, nops := range []int{0, 1, 2} {
+			code := make([]byte, 0x60)
+			// 0x0000: SJMP $ (park after reset)
+			code[0], code[1] = 0x80, 0xFE
+			var prog []byte
+			for range nops {
+				prog = append(prog, 0x00) // shift clk12 phase before reset
+			}
+			prog = append(prog, assembleRegWrite32(rtl837x.RegReset, rtl837x.ResetChipBit)...)
+			copy(code[0x10:], prog)
+
+			m := newSyntheticRTL837xMachine(t, chip.IDRTL8373, code)
+			m.CPU.PC = 0x0010
+			m.StepBatch(nops + 7)
+
+			if m.CPU.PC != 0 || m.ResetCount() != 1 || m.CyclesSinceReset() != 0 || m.secCycleAccum != 0 {
+				t.Fatalf("nops=%d: post-reset state PC=0x%04X resets=%d sinceReset=%d secAccum=%d",
+					nops, m.CPU.PC, m.ResetCount(), m.CyclesSinceReset(), m.secCycleAccum)
+			}
+			if m.CPU.ReadDirect(mcs51.SFR_TCON)&0x0A != 0 {
+				t.Fatalf("nops=%d: TCON IEn not cleared after reset: 0x%02X", nops, m.CPU.ReadDirect(mcs51.SFR_TCON))
+			}
+
+			// Start Timer 0 in clk/12 Mode 1: first tick MUST happen after exactly 3 cycles (clk12 == 0).
+			m.CPU.WriteDirect(mcs51.SFR_TMOD, 0x01)
+			m.CPU.WriteDirect(mcs51.SFR_TCON, 0x10)
+			m.CPU.StepTimersAndInterrupts(2)
+			if got := m.CPU.RawSFR(mcs51.SFR_TL0); got != 0 {
+				t.Fatalf("nops=%d: clk/12 Timer 0 ticked early after 2 cycles: TL0=%d", nops, got)
+			}
+			m.CPU.StepTimersAndInterrupts(1)
+			if got := m.CPU.RawSFR(mcs51.SFR_TL0); got != 1 {
+				t.Fatalf("nops=%d: clk/12 Timer 0 did not tick after 3 cycles: TL0=%d", nops, got)
+			}
+		}
+	})
+
+	t.Run("djnz_reset_does_not_branch_or_fire_stale_irq", func(t *testing.T) {
+		code := make([]byte, 0x40)
+		code[0], code[1] = 0x80, 0xFE // 0x0000: SJMP $
+		// 0x0010: DJNZ SFR_EXEC_GO, +0x10 (pre-load SFR_EXEC_GO=4 -> writes 3 = ExecWriteReg, non-zero!)
+		copy(code[0x10:], []byte{0xD5, soc.SFR_EXEC_GO, 0x10})
+		copy(code[mcs51.VecTimer0:], []byte{0x05, 0x30, 0x32}) // INC 0x30; RETI
+
+		m := newSyntheticRTL837xMachine(t, chip.IDRTL8373, code)
+		f := m.Fabric.(*rtl837x.Fabric)
+		f.ASIC.SetPortAttached(1, true)
+		f.ASIC.WriteReg(rtl837x.RegIntrGlbCtrl, 0x42)
+		f.ASIC.WriteReg(rtl837x.RegIntrLinkMask, 0x03FF)
+		// Prime register write staging to RegReset = ResetChipBit.
+		m.CPU.SetRawSFR(soc.SFR_REG_ADDRH, byte(rtl837x.RegReset>>8))
+		m.CPU.SetRawSFR(soc.SFR_REG_ADDRL, byte(rtl837x.RegReset))
+		m.CPU.SetRawSFR(soc.SFR_DATA_0, byte(rtl837x.ResetChipBit))
+		m.CPU.SetRawSFR(soc.SFR_EXEC_GO, soc.ExecWriteReg+1)
+		// Enable pending pre-reset Timer 0 interrupt.
+		m.CPU.SetRawSFR(mcs51.SFR_IE, 0x82)
+		m.CPU.SetRawSFR(mcs51.SFR_TCON, 0x20)
+		m.CPU.PC = 0x0010
+		cyclesBefore := m.Cycles()
+
+		m.StepBatch(1)
+
+		if m.ResetCount() != 1 || m.CPU.PC != 0 || m.CPU.SP() != 0x07 || m.CPU.IRAM[0x30] != 0 || m.CyclesSinceReset() != 0 {
+			t.Fatalf("after DJNZ reset: resets=%d PC=0x%04X SP=0x%02X IRAM[0x30]=%d sinceReset=%d",
+				m.ResetCount(), m.CPU.PC, m.CPU.SP(), m.CPU.IRAM[0x30], m.CyclesSinceReset())
+		}
+		if got := m.Cycles(); got != cyclesBefore+4 {
+			t.Fatalf("after DJNZ reset: Cycles=%d, want %d (no pre-reset vectorCycles)", got, cyclesBefore+4)
+		}
+		if m.CPU.ReadDirect(mcs51.SFR_TCON)&0x0A != 0 {
+			t.Fatalf("preserved EX0 pin was not re-synced after softReset: TCON=0x%02X", m.CPU.ReadDirect(mcs51.SFR_TCON))
+		}
+	})
+}

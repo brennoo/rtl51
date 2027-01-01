@@ -986,7 +986,7 @@ func TestInterruptLatency(t *testing.T) {
 				c.SetRawSFR(SFR_TMOD, 0x01)
 				c.SetRawSFR(SFR_TH0, 0xFF)
 				c.SetRawSFR(SFR_TL0, 0xFD)  // 1 (NOP) + 2 (of 4-cycle LCALL) overflows; ends at 0x0002
-				c.SetRawSFR(SFR_TCON, 0x12) // TR0=1, IE0=1
+				c.SetRawSFR(SFR_TCON, 0x13) // TR0=1, IT0=1, IE0=1
 				c.SetRawSFR(SFR_IE, 0x83)   // EA | ET0 | EX0
 				if tc.pt0 {
 					c.SetRawSFR(SFR_IP, 0x02) // PT0=1
@@ -1036,9 +1036,8 @@ func TestInterruptLatency(t *testing.T) {
 }
 
 func TestExternalInterrupts(t *testing.T) {
-	// IE0/IE1 are cleared on vectoring, edge- or level-triggered (IT0/IT1): a flag left set with no pin
-	// to release it would re-enter its ISR forever.
-	for _, tcon := range []byte{0x03, 0x02, 0x0C, 0x08} {
+	// Edge-triggered IE0/IE1 are auto-cleared on vectoring.
+	for _, tcon := range []byte{0x03, 0x0C} {
 		cpu := newIRQTestCPU(0x00)
 		cpu.SetRawSFR(SFR_IE, 0x85)
 		cpu.SetRawSFR(SFR_TCON, tcon)
@@ -1151,6 +1150,123 @@ func TestExternalInterrupts(t *testing.T) {
 				c.Step() // NOP -> vectors to EXn and auto-clears IEn even though pin is low
 				if c.PC != tc.vec || c.RawSFR(SFR_TCON)&tc.ieBit != 0 {
 					t.Fatalf("edge-sensitive IEn not auto-cleared: PC=0x%04X TCON=0x%02X", c.PC, c.RawSFR(SFR_TCON))
+				}
+			})
+		}
+	})
+
+	t.Run("level_mode_masks_sw_writes_and_tracks_pin", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			ie      byte
+			itBit   byte
+			ieBit   byte
+			tconBit byte // bit address of IEn in TCON
+			vec     uint16
+			setPin  func(*CPU, bool)
+		}{
+			{"EX0", 0x81, tconIT0, tconIE0, 0x89, VecExt0, (*CPU).SetINT0Pin},
+			{"EX1", 0x84, tconIT1, tconIE1, 0x8B, VecExt1, (*CPU).SetINT1Pin},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// 1. Pin high: SETB IEn / MOV TCON,#IEn cannot raise a spurious level interrupt,
+				// and a stale raw backing bit neither reads high nor dispatches.
+				c := newIRQTestCPU(0xD2, tc.tconBit, 0x00) // SETB IEn; NOP
+				c.SetRawSFR(SFR_IE, tc.ie)
+				c.Step() // SETB IEn
+				if got := c.ReadDirect(SFR_TCON); got&tc.ieBit != 0 || c.PC != 0x82 {
+					t.Fatalf("SETB IEn in level mode raised flag/IRQ: TCON=0x%02X PC=0x%04X", got, c.PC)
+				}
+				c.WriteDirect(SFR_TCON, tc.ieBit)
+				if got := c.ReadDirect(SFR_TCON); got&tc.ieBit != 0 {
+					t.Fatalf("WriteDirect(TCON, IEn) in level mode set IEn: TCON=0x%02X", got)
+				}
+				c.SetRawSFR(SFR_TCON, tc.ieBit)
+				if got := c.ReadDirect(SFR_TCON); got&tc.ieBit != 0 {
+					t.Fatalf("ReadDirect(TCON) leaked stale raw IEn with pin high: TCON=0x%02X", got)
+				}
+				c.Step() // NOP must not vector
+				if c.PC != 0x83 {
+					t.Fatalf("stale raw IEn dispatched with pin high: PC=0x%04X", c.PC)
+				}
+
+				// 2. Pin low: MOV TCON,#0x50 and CLR IEn cannot clear IEn or cancel dispatch.
+				c2 := newIRQTestCPU(0x75, SFR_TCON, 0x50, 0x00) // MOV TCON,#0x50; NOP
+				c2.SetRawSFR(SFR_IE, tc.ie)
+				tc.setPin(c2, false)
+				c2.Step() // MOV TCON,#0x50
+				if got := c2.ReadDirect(SFR_TCON); got&tc.ieBit == 0 {
+					t.Fatalf("MOV TCON,#0x50 cleared level-held IEn: TCON=0x%02X", got)
+				}
+				if c2.PC != tc.vec {
+					t.Fatalf("level-held IEn did not dispatch after MOV TCON,#0x50: PC=0x%04X", c2.PC)
+				}
+
+				// 3. Switching ITn from 1->0 while pin is held low immediately reflects IEn=1
+				// via ReadDirect/JB and dispatches.
+				c3 := newIRQTestCPU(0x20, tc.tconBit, 0x02, 0x00, 0x00) // JB IEn, +2; NOP; NOP
+				c3.SetRawSFR(SFR_TCON, tc.itBit)                        // edge mode, IEn=0
+				tc.setPin(c3, false)                                    // latches IEn=1 in edge mode
+				c3.WriteDirect(SFR_TCON, tc.itBit)                      // clear latched IEn=0 while pin stays low
+				if got := c3.ReadDirect(SFR_TCON); got&tc.ieBit != 0 {
+					t.Fatalf("edge mode showed IEn=1 after clearing: TCON=0x%02X", got)
+				}
+				c3.WriteDirect(SFR_TCON, 0x00) // switch ITn 1->0 while pin low
+				if got := c3.ReadDirect(SFR_TCON); got&tc.ieBit == 0 {
+					t.Fatalf("switching ITn 1->0 while low did not expose IEn=1: TCON=0x%02X", got)
+				}
+				c3.Step() // JB IEn, +2 must take branch to 0x85
+				if c3.PC != 0x85 {
+					t.Fatalf("JB IEn did not see level-derived IEn: PC=0x%04X", c3.PC)
+				}
+			})
+		}
+	})
+
+	t.Run("edge_mode_latches_inside_SetINTxPin", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			ie     byte
+			itBit  byte
+			ieBit  byte
+			vec    uint16
+			setPin func(*CPU, bool)
+		}{
+			{"EX0", 0x81, tconIT0, tconIE0, VecExt0, (*CPU).SetINT0Pin},
+			{"EX1", 0x84, tconIT1, tconIE1, VecExt1, (*CPU).SetINT1Pin},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := newIRQTestCPU(0x00, 0x00, 0x00)
+				c.SetRawSFR(SFR_IE, tc.ie)
+				c.SetRawSFR(SFR_TCON, tc.itBit) // edge mode
+
+				// Falling edge latches IEn.
+				tc.setPin(c, false)
+				if c.ReadDirect(SFR_TCON)&tc.ieBit == 0 {
+					t.Fatalf("falling edge did not latch IEn: TCON=0x%02X", c.ReadDirect(SFR_TCON))
+				}
+				// Rising edge does not clear latched IEn.
+				tc.setPin(c, true)
+				if c.ReadDirect(SFR_TCON)&tc.ieBit == 0 {
+					t.Fatalf("rising edge cleared latched IEn: TCON=0x%02X", c.ReadDirect(SFR_TCON))
+				}
+				// Vectoring clears IEn.
+				c.Step()
+				if c.PC != tc.vec || c.ReadDirect(SFR_TCON)&tc.ieBit != 0 {
+					t.Fatalf("vectoring failed: PC=0x%04X TCON=0x%02X", c.PC, c.ReadDirect(SFR_TCON))
+				}
+				// Falling edge then held low: second low call does not re-latch after clear.
+				tc.setPin(c, false)
+				c.WriteDirect(SFR_TCON, tc.itBit) // clear latched IEn
+				tc.setPin(c, false)               // still low -> no edge
+				if c.ReadDirect(SFR_TCON)&tc.ieBit != 0 {
+					t.Fatalf("steady low re-latched edge IEn: TCON=0x%02X", c.ReadDirect(SFR_TCON))
+				}
+				// Rising then falling edge latches again.
+				tc.setPin(c, true)
+				tc.setPin(c, false)
+				if c.ReadDirect(SFR_TCON)&tc.ieBit == 0 {
+					t.Fatalf("second falling edge did not latch IEn: TCON=0x%02X", c.ReadDirect(SFR_TCON))
 				}
 			})
 		}
@@ -2003,8 +2119,8 @@ func TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority(t *testing.T) {
 		t.Fatal("expected PCON.0 (IDLE) to be set")
 	}
 
-	// Assert low-priority IE0 (TCON.1 = 1) while ET0 is active: must NOT wake PCON.IDL!
-	cpu.SetRawSFR(SFR_TCON, cpu.RawSFR(SFR_TCON)|0x02)
+	// Assert low-priority EX0 via int0_n pin while ET0 is active: must NOT wake PCON.IDL!
+	cpu.SetINT0Pin(false)
 	for range 10 {
 		cpu.Step()
 	}
@@ -2014,6 +2130,7 @@ func TestIdleModeInsideLowPriorityISRWakesOnlyOnHighPriority(t *testing.T) {
 	if cpu.IRAM[0x21] != 0x00 {
 		t.Fatalf("ET0 resumed prematurely (IRAM[0x21]=0x%02X)", cpu.IRAM[0x21])
 	}
+	cpu.SetINT0Pin(true)
 
 	// Now assert high-priority TF1 (TCON.7 = 1): must wake PCON.IDL and preempt into 0x001B!
 	cpu.SetRawSFR(SFR_TCON, cpu.RawSFR(SFR_TCON)|0x80)
@@ -2313,7 +2430,7 @@ func TestNaturalAndEqualPriorityInterruptArbitration(t *testing.T) {
 		rom[i] = 0x32 // RETI at every vector so irqActiveMask clears cleanly if needed
 	}
 	cpu := newFlatCPU(rom)
-	cpu.SetRawSFR(SFR_TCON, 0xAA) // IE0, TF0, IE1, TF1 all set
+	cpu.SetRawSFR(SFR_TCON, 0xAF) // IT0=1, IT1=1; IE0, TF0, IE1, TF1 all set
 	cpu.SetRawSFR(SFR_SCON, 0x01) // RI set
 	cpu.SetRawSFR(SFR_T2CON, 0x80)
 	cpu.SetRawSFR(SFR_SCON1, 0x01) // RI_1 set
@@ -2348,7 +2465,7 @@ func TestNaturalAndEqualPriorityInterruptArbitration(t *testing.T) {
 		t.Fatalf("PC = 0x%04X, want VecTimer1", cpu2.PC)
 	}
 	// Assert higher-natural-priority EX0 while ET1 is active.
-	cpu2.SetRawSFR(SFR_TCON, 1<<1)
+	cpu2.SetRawSFR(SFR_TCON, tconIT0|tconIE0)
 	cpu2.Step() // NOP in ET1: EX0 must not preempt
 	if cpu2.PC != VecTimer1+1 {
 		t.Fatalf("EX0 preempted equal-priority ET1: PC = 0x%04X", cpu2.PC)
@@ -2448,12 +2565,12 @@ func TestNaturalAndEqualPriorityInterruptArbitration(t *testing.T) {
 		c := newFlatCPU(r)
 		c.WriteDirect(SFR_IP, 0x05) // PX1=1, PX0=1
 		c.WriteDirect(SFR_IE, 0x85) // EA | EX1 | EX0
-		c.SetRawSFR(SFR_TCON, 0x08) // IE1=1
+		c.SetRawSFR(SFR_TCON, 0x0C) // IT1=1, IE1=1
 		c.Step()
 		if c.PC != VecExt1 || c.irqActiveMask != irqPrioHigh {
 			t.Fatalf("entered High EX1: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
 		}
-		c.SetRawSFR(SFR_TCON, 0x02) // assert higher-natural-priority High EX0
+		c.SetRawSFR(SFR_TCON, 0x03) // IT0=1, assert higher-natural-priority High EX0
 		c.Step()                    // NOP in EX1: must not preempt
 		if c.PC != VecExt1+1 || c.irqActiveMask != irqPrioHigh {
 			t.Fatalf("High EX0 preempted equal-priority High EX1: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
@@ -2478,12 +2595,12 @@ func TestNaturalAndEqualPriorityInterruptArbitration(t *testing.T) {
 		c := newFlatCPU(r)
 		c.WriteDirect(SFR_IP, 0x0C) // PT1=1, PX1=1
 		c.WriteDirect(SFR_IE, 0x8F) // EA | ET1 | EX1 | ET0 | EX0
-		c.SetRawSFR(SFR_TCON, 0x02) // IE0=1
+		c.SetRawSFR(SFR_TCON, 0x03) // IT0=1, IE0=1
 		c.Step()                    // SJMP $ -> Low VecExt0
 		if c.PC != VecExt0 || c.irqActiveMask != irqPrioLow {
 			t.Fatalf("step 1: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
 		}
-		c.SetRawSFR(SFR_TCON, 0x08) // IE1=1
+		c.SetRawSFR(SFR_TCON, 0x0C) // IT1=1, IE1=1
 		c.Step()                    // NOP at VecExt0 -> preempts into High VecExt1
 		if c.PC != VecExt1 || c.irqActiveMask != (irqPrioLow|irqPrioHigh) {
 			t.Fatalf("step 2: PC=0x%04X active=0x%02X", c.PC, c.irqActiveMask)
@@ -2758,7 +2875,7 @@ func TestPFIPriorityTierAndNesting(t *testing.T) {
 	// 2. 3-level nesting: Low EX0 -> preempted by High ET0 -> preempted by Highest PFI -> RETI unwinds all 3.
 	cpu.WriteDirect(SFR_IP, 0x02) // PT0=1 (High), PX0=0 (Low)
 	cpu.WriteDirect(SFR_IE, 0x83) // EA=1, ET0=1, EX0=1
-	cpu.SetRawSFR(SFR_TCON, 0x02) // IE0=1
+	cpu.SetRawSFR(SFR_TCON, 0x03) // IT0=1, IE0=1
 	cpu.Step()                    // SJMP $ -> vectors to VecExt0 (Low)
 	if cpu.PC != VecExt0 || cpu.irqActiveMask != irqPrioLow {
 		t.Fatalf("entered Low EX0: PC=0x%04X active=0x%02X", cpu.PC, cpu.irqActiveMask)
@@ -3679,4 +3796,62 @@ func TestCPUResetHooks(t *testing.T) {
 	if calls != 1 || sawPSBANK != 0x01 || cpu.RawSFR(0x97) != 0x01 {
 		t.Fatalf("after Reset(): calls=%d sawPSBANK=0x%02X sfr97=0x%02X", calls, sawPSBANK, cpu.RawSFR(0x97))
 	}
+}
+
+func TestResetPreservesPinsAndDefersInsideStep(t *testing.T) {
+	t.Run("preserves_external_pins", func(t *testing.T) {
+		cpu := newFlatCPU(nil)
+		cpu.SetINT0Pin(false)
+		cpu.SetINT1Pin(false)
+		cpu.SetPFI(true)
+		cpu.Reset()
+		if !cpu.int0Low || !cpu.int1Low || !cpu.pfiPin {
+			t.Fatalf("Reset cleared external pins: int0Low=%v int1Low=%v pfiPin=%v", cpu.int0Low, cpu.int1Low, cpu.pfiPin)
+		}
+		if got := cpu.ReadDirect(SFR_TCON); got&(tconIE0|tconIE1) != (tconIE0 | tconIE1) {
+			t.Fatalf("Reset did not reflect held int0_n/int1_n in TCON: 0x%02X", got)
+		}
+		if got := cpu.ReadDirect(SFR_EICON); got&eiconPFI == 0 {
+			t.Fatalf("Reset did not reflect held pfiPin in EICON: 0x%02X", got)
+		}
+		cpu.SetINT0Pin(true)
+		cpu.SetINT1Pin(true)
+		cpu.SetPFI(false)
+	})
+
+	t.Run("deferred_inside_step_opcodes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code []byte
+			prep func(*CPU)
+		}{
+			{"MOV_direct_imm", []byte{0x75, SFR_P2, 0x01}, nil},
+			{"DJNZ_direct_rel", []byte{0xD5, SFR_P2, 0x10}, func(c *CPU) { c.SetRawSFR(SFR_P2, 0x02) }},
+			{"JBC_bit_rel", []byte{0x10, 0xA0, 0x10}, func(c *CPU) { c.SetRawSFR(SFR_P2, 0x01) }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rom := make([]byte, 0x40)
+				copy(rom[0x10:], tc.code)
+				copy(rom[VecTimer0:], []byte{0x05, 0x30, 0x32})
+				c := newFlatCPU(rom)
+				c.SetSFRHooks(SFR_P2, nil, func(cpu *CPU, _, _ byte) {
+					cpu.Reset()
+				})
+				if tc.prep != nil {
+					tc.prep(c)
+				}
+				c.clk12 = 2
+				c.SetRawSFR(SFR_IE, 0x82)   // EA=1, ET0=1
+				c.SetRawSFR(SFR_TCON, 0x20) // TF0=1 pending pre-reset
+				c.SetRawSFR(SFR_SP, 0x40)
+				c.PC = 0x10
+
+				c.Step()
+				if c.PC != VecReset || c.clk12 != 0 || c.irqActiveMask != 0 || c.SP() != 0x07 || c.IRAM[0x30] != 0 {
+					t.Fatalf("after in-step Reset on %s: PC=0x%04X clk12=%d active=0x%02X SP=0x%02X [0x30]=%d",
+						tc.name, c.PC, c.clk12, c.irqActiveMask, c.SP(), c.IRAM[0x30])
+				}
+			})
+		}
+	})
 }
