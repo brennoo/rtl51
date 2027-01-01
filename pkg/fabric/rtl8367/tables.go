@@ -153,7 +153,7 @@ func (s *Switch) appendMirror(srcPort uint8, raw []byte, out []soc.Egress) []soc
 	}
 	if !s.asic.isValidFrontPort(dstPort) ||
 		(s.asic.AdminEnabledMask()>>dstPort)&1 == 0 ||
-		(s.asic.AttachedFrontMask()>>dstPort)&1 == 0 {
+		(s.asic.PortAttachedMask()>>dstPort)&1 == 0 {
 		return out
 	}
 	// Physical RTL8367S silicon does not mirror frames trapped or destined solely to the CPU port.
@@ -288,7 +288,7 @@ func (s *Switch) ingressForward(srcPort uint8, raw []byte, fp *fabric.Frame) []s
 	groups := s.asic.LAGGroups()
 	fwdMask := s.asic.ForwardingMask()
 	policyMask := s.asic.frontPortMask & s.asic.AdminEnabledMask() & fwdMask & isoMask & members &^ (1 << srcPort)
-	floodBase := policyMask & s.asic.AttachedFrontMask()
+	floodBase := policyMask & s.asic.PortAttachedMask()
 	keep := rma.matched && rma.keepFormat
 	if fabric.IsBroadcastMAC(da) {
 		bcFlood := s.applyLAGFlood(srcPort, &f, groups[:], floodBase&s.asic.FloodMask(da))
@@ -450,7 +450,7 @@ func (s *Switch) forwardUnicastTrunk(
 
 func (s *Switch) forwardOrFloodCPU(f *fabric.Frame, da [6]byte, vid uint16, fid uint8, ivl bool, untag uint16, vlanEn, keep, allowLookup bool, policyAllowed uint16) []soc.Egress {
 	groups := s.asic.LAGGroups()
-	liveAllowed := policyAllowed & s.asic.AttachedFrontMask()
+	liveAllowed := policyAllowed & s.asic.PortAttachedMask()
 	if allowLookup && !fabric.IsMulticastMAC(da) {
 		if dstPort, blocked, found := s.lookupUnicast(da, vid, fid, ivl); found {
 			if blocked {

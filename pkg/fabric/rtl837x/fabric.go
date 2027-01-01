@@ -71,7 +71,7 @@ func New(cfg fabric.Config, cb fabric.Callbacks) *Fabric {
 	asic.OnSoftReset = cb.OnSoftReset
 	asic.OnCPUHalt = cb.OnCPUHalt
 	nic.OnTXFrame = cb.OnCPUTX
-	nic.SwitchMAC = func() [6]byte { return sw.MAC }
+	nic.SwitchMAC = sw.SwitchMAC
 
 	return &Fabric{
 		ASIC:   asic,
@@ -150,7 +150,24 @@ func (f *Fabric) SetPortSpeed(port uint8, speed soc.PortSpeed) {
 	f.ASIC.SetPortPeerSpeed(port, speed)
 }
 
-// IngressActive reports whether port is an existing, admin-enabled front chip port.
+// PortAttachedMask returns the bitmask of valid front chip ports currently attached.
+func (f *Fabric) PortAttachedMask() uint16 {
+	return f.ASIC.PortAttachedMask()
+}
+
+// LinkUpMask returns the bitmask of valid chip ports currently reporting link up,
+// always including internal CPUPort.
+func (f *Fabric) LinkUpMask() uint16 {
+	return f.ASIC.LinkUpMask()
+}
+
+// AdminEnabledMask returns the bitmask of valid chip ports not administratively disabled,
+// always including CPUPort.
+func (f *Fabric) AdminEnabledMask() uint16 {
+	return f.ASIC.AdminEnabledMask()
+}
+
+// IngressActive reports whether port is an existing, admin-enabled, link-up front chip port.
 func (f *Fabric) IngressActive(port uint8) bool {
 	return port < CPUPort && (f.Switch.activePorts()>>port)&1 != 0
 }
@@ -177,12 +194,12 @@ func (f *Fabric) CPURXTagged(reason uint8) bool {
 
 // SwitchMAC returns the switch's own MAC address.
 func (f *Fabric) SwitchMAC() [6]byte {
-	return f.Switch.MAC
+	return f.Switch.SwitchMAC()
 }
 
 // SetSwitchMAC updates the switch's own MAC address.
 func (f *Fabric) SetSwitchMAC(mac [6]byte) {
-	f.Switch.MAC = mac
+	f.Switch.SetSwitchMAC(mac)
 }
 
 // CountTX records an egress frame in port MIB counters.
@@ -225,6 +242,10 @@ func (f *Fabric) WriteStateHash(h hash.Hash) {
 			_, _ = h.Write(buf[:8])
 		}
 	}
+	for p := range a.Consumed {
+		binary.LittleEndian.PutUint64(buf[:8], a.Consumed[p])
+		_, _ = h.Write(buf[:8])
+	}
 	binary.LittleEndian.PutUint64(buf[:8], uint64(a.highestL2Idx))
 	binary.LittleEndian.PutUint32(buf[8:12], a.rngState)
 	_, _ = h.Write(buf[:12])
@@ -247,6 +268,13 @@ func (f *Fabric) WriteStateHash(h hash.Hash) {
 	f.NIC.Core().WriteStateHash(h)
 
 	_, _ = h.Write(f.Switch.MAC[:])
+	_, _ = h.Write(f.Switch.runtimeMAC[:])
+	if f.Switch.hasRuntimeMAC {
+		buf[0] = 1
+	} else {
+		buf[0] = 0
+	}
+	_, _ = h.Write(buf[:1])
 	f.Switch.ageClock.WriteStateHash(h)
 	f.Switch.rldp.WriteStateHash(h)
 }

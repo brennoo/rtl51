@@ -103,11 +103,23 @@ func (f *Frame) Encode(tagged bool, vid uint16) []byte {
 	return out
 }
 
+// PadMinFrame returns a cloned copy of raw, zero-padded to the 60-byte Ethernet wire minimum
+// (excluding FCS) when len(raw) < 60.
+func PadMinFrame(raw []byte) []byte {
+	if len(raw) >= 60 {
+		return bytes.Clone(raw)
+	}
+	out := make([]byte, 60)
+	copy(out, raw)
+	return out
+}
+
 // EncodeEgress encodes f for egress on a port with mode, classified vid, and untag flag.
-// When keep is true, or mode is EgressTagRealKeepFormat, the raw ingress frame is cloned unmodified.
+// When keep is true, or mode is EgressTagRealKeepFormat, the raw ingress frame is preserved
+// verbatim apart from zero-padding frames shorter than 60 bytes (excluding FCS).
 func (f *Frame) EncodeEgress(mode EgressTagMode, vid uint16, untag, keep bool) []byte {
 	if keep || mode == EgressTagRealKeepFormat {
-		return bytes.Clone(f.Raw)
+		return PadMinFrame(f.Raw)
 	}
 	switch mode {
 	case EgressTagKeepFormat:

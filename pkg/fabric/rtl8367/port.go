@@ -39,9 +39,21 @@ func (a *ASIC) SetPortAttached(port uint8, attached bool) {
 	a.refreshPortStatus(port)
 }
 
-// AttachedFrontMask returns the bitmask of physical front chip ports currently attached.
-func (a *ASIC) AttachedFrontMask() uint16 {
+// PortAttachedMask returns the bitmask of physical front chip ports currently attached.
+func (a *ASIC) PortAttachedMask() uint16 {
 	return a.attachedMask
+}
+
+// LinkUpMask returns the bitmask of valid chip ports currently reporting link up,
+// always including internal cpuPort.
+func (a *ASIC) LinkUpMask() uint16 {
+	mask := uint16(1) << a.cpuPort
+	for p := range uint8(maxFrontPorts) {
+		if (a.frontPortMask>>p)&1 != 0 && a.Regs[RegPort0Status+uint16(p)]&PortStatusLinkBit != 0 {
+			mask |= 1 << p
+		}
+	}
+	return mask
 }
 
 // SetPortPeerSpeed configures the simulated link partner speed for front chip port p.

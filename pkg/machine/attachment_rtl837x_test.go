@@ -172,6 +172,7 @@ func TestAttachIngressLearnsAndEgresses(t *testing.T) {
 	}
 
 	other := [6]byte{0x02, 0, 0, 0, 0, 0x22}
+	m.Attach(2)
 	m.IngressFrame(2, makeTestEth(src, other, 0x0800))
 	m.StepBatch(10)
 
@@ -218,6 +219,7 @@ func TestPcapSinkRecordsPortsAndCPUTag(t *testing.T) {
 	}
 	m.SetPcap(sink)
 	m.Attach(2)
+	m.Attach(4)
 
 	m.IngressFrame(4, makeTestEth(bcast, macA, 0x0806))
 	m.StepBatch(10)
@@ -282,6 +284,7 @@ func TestPcapSinkHonorsCPUTagControlOnCPURX(t *testing.T) {
 			t.Fatalf("NewPcapSink: %v", err)
 		}
 		m.SetPcap(sink)
+		m.Attach(4)
 		m.IngressFrame(4, makeTestEth(bcast, macA, 0x0806))
 		m.StepBatch(10)
 		if err := sink.Close(); err != nil {
@@ -430,11 +433,15 @@ func TestPortMIBSkipsFramesIngressRejects(t *testing.T) {
 			t.Errorf("%s = %d, want 0", tc.name, got)
 		}
 	}
+	if got := readRTL837xMIB(t, a, 4, rtl837x.MIBErrorCnt) >> 32; got != 1 {
+		t.Errorf("port 4 runt RxErrorCnt = %d, want 1", got)
+	}
 }
 
 func TestPortMIBCountsQueueDrops(t *testing.T) {
 	m, f := newAttachMachine(t, chip.IDRTL8373)
 	a := f.ASIC
+	m.Attach(4)
 	m.Attach(5)
 	frm := make([]byte, 60)
 	frm[0], frm[11] = 0x02, 1

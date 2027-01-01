@@ -101,14 +101,20 @@ func linkSpeedForPeer(s soc.PortSpeed) uint32 {
 
 func isFrontPort(port uint8) bool { return port < CPUPort }
 
-func (a *ASIC) trunkOf(port uint8) uint16 {
+func (a *ASIC) lagGroups() [trkGroups]fabric.LAGGroup {
+	var groups [trkGroups]fabric.LAGGroup
 	for g := range uint16(trkGroups) {
-		mbr := uint16(a.Regs[RegTrkMbrCtrl+4*g]) & frontPorts
-		if mbr>>port&1 != 0 {
-			return mbr
+		groups[g] = fabric.LAGGroup{
+			Members: uint16(a.Regs[RegTrkMbrCtrl+4*g]) & frontPorts,
+			HashSel: uint8(a.Regs[RegTrkHashCtrl+4*g] & 0x7F),
 		}
 	}
-	return 0
+	return groups
+}
+
+func (a *ASIC) trunkOf(port uint8) uint16 {
+	groups := a.lagGroups()
+	return fabric.TrunkOf(groups[:], port)
 }
 
 // sdsLanePort maps a switchcore SerDes lane (0 or 1) to its front chip port (3 or 8).
@@ -246,10 +252,28 @@ func (a *ASIC) isRTL8372Port3(port uint8) bool {
 	return port == 3 && chip.ModelRTL8372.Matches(a.chipID)
 }
 
-// AdminEnabledMask returns the bitmask of chip ports that are not administratively disabled.
+// AdminEnabledMask returns the bitmask of valid chip ports that are not administratively disabled.
 // CPUPort is always enabled.
 func (a *ASIC) AdminEnabledMask() uint16 {
-	return allPorts &^ a.portAdminDisabled
+	return ChipPortMask(a.chipID) &^ a.portAdminDisabled
+}
+
+// PortAttachedMask returns the bitmask of valid front chip ports currently attached.
+func (a *ASIC) PortAttachedMask() uint16 {
+	valid := FrontPortMask(a.chipID)
+	var mask uint16
+	for p := range uint8(CPUPort) {
+		if a.portAttached[p] && (valid>>p)&1 != 0 {
+			mask |= 1 << p
+		}
+	}
+	return mask
+}
+
+// LinkUpMask returns the bitmask of valid chip ports currently reporting link up,
+// always including internal CPUPort.
+func (a *ASIC) LinkUpMask() uint16 {
+	return (uint16(a.Regs[RegLinksSts]) & ChipPortMask(a.chipID)) | cpuMask
 }
 
 // SetPortAttached marks front chip port p as physically attached or detached and refreshes its

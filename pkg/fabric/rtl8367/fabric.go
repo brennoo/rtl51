@@ -118,6 +118,23 @@ func (f *Fabric) SetPortSpeed(port uint8, speed soc.PortSpeed) {
 	f.ASIC.SetPortPeerSpeed(port, speed)
 }
 
+// PortAttachedMask returns the bitmask of valid front chip ports currently attached.
+func (f *Fabric) PortAttachedMask() uint16 {
+	return f.ASIC.PortAttachedMask()
+}
+
+// LinkUpMask returns the bitmask of valid chip ports currently reporting link up,
+// always including internal cpuPort.
+func (f *Fabric) LinkUpMask() uint16 {
+	return f.ASIC.LinkUpMask()
+}
+
+// AdminEnabledMask returns the bitmask of valid chip ports not administratively disabled,
+// always including cpuPort.
+func (f *Fabric) AdminEnabledMask() uint16 {
+	return f.ASIC.AdminEnabledMask()
+}
+
 // IngressActive reports whether port is an existing, admin-enabled front chip port.
 func (f *Fabric) IngressActive(port uint8) bool {
 	return f.ASIC.isValidFrontPort(port) && (f.ASIC.AdminEnabledMask()>>port)&1 != 0

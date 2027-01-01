@@ -542,11 +542,20 @@ func TestEX0PortLinkInterruptGating(t *testing.T) {
 		t.Fatalf("edge mode re-latched while 0x5F30 stayed set: TCON = 0x%02X", got)
 	}
 
-	// Reset clears pending status and edge detector even with ports attached.
+	// Reset refreshes RegIntrLinkSts for attached link-up ports while keeping EX0 masked
+	// (RegIntrGlbCtrl and RegIntrLinkMask reset to 0) until firmware enables interrupts.
 	a.SetPortAttached(1, true)
 	fab.Reset()
-	if got := a.ReadReg(RegIntrLinkSts); got != 0 || a.EX0Pending() {
-		t.Fatalf("Reset left pending EX0 state: RegIntrLinkSts=0x%03X EX0Pending=%v", got, a.EX0Pending())
+	if got := a.ReadReg(RegIntrLinkSts); got != (1<<1)|(1<<2) {
+		t.Fatalf("Reset RegIntrLinkSts = 0x%03X, want 0x006 (attached ports 1 and 2)", got)
+	}
+	if a.EX0Pending() {
+		t.Fatalf("Reset left EX0Pending=true with masked global/port enable")
+	}
+	a.WriteReg(RegIntrGlbCtrl, IntrGlbLinkBit)
+	a.WriteReg(RegIntrLinkMask, IntrLinkPortMsk)
+	if !a.EX0Pending() {
+		t.Fatal("enabling EX0 after Reset did not see attached ports in RegIntrLinkSts")
 	}
 }
 

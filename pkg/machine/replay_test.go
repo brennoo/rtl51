@@ -51,6 +51,7 @@ func TestSynchronousEgressSinkEliminatesDropDivergence(t *testing.T) {
 
 	// (a) Undrained attachment channel overflows and records TX drops in guest-visible MIB.
 	mUndrained, _ := newAttachMachine(t, chip.IDRTL8373)
+	mUndrained.Attach(4)
 	attUndrained := mUndrained.Attach(5)
 	mUndrained.Schedule(buildBurstEvents()...)
 	mUndrained.StepBatch(1)
@@ -64,6 +65,7 @@ func TestSynchronousEgressSinkEliminatesDropDivergence(t *testing.T) {
 
 	// (b) Drained attachment avoids drops by consuming frames as each burst item runs.
 	mDrained, _ := newAttachMachine(t, chip.IDRTL8373)
+	mDrained.Attach(4)
 	attDrained := mDrained.Attach(5)
 	var drainedFrames int
 	for _, ev := range buildBurstEvents() {
@@ -90,6 +92,7 @@ func TestSynchronousEgressSinkEliminatesDropDivergence(t *testing.T) {
 
 	// (c) Synchronous egress sink avoids drops completely without touching Attachment.RX.
 	mSink, _ := newAttachMachine(t, chip.IDRTL8373)
+	mSink.Attach(4)
 	attSink := mSink.Attach(5)
 	var sinkFrames int
 	mSink.SetEgressSink(func(port uint8, _ []byte) {
@@ -110,6 +113,7 @@ func TestSynchronousEgressSinkEliminatesDropDivergence(t *testing.T) {
 
 func TestScheduleAndStepUntilCycle(t *testing.T) {
 	m, f := newAttachMachine(t, chip.IDRTL8373)
+	m.Attach(4)
 	var got []egressRecord
 	m.SetEgressSink(func(port uint8, frame []byte) {
 		got = append(got, egressRecord{port: port, frame: bytes.Clone(frame)})

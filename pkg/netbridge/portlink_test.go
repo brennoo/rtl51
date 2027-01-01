@@ -207,6 +207,7 @@ func TestPortLinkFramingAndPeerLearning(t *testing.T) {
 	soc.StepBatch(10)
 
 	// Frame from port 2 to mac1 egresses port 1 back to learned peer scapyA.
+	soc.Attach(2)
 	soc.IngressFrame(2, buildFrame(mac1, mac2, 0x0800, 46))
 	soc.StepBatch(10)
 	buf := make([]byte, 2048)
@@ -299,6 +300,7 @@ func TestTwoSwitchesTunnelARPAndHTTP(t *testing.T) {
 
 func TestLoopbackStormStaysBounded(t *testing.T) {
 	sw := newSyntheticSoC(t)
+	sw.Attach(0)
 	// Cables 1<->2 and 3<->4 on one switch: each broadcast multiplies on every pass through the fabric.
 	defer ConnectPorts(t.Context(), sw, 1, sw, 2)()
 	defer ConnectPorts(t.Context(), sw, 3, sw, 4)()
