@@ -10,16 +10,22 @@ import (
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
 
-const uartRXCooldownSteps = 2000
+const (
+	sconRI    = 0x01 // SCON.0: Receive Interrupt flag
+	sconTI    = 0x02 // SCON.1: Transmit Interrupt flag
+	sconREN   = 0x10 // SCON.4: Receive Enable
+	t2conTCLK = 0x10 // T2CON.4: Serial 0 TX Timer 2 baud clock select
+	t2conRCLK = 0x20 // T2CON.5: Serial 0 RX Timer 2 baud clock select
+)
 
-// UARTConsole emulates DW8051 Serial Port 0 (SCON 0x98 / SBUF 0x99) with lossless host RX queueing,
-// an echo cooldown after CLR RI, and cycle-timed TX shift-register completion.
+// UARTConsole emulates DW8051 Serial Port 0 (SCON 0x98 / SBUF 0x99) with REN-gated lossless host RX queueing,
+// baud-paced inter-byte cooldown after CLR RI, and cycle-timed TX shift-register completion.
 type UARTConsole struct {
-	Out        io.Writer
-	mu         sync.Mutex
-	rxBuf      []byte
-	rxCooldown int
-	rxActive   atomic.Bool
+	Out          io.Writer
+	mu           sync.Mutex
+	rxBuf        []byte
+	rxReadyCycle uint64
+	rxActive     atomic.Bool
 }
 
 // NewUARTConsole creates a UARTConsole writing transmitted bytes to out.
@@ -37,15 +43,19 @@ func (u *UARTConsole) AttachCPU(cpu *mcs51.CPU) {
 
 	cpu.SetSFRHooks(mcs51.SFR_SCON, nil, func(c *mcs51.CPU, addr, val byte) {
 		old := c.RawSFR(mcs51.SFR_SCON)
-		// If RI (bit 0) was cleared by CLR RI (c2 98), impose a realistic baud cooldown before latching the next RX byte
+		// Store val before computing the RX frame duration so simultaneous mode changes take effect.
+		c.SetRawSFR(mcs51.SFR_SCON, val)
+		// If RI (bit 0) was cleared by CLR RI (c2 98), pace the next RX byte by one baud-derived frame
 		// so that echo putchar's XON/XOFF check (JNB RI, ...) does not consume the next input character.
-		if (old&0x01) != 0 && (val&0x01) == 0 {
+		if (old&sconRI) != 0 && (val&sconRI) == 0 {
+			var ready uint64
+			if cycles, ok := serial0FrameCycles(c, t2conRCLK); ok {
+				ready = c.Cycles + cycles
+			}
 			u.mu.Lock()
-			u.rxCooldown = uartRXCooldownSteps
-			u.rxActive.Store(true)
+			u.rxReadyCycle = ready
 			u.mu.Unlock()
 		}
-		c.SetRawSFR(mcs51.SFR_SCON, val)
 	})
 
 	cpu.SetSFRHooks(mcs51.SFR_SBUF, nil, func(c *mcs51.CPU, addr, val byte) {
@@ -53,18 +63,19 @@ func (u *UARTConsole) AttachCPU(cpu *mcs51.CPU) {
 		if u.Out != nil {
 			_, _ = u.Out.Write([]byte{val})
 		}
-		if cycles, ok := txFrameCycles(c); ok {
+		if cycles, ok := serial0FrameCycles(c, t2conTCLK); ok {
 			c.StartSerial0TX(cycles)
 		} else {
 			c.StartSerial0TX(0)
-			c.SetRawSFR(mcs51.SFR_SCON, c.RawSFR(mcs51.SFR_SCON)|0x02)
+			c.SetRawSFR(mcs51.SFR_SCON, c.RawSFR(mcs51.SFR_SCON)|sconTI)
 		}
 	})
 }
 
-// txFrameCycles computes the Serial Port 0 TX frame duration in 4-clock DW8051 instruction cycles
-// from the current SCON, PCON, T2CON/RCAP2, TMOD/TCON/TH1, and CKCON configuration.
-func txFrameCycles(c *mcs51.CPU) (uint64, bool) {
+// serial0FrameCycles computes the Serial Port 0 frame duration in 4-clock DW8051 instruction cycles
+// from the current SCON, PCON, T2CON/RCAP2, TMOD/TCON/TH1, and CKCON configuration, selecting Timer 2
+// vs. Timer 1 using t2ClkMask (t2conTCLK for TX, t2conRCLK for RX).
+func serial0FrameCycles(c *mcs51.CPU, t2ClkMask byte) (uint64, bool) {
 	scon := c.RawSFR(mcs51.SFR_SCON)
 	mode := scon >> 6
 	switch mode {
@@ -93,7 +104,7 @@ func txFrameCycles(c *mcs51.CPU) (uint64, bool) {
 	}
 
 	t2con := c.RawSFR(mcs51.SFR_T2CON)
-	if t2con&0x10 != 0 { // TCLK = 1: Timer 2 baud generator (clk/2 / 16 = 8 cycles/overflow).
+	if t2con&t2ClkMask != 0 { // Timer 2 baud generator (clk/2 / 16 = 8 cycles/overflow).
 		if t2con&0x02 != 0 { // C/T2 = 1: external counter pin t2
 			return 0, false
 		}
@@ -141,23 +152,23 @@ func (u *UARTConsole) Send(data []byte) {
 	u.mu.Unlock()
 }
 
-// PumpRX delivers at most one queued RX byte into SBUF and sets RI once RI == 0 and any cooldown has elapsed.
+// PumpRX delivers at most one queued RX byte into SBUF and sets RI once REN == 1, RI == 0,
+// and any baud-derived inter-byte cooldown has elapsed.
 func (u *UARTConsole) PumpRX(cpu *mcs51.CPU) {
-	if !u.rxActive.Load() || cpu == nil || (cpu.RawSFR(mcs51.SFR_SCON)&0x01) != 0 {
-		return // No active RX/cooldown or previous byte still waiting in SBUF (RI == 1)
+	if !u.rxActive.Load() || cpu == nil || (cpu.RawSFR(mcs51.SFR_SCON)&(sconREN|sconRI)) != sconREN {
+		return // No queued RX, receive disabled (REN == 0), or previous byte still waiting in SBUF (RI == 1)
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.rxCooldown > 0 {
-		u.rxCooldown--
-		u.rxActive.Store(u.rxCooldown > 0 || len(u.rxBuf) > 0)
+	if cpu.Cycles < u.rxReadyCycle {
 		return
 	}
+	u.rxReadyCycle = 0
 	if len(u.rxBuf) > 0 {
 		b := u.rxBuf[0]
 		u.rxBuf = u.rxBuf[1:]
 		cpu.SetRawSFR(mcs51.SFR_SBUF, b)
-		cpu.SetRawSFR(mcs51.SFR_SCON, cpu.RawSFR(mcs51.SFR_SCON)|0x01)
+		cpu.SetRawSFR(mcs51.SFR_SCON, cpu.RawSFR(mcs51.SFR_SCON)|sconRI)
 	}
 	u.rxActive.Store(len(u.rxBuf) > 0)
 }
@@ -173,7 +184,7 @@ func (u *UARTConsole) Pending() bool {
 func (u *UARTConsole) Reset(cpu *mcs51.CPU) {
 	u.mu.Lock()
 	u.rxBuf = u.rxBuf[:0]
-	u.rxCooldown = 0
+	u.rxReadyCycle = 0
 	u.rxActive.Store(false)
 	u.mu.Unlock()
 	if cpu != nil {
@@ -190,7 +201,7 @@ func (u *UARTConsole) WriteStateHash(h hash.Hash) {
 	binary.LittleEndian.PutUint64(buf[:], uint64(len(u.rxBuf)))
 	_, _ = h.Write(buf[:])
 	_, _ = h.Write(u.rxBuf)
-	binary.LittleEndian.PutUint64(buf[:], uint64(u.rxCooldown))
+	binary.LittleEndian.PutUint64(buf[:], u.rxReadyCycle)
 	_, _ = h.Write(buf[:])
 	if u.rxActive.Load() {
 		buf[0] = 1

@@ -458,6 +458,263 @@ func TestUARTConsoleTXTimingModes(t *testing.T) {
 	}
 }
 
+func TestUARTConsoleRXTimingModes(t *testing.T) {
+	cases := []struct {
+		name       string
+		setup      func(*mcs51.CPU)
+		clearSCON  byte
+		wantCycles uint64
+	}{
+		{
+			name: "mode0_sm2_0",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_SCON, 0x10) // Mode 0, REN=1
+			},
+			clearSCON:  0x10,
+			wantCycles: 24,
+		},
+		{
+			name: "mode0_sm2_1",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_SCON, 0x30) // Mode 0, SM2=1, REN=1
+			},
+			clearSCON:  0x30,
+			wantCycles: 8,
+		},
+		{
+			name: "mode1_t2_rclk_only_rcap_ffff",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_T2CON, 0x24) // RCLK=1, TCLK=0, TR2=1
+				c.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
+				c.WriteDirect(mcs51.SFR_RCAP2L, 0xFF)
+				// Configure Timer 1 differently to confirm RX follows RCLK, not TCLK.
+				c.WriteDirect(mcs51.SFR_TMOD, 0x20)
+				c.WriteDirect(mcs51.SFR_TH1, 0xFF)
+				c.WriteDirect(mcs51.SFR_CKCON, 0x01)
+				c.WriteDirect(mcs51.SFR_PCON, 0x30)
+				c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			},
+			clearSCON:  0x50,
+			wantCycles: 80, // 10 * 8 * 1
+		},
+		{
+			name: "mode1_t2_rtlplayground_115200",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_T2CON, 0x24)
+				c.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
+				c.WriteDirect(mcs51.SFR_RCAP2L, 0xDF)
+				c.WriteDirect(mcs51.SFR_PCON, 0xB0)  // SMOD0=1 (ignored by T2)
+				c.WriteDirect(mcs51.SFR_CKCON, 0x21) // T2M=1 (ignored by T2)
+				c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			},
+			clearSCON:  0x50,
+			wantCycles: 2640, // 10 * 8 * 33
+		},
+		{
+			name: "mode1_t2_vendor_57600",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_T2CON, 0x34)
+				c.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
+				c.WriteDirect(mcs51.SFR_RCAP2L, 0xBD)
+				c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			},
+			clearSCON:  0x50,
+			wantCycles: 5360, // 10 * 8 * 67
+		},
+		{
+			name: "mode1_t2_tclk_only_uses_t1_for_rx",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_T2CON, 0x14) // TCLK=1, RCLK=0, TR2=1
+				c.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
+				c.WriteDirect(mcs51.SFR_RCAP2L, 0xFF)
+				c.WriteDirect(mcs51.SFR_TMOD, 0x20)
+				c.WriteDirect(mcs51.SFR_TH1, 0xFF)
+				c.WriteDirect(mcs51.SFR_TCON, 0x40)
+				c.WriteDirect(mcs51.SFR_CKCON, 0x11) // T1M=1
+				c.WriteDirect(mcs51.SFR_PCON, 0xB0)  // SMOD0=1
+				c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			},
+			clearSCON:  0x50,
+			wantCycles: 160, // 10 * 16 * 1 * 1 (Timer 1 clocks RX while TCLK clocks TX at 80)
+		},
+		{
+			name: "mode1_t1_smod0_0_t1m_0",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_TMOD, 0x20)
+				c.WriteDirect(mcs51.SFR_TH1, 0xFF)
+				c.WriteDirect(mcs51.SFR_CKCON, 0x01)
+				c.WriteDirect(mcs51.SFR_PCON, 0x30)
+				c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			},
+			clearSCON:  0x50,
+			wantCycles: 960,
+		},
+		{
+			name: "mode1_t1_smod0_1_t1m_0",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_TMOD, 0x20)
+				c.WriteDirect(mcs51.SFR_TH1, 0xFF)
+				c.WriteDirect(mcs51.SFR_CKCON, 0x01)
+				c.WriteDirect(mcs51.SFR_PCON, 0xB0)
+				c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			},
+			clearSCON:  0x50,
+			wantCycles: 480,
+		},
+		{
+			name: "mode1_t1_smod0_0_t1m_1",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_TMOD, 0x20)
+				c.WriteDirect(mcs51.SFR_TH1, 0xFF)
+				c.WriteDirect(mcs51.SFR_CKCON, 0x11)
+				c.WriteDirect(mcs51.SFR_PCON, 0x30)
+				c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			},
+			clearSCON:  0x50,
+			wantCycles: 320,
+		},
+		{
+			name: "mode1_t1_smod0_1_t1m_1",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_TMOD, 0x20)
+				c.WriteDirect(mcs51.SFR_TH1, 0xFF)
+				c.WriteDirect(mcs51.SFR_CKCON, 0x11)
+				c.WriteDirect(mcs51.SFR_PCON, 0xB0)
+				c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			},
+			clearSCON:  0x50,
+			wantCycles: 160,
+		},
+		{
+			name: "mode2_smod0_0",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_PCON, 0x30)
+				c.WriteDirect(mcs51.SFR_SCON, 0x90)
+			},
+			clearSCON:  0x90,
+			wantCycles: 176,
+		},
+		{
+			name: "mode2_smod0_1",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_PCON, 0xB0)
+				c.WriteDirect(mcs51.SFR_SCON, 0x90)
+			},
+			clearSCON:  0x90,
+			wantCycles: 88,
+		},
+		{
+			name: "mode3_t2_rclk_11bit",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_T2CON, 0x24)
+				c.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
+				c.WriteDirect(mcs51.SFR_RCAP2L, 0xFF)
+				c.WriteDirect(mcs51.SFR_SCON, 0xD0)
+			},
+			clearSCON:  0xD0,
+			wantCycles: 88,
+		},
+		{
+			name: "unsupported_t2_external_counter_immediate",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_T2CON, 0x26) // RCLK=1, C/T2=1
+				c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			},
+			clearSCON:  0x50,
+			wantCycles: 0,
+		},
+		{
+			name: "unsupported_t1_mode3_immediate",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_T2CON, 0x00) // RCLK=0
+				c.WriteDirect(mcs51.SFR_TMOD, 0x30)  // Timer 1 Mode 3 (halted)
+				c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			},
+			clearSCON:  0x50,
+			wantCycles: 0,
+		},
+		{
+			name: "mode_change_on_ri_clear_uses_new_mode",
+			setup: func(c *mcs51.CPU) {
+				c.WriteDirect(mcs51.SFR_PCON, 0xB0) // SMOD0=1
+				c.WriteDirect(mcs51.SFR_SCON, 0x10) // Mode 0 (24 cycles)
+			},
+			clearSCON:  0x90, // switch to Mode 2 (88 cycles with SMOD0=1) while clearing RI
+			wantCycles: 88,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cpu := mcs51.NewCPU(func(uint16) byte { return 0 }) // NOPs (1 cycle each)
+			uart := NewUARTConsole(nil)
+			uart.AttachCPU(cpu)
+			tc.setup(cpu)
+
+			uart.Send([]byte("AB"))
+			uart.PumpRX(cpu)
+			if cpu.RawSFR(mcs51.SFR_SBUF) != 'A' || cpu.RawSFR(mcs51.SFR_SCON)&sconRI == 0 {
+				t.Fatalf("first RX byte not latched: SBUF=0x%02X SCON=0x%02X", cpu.RawSFR(mcs51.SFR_SBUF), cpu.RawSFR(mcs51.SFR_SCON))
+			}
+
+			// Clear RI (1 -> 0) to arm baud-derived cooldown.
+			cpu.WriteDirect(mcs51.SFR_SCON, tc.clearSCON)
+			start := cpu.Cycles
+			for cpu.Cycles-start < tc.wantCycles {
+				uart.PumpRX(cpu)
+				if cpu.RawSFR(mcs51.SFR_SCON)&sconRI != 0 {
+					t.Fatalf("second RX byte latched early at +%d cycles, want %d", cpu.Cycles-start, tc.wantCycles)
+				}
+				cpu.Step()
+			}
+			uart.PumpRX(cpu)
+			if cpu.RawSFR(mcs51.SFR_SBUF) != 'B' || cpu.RawSFR(mcs51.SFR_SCON)&sconRI == 0 {
+				t.Fatalf("second RX byte did not latch at +%d cycles: SBUF=0x%02X SCON=0x%02X", cpu.Cycles-start, cpu.RawSFR(mcs51.SFR_SBUF), cpu.RawSFR(mcs51.SFR_SCON))
+			}
+		})
+	}
+
+	// Verify TX uses TCLK while RX uses RCLK simultaneously on the same CPU.
+	t.Run("split_tclk_tx_and_rclk_rx", func(t *testing.T) {
+		cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+		uart := NewUARTConsole(nil)
+		uart.AttachCPU(cpu)
+		cpu.WriteDirect(mcs51.SFR_T2CON, 0x14) // TCLK=1, RCLK=0, TR2=1
+		cpu.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
+		cpu.WriteDirect(mcs51.SFR_RCAP2L, 0xFF) // TX = 80 cycles
+		cpu.WriteDirect(mcs51.SFR_TMOD, 0x20)
+		cpu.WriteDirect(mcs51.SFR_TH1, 0xFF)
+		cpu.WriteDirect(mcs51.SFR_TCON, 0x40)
+		cpu.WriteDirect(mcs51.SFR_CKCON, 0x11) // T1M=1
+		cpu.WriteDirect(mcs51.SFR_PCON, 0xB0)  // SMOD0=1 -> RX = 160 cycles
+		cpu.WriteDirect(mcs51.SFR_SCON, 0x50)
+
+		uart.Send([]byte("AB"))
+		uart.PumpRX(cpu)
+		cpu.WriteDirect(mcs51.SFR_SCON, 0x50) // clears RI -> RX cooldown 160 cycles
+		cpu.WriteDirect(mcs51.SFR_SBUF, 'T')  // TX countdown 80 cycles
+
+		for range 80 {
+			uart.PumpRX(cpu)
+			cpu.Step()
+		}
+		if cpu.RawSFR(mcs51.SFR_SCON)&sconTI == 0 {
+			t.Fatal("TX TI did not assert after 80 cycles (TCLK)")
+		}
+		if cpu.RawSFR(mcs51.SFR_SCON)&sconRI != 0 {
+			t.Fatal("RX RI asserted early after 80 cycles; expected 160 (RCLK)")
+		}
+		for range 80 {
+			uart.PumpRX(cpu)
+			cpu.Step()
+		}
+		uart.PumpRX(cpu)
+		if cpu.RawSFR(mcs51.SFR_SCON)&sconRI == 0 || cpu.RawSFR(mcs51.SFR_SBUF) != 'B' {
+			t.Fatalf("RX byte 'B' did not latch after 160 cycles: SBUF=0x%02X SCON=0x%02X", cpu.RawSFR(mcs51.SFR_SBUF), cpu.RawSFR(mcs51.SFR_SCON))
+		}
+	})
+}
+
 func TestUARTConsoleRXCooldownAndReset(t *testing.T) {
 	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
 	uart := NewUARTConsole(nil)
@@ -467,36 +724,92 @@ func TestUARTConsoleRXCooldownAndReset(t *testing.T) {
 		t.Fatalf("initial SCON = 0x%02X, want 0x00", cpu.RawSFR(mcs51.SFR_SCON))
 	}
 
+	// Bytes queued while REN (SCON.4) == 0 stay buffered without setting RI or overwriting SBUF.
 	uart.Send([]byte("AB"))
 	if !uart.Pending() {
 		t.Fatal("Pending = false after Send")
 	}
 	uart.PumpRX(cpu)
-	if cpu.RawSFR(mcs51.SFR_SBUF) != 'A' || cpu.RawSFR(mcs51.SFR_SCON)&0x01 == 0 {
-		t.Fatalf("first RX byte not latched: SBUF=0x%02X SCON=0x%02X", cpu.RawSFR(mcs51.SFR_SBUF), cpu.RawSFR(mcs51.SFR_SCON))
+	if cpu.RawSFR(mcs51.SFR_SCON)&sconRI != 0 || cpu.RawSFR(mcs51.SFR_SBUF) != 0 || !uart.Pending() {
+		t.Fatalf("RX delivered with SCON=0x00 (REN=0): SBUF=0x%02X SCON=0x%02X pending=%v",
+			cpu.RawSFR(mcs51.SFR_SBUF), cpu.RawSFR(mcs51.SFR_SCON), uart.Pending())
+	}
+	cpu.WriteDirect(mcs51.SFR_SCON, 0x40) // Mode 1, REN=0
+	uart.PumpRX(cpu)
+	if cpu.RawSFR(mcs51.SFR_SCON)&sconRI != 0 || cpu.RawSFR(mcs51.SFR_SBUF) != 0 || !uart.Pending() {
+		t.Fatalf("RX delivered with SCON=0x40 (REN=0): SBUF=0x%02X SCON=0x%02X pending=%v",
+			cpu.RawSFR(mcs51.SFR_SBUF), cpu.RawSFR(mcs51.SFR_SCON), uart.Pending())
 	}
 
-	// Clearing RI arms the 2000-step cooldown before 'B' can latch.
-	cpu.WriteDirect(mcs51.SFR_SCON, cpu.RawSFR(mcs51.SFR_SCON)&^0x01)
-	for range uartRXCooldownSteps {
+	// Enabling REN delivers the preserved first byte 'A'.
+	cpu.WriteDirect(mcs51.SFR_T2CON, 0x34)
+	cpu.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
+	cpu.WriteDirect(mcs51.SFR_RCAP2L, 0xFF) // 80 cycles/frame
+	cpu.WriteDirect(mcs51.SFR_SCON, 0x50)   // Mode 1, REN=1
+	uart.PumpRX(cpu)
+	if cpu.RawSFR(mcs51.SFR_SBUF) != 'A' || cpu.RawSFR(mcs51.SFR_SCON)&sconRI == 0 {
+		t.Fatalf("first RX byte not latched after REN=1: SBUF=0x%02X SCON=0x%02X", cpu.RawSFR(mcs51.SFR_SBUF), cpu.RawSFR(mcs51.SFR_SCON))
+	}
+
+	// Clearing RI arms the 80-cycle baud cooldown before 'B' can latch.
+	cpu.WriteDirect(mcs51.SFR_SCON, 0x50)
+	for range 80 {
 		uart.PumpRX(cpu)
-		if cpu.RawSFR(mcs51.SFR_SCON)&0x01 != 0 {
-			t.Fatal("next RX byte latched before rxCooldown elapsed")
+		if cpu.RawSFR(mcs51.SFR_SCON)&sconRI != 0 {
+			t.Fatalf("next RX byte latched before cooldown elapsed at cycle %d", cpu.Cycles)
 		}
+		cpu.Step()
 	}
 	uart.PumpRX(cpu)
-	if cpu.RawSFR(mcs51.SFR_SBUF) != 'B' || cpu.RawSFR(mcs51.SFR_SCON)&0x01 == 0 {
+	if cpu.RawSFR(mcs51.SFR_SBUF) != 'B' || cpu.RawSFR(mcs51.SFR_SCON)&sconRI == 0 {
 		t.Fatalf("second RX byte did not latch after cooldown: SBUF=0x%02X SCON=0x%02X", cpu.RawSFR(mcs51.SFR_SBUF), cpu.RawSFR(mcs51.SFR_SCON))
 	}
 	if uart.Pending() {
 		t.Fatal("Pending = true after draining queue")
 	}
 
+	// Cooldown is invariant to instruction cycle length (Idle, 1-cycle NOP, 3-cycle SJMP $).
+	for _, mode := range []struct {
+		name string
+		code []byte
+		pcon byte
+	}{
+		{name: "nop_1cyc", code: []byte{0x00}, pcon: 0x30},
+		{name: "idle_1cyc", code: []byte{0x00}, pcon: 0x31},
+		{name: "sjmp_3cyc", code: []byte{0x80, 0xFE}, pcon: 0x30},
+	} {
+		t.Run("pacing_invariant/"+mode.name, func(t *testing.T) {
+			c := mcs51.NewCPU(func(pc uint16) byte { return mode.code[int(pc)%len(mode.code)] })
+			u := NewUARTConsole(nil)
+			u.AttachCPU(c)
+			c.WriteDirect(mcs51.SFR_T2CON, 0x34)
+			c.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
+			c.WriteDirect(mcs51.SFR_RCAP2L, 0xFF) // 80 cycles
+			c.WriteDirect(mcs51.SFR_PCON, mode.pcon)
+			c.WriteDirect(mcs51.SFR_SCON, 0x50)
+			u.Send([]byte("12"))
+			u.PumpRX(c)
+			c.WriteDirect(mcs51.SFR_SCON, 0x50) // clears RI at cycle 0
+			var latchedAt uint64
+			for range 120 {
+				u.PumpRX(c)
+				if c.RawSFR(mcs51.SFR_SCON)&sconRI != 0 {
+					latchedAt = c.Cycles
+					break
+				}
+				c.Step()
+			}
+			if latchedAt < 80 || latchedAt >= 83 {
+				t.Fatalf("%s latched at cycle %d, want in [80, 82]", mode.name, latchedAt)
+			}
+		})
+	}
+
 	// Reset clears pending RX data, active cooldown, active TX countdown, and restores SCON = 0x00.
-	cpu.WriteDirect(mcs51.SFR_SCON, 0x50) // clears RI (arms cooldown) and sets Mode 1 + REN
 	cpu.WriteDirect(mcs51.SFR_T2CON, 0x34)
 	cpu.WriteDirect(mcs51.SFR_RCAP2H, 0xFF)
-	cpu.WriteDirect(mcs51.SFR_RCAP2L, 0xFF)
+	cpu.WriteDirect(mcs51.SFR_RCAP2L, 0xBD) // 5360 cycles
+	cpu.WriteDirect(mcs51.SFR_SCON, 0x50)   // clears RI (arms long cooldown) and sets Mode 1 + REN
 	cpu.WriteDirect(mcs51.SFR_SBUF, 'X')
 	uart.Send([]byte("stale"))
 	cpu.Reset()
@@ -510,12 +823,17 @@ func TestUARTConsoleRXCooldownAndReset(t *testing.T) {
 	for range 100 {
 		cpu.Step()
 	}
-	if cpu.RawSFR(mcs51.SFR_SCON)&0x02 != 0 {
+	if cpu.RawSFR(mcs51.SFR_SCON)&sconTI != 0 {
 		t.Fatalf("in-flight TX survived Reset: SCON=0x%02X", cpu.RawSFR(mcs51.SFR_SCON))
 	}
 	uart.Send([]byte{'Z'})
 	uart.PumpRX(cpu)
-	if cpu.RawSFR(mcs51.SFR_SBUF) != 'Z' || cpu.RawSFR(mcs51.SFR_SCON)&0x01 == 0 {
+	if cpu.RawSFR(mcs51.SFR_SCON)&sconRI != 0 || !uart.Pending() {
+		t.Fatalf("RX delivered while SCON=0x00 after Reset: SCON=0x%02X pending=%v", cpu.RawSFR(mcs51.SFR_SCON), uart.Pending())
+	}
+	cpu.WriteDirect(mcs51.SFR_SCON, 0x50) // enable REN
+	uart.PumpRX(cpu)
+	if cpu.RawSFR(mcs51.SFR_SBUF) != 'Z' || cpu.RawSFR(mcs51.SFR_SCON)&sconRI == 0 {
 		t.Fatalf("cooldown survived Reset: SBUF=0x%02X SCON=0x%02X", cpu.RawSFR(mcs51.SFR_SBUF), cpu.RawSFR(mcs51.SFR_SCON))
 	}
 }

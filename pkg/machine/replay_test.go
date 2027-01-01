@@ -232,7 +232,7 @@ func TestStateDigestCoversHiddenStateAndNormalizesPSWParity(t *testing.T) {
 		{"CPU.serial0TXRemaining", func(m *Machine) { m.CPU.StartSerial0TX(55) }},
 		{"Flash.StatusReg", func(m *Machine) { m.Flash.StatusReg = 0x02 }},
 		{"UART.rxBuf", func(m *Machine) { m.UART.Send([]byte{'z'}) }},
-		{"UART.rxCooldown", func(m *Machine) {
+		{"UART.rxReadyCycle", func(m *Machine) {
 			m.CPU.SetRawSFR(mcs51.SFR_SCON, 0x01)
 			m.CPU.WriteDirect(mcs51.SFR_SCON, 0x00)
 		}},
