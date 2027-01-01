@@ -58,7 +58,6 @@ func New(cfg fabric.Config, cb fabric.Callbacks) *Fabric {
 	nic.Core().SetTracer(cfg.Tracer)
 	sw := NewSwitch(asic)
 	if cfg.SwitchMAC != ([6]byte{}) {
-		sw.baseMAC = cfg.SwitchMAC
 		sw.MAC = cfg.SwitchMAC
 	}
 
@@ -72,7 +71,7 @@ func New(cfg fabric.Config, cb fabric.Callbacks) *Fabric {
 	asic.OnSoftReset = cb.OnSoftReset
 	asic.OnCPUHalt = cb.OnCPUHalt
 	nic.OnTXFrame = cb.OnCPUTX
-	nic.SwitchMAC = func() [6]byte { return sw.MAC }
+	nic.SwitchMAC = sw.SwitchMAC
 
 	return &Fabric{
 		ASIC:   asic,
@@ -195,12 +194,12 @@ func (f *Fabric) CPURXTagged(reason uint8) bool {
 
 // SwitchMAC returns the switch's own MAC address.
 func (f *Fabric) SwitchMAC() [6]byte {
-	return f.Switch.MAC
+	return f.Switch.SwitchMAC()
 }
 
 // SetSwitchMAC updates the switch's own MAC address.
 func (f *Fabric) SetSwitchMAC(mac [6]byte) {
-	f.Switch.MAC = mac
+	f.Switch.SetSwitchMAC(mac)
 }
 
 // CountTX records an egress frame in port MIB counters.
@@ -269,6 +268,13 @@ func (f *Fabric) WriteStateHash(h hash.Hash) {
 	f.NIC.Core().WriteStateHash(h)
 
 	_, _ = h.Write(f.Switch.MAC[:])
+	_, _ = h.Write(f.Switch.runtimeMAC[:])
+	if f.Switch.hasRuntimeMAC {
+		buf[0] = 1
+	} else {
+		buf[0] = 0
+	}
+	_, _ = h.Write(buf[:1])
 	f.Switch.ageClock.WriteStateHash(h)
 	f.Switch.rldp.WriteStateHash(h)
 }

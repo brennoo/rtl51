@@ -64,11 +64,12 @@ const (
 // Switch is the RTL837x forwarding engine; all forwarding state lives in the ASIC's registers and tables.
 // It reads Regs directly (ReadReg hooks take the NIC lock) and must run serialised with the CPU.
 type Switch struct {
-	MAC      [6]byte // switch MAC: RLDP probe SA and source-learn exclusion
-	baseMAC  [6]byte // configured MAC restored on Reset
-	asic     *ASIC
-	ageClock fabric.AgeClock  // AgeTick calls since the last aging pass
-	rldp     fabric.RLDPState // 1 Hz RLDP check timer and looped-port accumulator
+	MAC           [6]byte // configured switch MAC (preserved across Reset)
+	runtimeMAC    [6]byte // volatile runtime MAC override set via SetSwitchMAC (cleared on Reset)
+	hasRuntimeMAC bool
+	asic          *ASIC
+	ageClock      fabric.AgeClock  // AgeTick calls since the last aging pass
+	rldp          fabric.RLDPState // 1 Hz RLDP check timer and looped-port accumulator
 }
 
 // NewSwitch creates a forwarding engine over asic's tables and registers.
@@ -76,9 +77,25 @@ func NewSwitch(asic *ASIC) *Switch {
 	return &Switch{asic: asic}
 }
 
-// Reset clears volatile forwarding-engine timer and RLDP loop-detection state and restores MAC to baseMAC.
+// SwitchMAC returns the active switch MAC: the volatile runtime override set via SetSwitchMAC
+// when present, falling back to the configured MAC field.
+func (s *Switch) SwitchMAC() [6]byte {
+	if s.hasRuntimeMAC {
+		return s.runtimeMAC
+	}
+	return s.MAC
+}
+
+// SetSwitchMAC sets a volatile runtime switch MAC override that is cleared on Reset.
+func (s *Switch) SetSwitchMAC(mac [6]byte) {
+	s.runtimeMAC = mac
+	s.hasRuntimeMAC = true
+}
+
+// Reset clears volatile forwarding-engine timer, RLDP loop-detection state, and runtime MAC override.
 func (s *Switch) Reset() {
-	s.MAC = s.baseMAC
+	s.runtimeMAC = [6]byte{}
+	s.hasRuntimeMAC = false
 	s.ageClock.Reset()
 	s.rldp.Reset()
 }
@@ -486,7 +503,7 @@ func (s *Switch) classify(p uint8, f *fabric.Frame, filter bool) (uint16, bool) 
 // limit or full SRAM+CAM prevents learning, RegL2PortLimitAct[1:0] selects forward (0), drop (1), or trap (2).
 func (s *Switch) learn(p uint8, f *fabric.Frame, vid uint16) (allow, trap bool) {
 	sa := [6]byte(f.Src())
-	if !fabric.IsLearnableSourceMAC(sa, s.MAC) {
+	if !fabric.IsLearnableSourceMAC(sa, s.SwitchMAC()) {
 		return true, false
 	}
 	a := s.asic
@@ -609,7 +626,7 @@ func (s *Switch) rldpMagic() [8]byte {
 func (s *Switch) RLDPTick() []soc.Egress {
 	magic := s.rldpMagic()
 	txMask := s.activePorts() & uint16(s.reg(RegLinksSts)) & uint16(s.reg(RegRLDPTXPortMask))
-	looped, out, update := s.rldp.Tick(s.reg(RegRLDPCtrl)&1 != 0, s.reg(RegRLDPTimeCtrl)&0xFFFF, txMask, s.MAC, magic[:], CPUPort, CPUPort)
+	looped, out, update := s.rldp.Tick(s.reg(RegRLDPCtrl)&1 != 0, s.reg(RegRLDPTimeCtrl)&0xFFFF, txMask, s.SwitchMAC(), magic[:], CPUPort, CPUPort)
 	if update {
 		s.asic.Regs[RegRLDPLoopedState] = uint32(looped)
 	}
@@ -620,7 +637,7 @@ func (s *Switch) RLDPTick() []soc.Egress {
 // ports looped.
 func (s *Switch) rldpReceive(p uint8, f *fabric.Frame) bool {
 	magic := s.rldpMagic()
-	looped, consumed := s.rldp.Receive(s.reg(RegRLDPCtrl)&1 != 0, p, f, s.MAC, magic[:], frontPorts)
+	looped, consumed := s.rldp.Receive(s.reg(RegRLDPCtrl)&1 != 0, p, f, s.SwitchMAC(), magic[:], frontPorts)
 	if consumed {
 		s.asic.Regs[RegRLDPLoopedState] |= uint32(looped)
 	}

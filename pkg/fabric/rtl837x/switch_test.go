@@ -302,6 +302,26 @@ func TestSwitchNeverLearnsOwnMAC(t *testing.T) {
 	}
 }
 
+func TestStandaloneSwitchResetPreservesMACAndClearsRuntimeOverride(t *testing.T) {
+	sw, _ := newVendorSwitch(t, chip8373)
+	sw.MAC = macSw
+
+	sw.Reset()
+	if sw.MAC != macSw || sw.SwitchMAC() != macSw {
+		t.Fatalf("standalone Reset altered configured MAC: field=%x active=%x want=%x", sw.MAC, sw.SwitchMAC(), macSw)
+	}
+
+	sw.SetSwitchMAC(macD)
+	if sw.SwitchMAC() != macD || sw.MAC != macSw {
+		t.Fatalf("SetSwitchMAC unexpected state: field=%x active=%x want field=%x active=%x", sw.MAC, sw.SwitchMAC(), macSw, macD)
+	}
+
+	sw.Reset()
+	if sw.SwitchMAC() != macSw || sw.MAC != macSw {
+		t.Fatalf("Reset did not clear runtime MAC override: field=%x active=%x want=%x", sw.MAC, sw.SwitchMAC(), macSw)
+	}
+}
+
 func TestSwitchFloodTypeMasks(t *testing.T) {
 	regs := []uint16{RegL2UnknUCFloodMsk, RegL2UnknMCFloodMsk, RegIPv4UnknMCFloodMsk, RegIPv6UnknMCFloodMsk, RegL2BCFloodMsk}
 	cases := []struct {

@@ -379,7 +379,7 @@ func runRTL837xForwardingInvariants(t *testing.T, chipSel byte, ops []byte) {
 				continue
 			}
 			mac := [6]byte{byte(rec[1] >> 8), byte(rec[1]), byte(rec[0] >> 24), byte(rec[0] >> 16), byte(rec[0] >> 8), byte(rec[0])}
-			if mac == sw.MAC {
+			if mac == sw.SwitchMAC() {
 				t.Fatalf("switch MAC %x dynamically learned at slot %d", mac, i)
 			}
 		}
@@ -436,15 +436,8 @@ func runRTL837xForwardingInvariants(t *testing.T, chipSel byte, ops []byte) {
 				if m == 0 || (srcPort < CPUPort && m>>srcPort&1 != 0) {
 					continue
 				}
-				overlap := false
-				for h := range trkGroups {
-					if h != g && groups[h].Members&m != 0 {
-						overlap = true
-						break
-					}
-				}
-				if !overlap && bits.OnesCount16(seen&m) > 1 {
-					t.Fatalf("disjoint trunk group %d (%#x) emitted multiple members in %#x", g, m, seen)
+				if bits.OnesCount16(seen&m) > 1 {
+					t.Fatalf("trunk group %d (%#x) emitted multiple members in %#x", g, m, seen)
 				}
 			}
 		}
@@ -685,8 +678,8 @@ func runRTL837xForwardingInvariants(t *testing.T, chipSel byte, ops []byte) {
 			if wantSts := a.ReadReg(RegLinksSts) & uint32(frontPorts); a.ReadReg(RegIntrLinkSts) != wantSts {
 				t.Fatalf("post-reset RegIntrLinkSts = %#x, want %#x", a.ReadReg(RegIntrLinkSts), wantSts)
 			}
-			if sw.MAC != swMAC {
-				t.Fatalf("post-reset Switch.MAC = %x, want %x", sw.MAC, swMAC)
+			if sw.SwitchMAC() != swMAC {
+				t.Fatalf("post-reset SwitchMAC() = %x, want %x", sw.SwitchMAC(), swMAC)
 			}
 		}
 
