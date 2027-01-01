@@ -122,7 +122,11 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 		if len(ops) > 1024 {
 			return
 		}
-		fab := newFuzzFabric(t, chipSel, [6]byte{}, nil)
+		tracker := soc.NewUnsupportedTracker(nil)
+		fab := New(fabric.Config{ChipID: chip8373, Unsupported: tracker}, fabric.Callbacks{})
+		if chipSel&1 != 0 {
+			fab = New(fabric.Config{ChipID: chip8372, Unsupported: tracker}, fabric.Callbacks{})
+		}
 		a := fab.ASIC
 		cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
 		a.AttachSFRs(cpu)
@@ -135,6 +139,8 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 			RegRLDPTXPortMask, RegVLANPortEgrTag,
 			RegIntrLinkSts, RegIntrLinkMask, RegIntrGlbCtrl, RegIntrMiscCtrl,
 			RegClkCtrl, RegReset,
+			RegModelNameInfo, RegChipUUID, RegChipLotNo, RegL2LearnCnt,
+			RegL2PortLearnCnt + 4*3, RegLinksSts, RegRLDPLoopedState, RegBondInfo,
 		}
 		for i := 0; i+6 <= len(ops); i += 6 {
 			isWrite := ops[i]&1 != 0
@@ -145,10 +151,20 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 				reg = regs[int(ops[i+1])%len(regs)]
 			}
 			val := binary.LittleEndian.Uint32(ops[i+2 : i+6])
+			ro := isRegReadOnly(reg)
+			unmodeled := !isRegModeled(reg)
+			beforeRaw := a.Regs[reg]
+			beforeHits := tracker.TotalHits()
 			if isWrite {
 				a.WriteReg(reg, val)
+				if ro && a.Regs[reg] != beforeRaw {
+					t.Fatalf("RO reg 0x%04X mutated from 0x%X to 0x%X", reg, beforeRaw, a.Regs[reg])
+				}
 			} else {
 				_ = a.ReadReg(reg)
+			}
+			if unmodeled && tracker.TotalHits() <= beforeHits {
+				t.Fatalf("unmodeled reg 0x%04X (write=%v) not reported", reg, isWrite)
 			}
 			if ops[i]&4 != 0 {
 				cpu.SetRawSFR(mcs51.SFR_TCON, ops[i+2]&0x01)

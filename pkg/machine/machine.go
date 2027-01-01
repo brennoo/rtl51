@@ -234,7 +234,7 @@ func (m *Machine) strictUnsupportedHit() bool {
 	if !m.strictUnsupported {
 		return false
 	}
-	_, hit := m.unsupported.First()
+	_, hit := m.unsupported.FirstEnabling()
 	return hit
 }
 

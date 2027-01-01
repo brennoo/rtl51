@@ -84,7 +84,7 @@ func (s *Switch) Reset() {
 
 func (s *Switch) reg(r uint16) uint32 { return s.asic.Regs[r] }
 
-func (s *Switch) ports() uint16 { return ChipPortMask(s.asic.Regs[RegModelNameInfo]) }
+func (s *Switch) ports() uint16 { return ChipPortMask(s.asic.chipID) }
 
 func (s *Switch) activePorts() uint16 { return s.ports() & s.asic.AdminEnabledMask() }
 

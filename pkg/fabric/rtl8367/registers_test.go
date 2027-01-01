@@ -449,24 +449,36 @@ func TestUnsupportedReporting(t *testing.T) {
 	a.SetPortAttached(0, true)
 	a.SetPortAttached(1, true)
 
-	// Negative checks: disabled/power-on defaults (0/0x0013 for mirror, 0 for QoS/storm, 0xFFFF for rate limits) must stay silent.
+	// Negative checks: disabled/power-on defaults (0/0x0013 for mirror, 0/0x7FCB for SWC0,
+	// 0 for QoS/storm, 0xFFFF/1 for rate limits) and passive reads must not trip EnablingLen.
+	_ = a.ReadReg16(0x0302)
+	_ = a.ReadReg16(0x1234)
 	a.WriteReg16(0x09DA, 0x0000)
-	a.WriteReg16(0x09DA, 0x0013)
+	a.WriteReg16(0x09DA, MirrorCtrl2SDefault)
+	a.WriteReg16(0x1200, 0x0000)
+	a.WriteReg16(0x1200, SWC0SDefault)
 	a.WriteReg16(0x0302, 0x0000)
 	a.WriteReg16(0x0901, 0x0000)
 	a.WriteReg16(0x1411, 0x0000)
 	a.WriteReg16(0x002F, 0xFFFF)
+	a.WriteReg16(0x0030, 0x0001)
 	a.WriteReg16(0x038E, 0xFFFF)
-	if tracker.Len() != 0 {
-		t.Fatalf("unexpected unsupported events for default-disabled writes: %+v", tracker.Snapshot())
+	a.WriteReg16(0x038F, 0x0001)
+	a.WriteReg16(0x1234, 0x0000)
+	if tracker.EnablingLen() != 0 {
+		t.Fatalf("unexpected enabling events for reads/default-disabled writes: %+v", tracker.Snapshot())
+	}
+	if tracker.TotalHits() != 14 {
+		t.Fatalf("TotalHits = %d, want 14 (%+v)", tracker.TotalHits(), tracker.Snapshot())
 	}
 
-	// Positive checks: active QoS, storm, ingress/egress rate limits, and IGMPActionASIC.
+	// Positive checks: active QoS, storm, ingress/egress rate limits, unmodeled reg, and IGMPActionASIC.
 	a.WriteReg16(0x0302, 0x0F0F)
 	a.WriteReg16(0x0900, 0x0044)
 	a.WriteReg16(0x1410, 0x0010)
 	a.WriteReg16(0x000F, 0x0100)
 	a.WriteReg16(0x038C, 0x0100)
+	a.WriteReg16(0x1234, 0xBEEF)
 
 	a.SetIGMPAction(0, fabric.IGMPv2, fabric.IGMPActionASIC)
 	igmp := makeIGMPPacket([6]byte{0x01, 0x00, 0x5E, 0x00, 0x00, 0x16}, [6]byte{0x02, 0, 0, 0, 0, 1},
@@ -475,7 +487,9 @@ func TestUnsupportedReporting(t *testing.T) {
 
 	got := make(map[string]bool)
 	for _, ev := range tracker.Snapshot() {
-		got[ev.Subsystem+":"+ev.Key] = true
+		if ev.Kind == soc.UnsupportedEnabling {
+			got[ev.Subsystem+":"+ev.Key] = true
+		}
 	}
 	for _, want := range []string{
 		"rtl8367-qos:qos-0x0302",
@@ -483,10 +497,84 @@ func TestUnsupportedReporting(t *testing.T) {
 		"rtl8367-storm:storm-0x1410",
 		"rtl8367-ratelimit:rate-0x000F",
 		"rtl8367-ratelimit:rate-0x038C",
+		"rtl8367-reg:reg-0x1234",
 		"rtl8367-igmp:igmp-asic-port-0",
 	} {
 		if !got[want] {
-			t.Fatalf("missing unsupported event %q; snapshot=%+v", want, tracker.Snapshot())
+			t.Fatalf("missing enabling unsupported event %q; snapshot=%+v", want, tracker.Snapshot())
+		}
+	}
+}
+
+func TestRegisterAccessMasksSaturateAndBoundedMaps(t *testing.T) {
+	tracker := soc.NewUnsupportedTracker(nil)
+	fab := New(fabric.Config{ChipID: uint32(ChipIDRTL8370B), Unsupported: tracker}, fabric.Callbacks{})
+	a := fab.ASIC
+
+	roRegs := []uint16{
+		RegTableAccessStatus, RegTableReadData0, RegTableReadData0 + 9,
+		RegMIBCounter0, RegMIBCounter0 + 3,
+		RegChipID, RegChipVer,
+		RegPort0Status, RegPort0Status + 10,
+		RegRLDPLoopPortMask,
+		RegNICRXRDRL, RegNICRXRDRH, RegNICTXASRL, RegNICTXASRH,
+		RegNICCRXCPRL, RegNICCRXCPRH, RegNICCTXCPRL, RegNICCTXCPRH,
+		RegNICSTXCURPKTRL, RegNICSTXCURPKTRH,
+		RegGPIOIn0, RegGPIOIn1, RegGPIOIn2, RegGPIOIn3,
+		RegIndrectAccessStatus, RegIndrectAccessReadData,
+	}
+	for _, reg := range roRegs {
+		beforeRaw := a.Regs[reg]
+		beforeRead := a.ReadReg16(reg)
+		a.WriteReg16(reg, beforeRaw^0xFFFF)
+		if a.Regs[reg] != beforeRaw || a.ReadReg16(reg) != beforeRead {
+			t.Fatalf("RO reg 0x%04X mutated: raw 0x%X->0x%X read 0x%X->0x%X",
+				reg, beforeRaw, a.Regs[reg], beforeRead, a.ReadReg16(reg))
+		}
+	}
+
+	// countL2 saturates at 0 and 0xFFFF.
+	rec := EncodeL2Unicast([6]byte{0x02, 0, 0, 0, 0, 1}, 1, 0, true, 2, false, 6)
+	a.l2PortLearnCnt[2] = 0
+	a.countL2(rec, -1)
+	if a.l2PortLearnCnt[2] != 0 {
+		t.Fatalf("countL2 underflowed: %d", a.l2PortLearnCnt[2])
+	}
+	a.l2PortLearnCnt[2] = ^uint16(0)
+	a.countL2(rec, 1)
+	if a.l2PortLearnCnt[2] != ^uint16(0) {
+		t.Fatalf("countL2 overflowed: 0x%X", a.l2PortLearnCnt[2])
+	}
+
+	// PHY maps are bounded and out-of-range phy reads/writes are rejected.
+	if got := a.readPHYOCP(maxFrontPorts, OCPMIIBMCR); got != 0 {
+		t.Fatalf("out-of-range readPHYOCP returned 0x%04X, want 0", got)
+	}
+	if tracker.EnablingLen() != 0 {
+		t.Fatalf("out-of-range readPHYOCP tripped EnablingLen: %+v", tracker.Snapshot())
+	}
+	a.writePHYOCP(maxFrontPorts, OCPMIIBMCR, 0x1234)
+	for i := range maxPHYOCPEntries + 10 {
+		a.setPHYOCP(uint32(i), uint16(i))
+	}
+	for i := range maxPHYRTCTSRAMEntries + 10 {
+		a.setPHYRTCTSRAM(uint32(i), uint16(i))
+	}
+	if len(a.PHYOCP) > maxPHYOCPEntries || len(a.PHYRTCTSRAM) > maxPHYRTCTSRAMEntries {
+		t.Fatalf("map caps exceeded: ocp=%d rtct=%d", len(a.PHYOCP), len(a.PHYRTCTSRAM))
+	}
+	got := make(map[string]bool)
+	for _, ev := range tracker.Snapshot() {
+		got[string(ev.Kind)+":"+ev.Subsystem+":"+ev.Key] = true
+	}
+	for _, want := range []string{
+		"read:rtl8367-phy:phy-out-of-range",
+		"enabling:rtl8367-phy:phy-out-of-range",
+		"enabling:rtl8367-phy:phy-ocp-cap",
+		"enabling:rtl8367-phy:phy-rtct-cap",
+	} {
+		if !got[want] {
+			t.Fatalf("missing event %q; snapshot=%+v", want, tracker.Snapshot())
 		}
 	}
 }

@@ -215,7 +215,7 @@ func (a *ASIC) syncSDSStatus(sdsID uint32) {
 
 // synthesizePHYSR synthesizes Clause 45 dev 31 reg 0xA434 (PHYSR) from live copper link state.
 func (a *ASIC) synthesizePHYSR(phyID uint32) uint16 {
-	if phyID >= CPUPort || ChipPortMask(a.Regs[RegModelNameInfo])>>phyID&1 == 0 {
+	if phyID >= CPUPort || ChipPortMask(a.chipID)>>phyID&1 == 0 {
 		return 0
 	}
 	port := uint8(phyID)
@@ -243,7 +243,7 @@ func (a *ASIC) synthesizePHYSR(phyID uint32) uint16 {
 // isRTL8372Port3 reports whether port is chip port 3 on an RTL8372/RTL8372N, where the port can
 // host either SDS 0 (SFP+) or an external 10GBASE-T PHY.
 func (a *ASIC) isRTL8372Port3(port uint8) bool {
-	return port == 3 && chip.ModelRTL8372.Matches(a.Regs[RegModelNameInfo])
+	return port == 3 && chip.ModelRTL8372.Matches(a.chipID)
 }
 
 // AdminEnabledMask returns the bitmask of chip ports that are not administratively disabled.
@@ -321,7 +321,7 @@ func (a *ASIC) refreshPortStatus(port uint8) {
 	}
 
 	// Absent chip ports (0..2 on RTL8372) never report link up.
-	if ChipPortMask(a.Regs[RegModelNameInfo])>>port&1 == 0 {
+	if ChipPortMask(a.chipID)>>port&1 == 0 {
 		a.portAdminDisabled &^= 1 << port
 		a.Regs[RegLinksSts] &^= bit | bit<<16
 		a.Regs[spdReg] &^= 0xF << shift

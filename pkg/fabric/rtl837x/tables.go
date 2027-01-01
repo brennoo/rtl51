@@ -118,9 +118,10 @@ func (a *ASIC) countL2(rec [3]uint32, delta int) {
 	if !ok {
 		return
 	}
-	a.Regs[RegL2LearnCnt] += uint32(delta)
+	a.Regs[RegL2LearnCnt] = fabric.SatAdd(a.Regs[RegL2LearnCnt], delta)
 	if p <= CPUPort { // 0x53AC+4*10 would be L2_TBL_FLUSH_CMD
-		a.Regs[RegL2PortLearnCnt+4*uint16(p)] += uint32(delta)
+		reg := RegL2PortLearnCnt + 4*uint16(p)
+		a.Regs[reg] = fabric.SatAdd(a.Regs[reg], delta)
 	}
 }
 

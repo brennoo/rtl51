@@ -198,7 +198,7 @@ func (a *ASIC) countL2(rec [6]uint16, delta int) {
 		return
 	}
 	if p < mibMaxPorts {
-		a.l2PortLearnCnt[p] += uint16(delta)
+		a.l2PortLearnCnt[p] = fabric.SatAdd(a.l2PortLearnCnt[p], delta)
 	}
 }
 

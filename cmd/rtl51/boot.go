@@ -257,7 +257,7 @@ func bootEmulatorWithContext(ctx context.Context, s soc.SoC, opts bootOptions) e
 			s.StepBatch(stepChunk)
 		}
 		if opts.obs.strictUnsupported && opts.unsupported != nil {
-			if first, ok := opts.unsupported.First(); ok {
+			if first, ok := opts.unsupported.FirstEnabling(); ok {
 				return fmt.Errorf("strict-unsupported triggered: %s", soc.FormatUnsupportedEvent(first))
 			}
 		}

@@ -267,3 +267,57 @@ func TestRegBusLiveTracerSource(t *testing.T) {
 		t.Fatalf("live 16-bit tracer missed read: %q", buf16.String())
 	}
 }
+
+type fakeUnsupportedBackend32 struct {
+	regs map[uint16]uint32
+	rep  UnsupportedReporter
+}
+
+func (b *fakeUnsupportedBackend32) ReadReg(reg uint16) uint32       { return b.regs[reg] }
+func (b *fakeUnsupportedBackend32) WriteReg(reg uint16, val uint32) { b.regs[reg] = val }
+func (b *fakeUnsupportedBackend32) Unsupported() UnsupportedReporter { return b.rep }
+
+type fakeUnsupportedBackend16 struct {
+	fakeBackend16
+	rep UnsupportedReporter
+}
+
+func (b *fakeUnsupportedBackend16) Unsupported() UnsupportedReporter { return b.rep }
+
+func TestRegBusUnknownCommandReporting(t *testing.T) {
+	tracker := NewUnsupportedTracker(nil)
+	cpu32 := mcs51.NewCPU(func(uint16) byte { return 0 })
+	AttachRegBus32(cpu32, &fakeUnsupportedBackend32{regs: map[uint16]uint32{}, rep: tracker})
+
+	cpu32.WriteDirect(SFR_EXEC_GO, 0x00)
+	cpu32.WriteDirect(SFR_EXEC_GO, 0x7F)
+	cpu32.WriteDirect(SFR_EXEC_GO, ExecReadSDS)
+	cpu32.WriteDirect(SFR_EXEC_GO, ExecWriteSDS)
+	cpu32.WriteDirect(SFR_EXEC_GO, ExecReadSMI)
+	cpu32.WriteDirect(SFR_EXEC_GO, ExecWriteSMI)
+
+	cpu16 := mcs51.NewCPU(func(uint16) byte { return 0 })
+	AttachSplitRegBus16(cpu16, &fakeUnsupportedBackend16{fakeBackend16: fakeBackend16{regs: map[uint16]uint16{}}, rep: tracker})
+	cpu16.WriteDirect(SFR_EXEC_GO, 0x00)
+	cpu16.WriteDirect(SFR_EXEC_GO, 0x55)
+
+	got := make(map[string]UnsupportedKind)
+	for _, ev := range tracker.Snapshot() {
+		got[ev.Subsystem+":"+ev.Key] = ev.Kind
+	}
+	want := map[string]UnsupportedKind{
+		"regbus:exec-cmd-zero":     UnsupportedBenignWrite,
+		"regbus:unknown-cmd-reg32": UnsupportedEnabling,
+		"regbus:unsupported-sds":   UnsupportedEnabling,
+		"regbus:unsupported-smi":   UnsupportedEnabling,
+		"regbus:unknown-cmd-reg16": UnsupportedEnabling,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for k, wk := range want {
+		if got[k] != wk {
+			t.Fatalf("%s kind = %q, want %q", k, got[k], wk)
+		}
+	}
+}

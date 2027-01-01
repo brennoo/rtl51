@@ -1079,19 +1079,30 @@ func TestUnsupportedReporting(t *testing.T) {
 	a.SetPortAttached(0, true)
 	a.SetPortAttached(1, true)
 
-	// Negative checks: modeled tables, LACP rule 58, BPDU rule 60, and disabled/init-cleared ACL rules must not trigger unsupported.
+	// Negative checks: modeled tables, LACP rule 58, and BPDU rule 60 stay completely silent;
+	// passive reads and benign/init-cleared ACL/reg writes are recorded without tripping EnablingLen.
 	a.WriteReg(RegTblCtrl, (1<<16)|(0x03<<8)|0x01)
 	a.WriteReg(RegACLActCtrl+4*aclRuleLACP, 0x24)
 	a.WriteReg(RegACLActCtrl+4*aclRuleBPDU, 0x24)
+	if tracker.Len() != 0 {
+		t.Fatalf("unexpected unsupported entries after modeled writes: %+v", tracker.Snapshot())
+	}
+	_ = a.ReadReg(RegACLActCtrl + 4*7)
 	a.WriteReg(RegACLActCtrl+4*7, 0)
 	a.WriteReg(RegACLActCtrl+4*7, 0xFF)
-	if tracker.Len() != 0 {
-		t.Fatalf("unexpected unsupported entries after modeled/zero/init writes: %+v", tracker.Snapshot())
+	_ = a.ReadReg(0x4321)
+	a.WriteReg(0x4321, 0)
+	if tracker.EnablingLen() != 0 {
+		t.Fatalf("unexpected enabling entries for reads/benign writes: %+v", tracker.Snapshot())
+	}
+	if tracker.TotalHits() != 5 {
+		t.Fatalf("TotalHits = %d, want 5 (%+v)", tracker.TotalHits(), tracker.Snapshot())
 	}
 
-	// Unmodeled table access, ACL rule != 58, and IGMPActionASIC.
+	// Unmodeled table access, ACL rule != 58/60 enabling write, unmodeled reg enabling write, and IGMPActionASIC.
 	a.WriteReg(RegTblCtrl, (5<<16)|(0x07<<8)|0x03)
 	a.WriteReg(RegACLActCtrl+4*3, 0x20)
+	a.WriteReg(0x4321, 0x1234)
 	shift, _ := fabric.IGMPv2.Shift()
 	a.WriteReg(RegIGMPPortCtrl, uint32(fabric.IGMPActionASIC)<<shift)
 	igmp := eth([6]byte{0x01, 0x00, 0x5E, 0x00, 0x00, 0x16}, macA, -1, 0x0800,
@@ -1101,12 +1112,22 @@ func TestUnsupportedReporting(t *testing.T) {
 
 	got := make(map[string]bool)
 	for _, ev := range tracker.Snapshot() {
-		got[ev.Subsystem+":"+ev.Key] = true
-	}
-	for _, want := range []string{"rtl837x-table:tbl-0x07", "rtl837x-acl:acl-rule-3", "rtl837x-igmp:igmp-asic-port-0"} {
-		if !got[want] {
-			t.Fatalf("missing unsupported event %q; snapshot=%+v", want, tracker.Snapshot())
+		if ev.Kind == soc.UnsupportedEnabling {
+			got[ev.Subsystem+":"+ev.Key] = true
 		}
+	}
+	for _, want := range []string{
+		"rtl837x-table:tbl-0x07",
+		"rtl837x-acl:acl-rule-3",
+		"rtl837x-reg:reg-0x4321",
+		"rtl837x-igmp:igmp-asic-port-0",
+	} {
+		if !got[want] {
+			t.Fatalf("missing enabling unsupported event %q; snapshot=%+v", want, tracker.Snapshot())
+		}
+	}
+	if tracker.EnablingLen() != 4 {
+		t.Fatalf("EnablingLen = %d, want 4 (%+v)", tracker.EnablingLen(), tracker.Snapshot())
 	}
 }
 

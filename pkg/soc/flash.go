@@ -289,7 +289,7 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 			op = "read-status3"
 			fc.setData32(cpu, [4]byte{fc.StatusReg3})
 		default:
-			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
+			fc.logUnhandled(cpu, "read-status", tconf, cmdW, cmdR)
 			fc.setData32(cpu, [4]byte{0xFF, 0xFF, 0xFF, 0xFF})
 		}
 
@@ -318,7 +318,7 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 				fc.erase(cpu, 0, len(fc.Data), flashBusyChipEraseCycles)
 			}
 		default:
-			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
+			fc.logUnhandled(cpu, "single-cmd", tconf, cmdW, cmdR)
 		}
 
 	case tconf == 0x19:
@@ -333,12 +333,12 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 			op = "write-status3"
 			fc.writeStatus(cpu, cmdW, tconf)
 		default:
-			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
+			fc.logUnhandled(cpu, "write-status", tconf, cmdW, cmdR)
 		}
 
 	case tconf == 0x1A:
 		if cmdW != SPICmdWriteStatus {
-			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
+			fc.logUnhandled(cpu, "write-status", tconf, cmdW, cmdR)
 			break
 		}
 		op = "write-status"
@@ -380,7 +380,7 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 				}
 			}
 		default:
-			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
+			fc.logUnhandled(cpu, "erase", tconf, cmdW, cmdR)
 		}
 
 	case (tconf >= 0x09 && tconf <= 0x0C) || (tconf >= 0x48 && tconf <= 0x4C):
@@ -390,7 +390,7 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 		case SPICmdProgSecReg:
 			op = "prog-secreg"
 		default:
-			fc.logUnhandled(cpu, tconf, cmdW, cmdR)
+			fc.logUnhandled(cpu, "program", tconf, cmdW, cmdR)
 		}
 		if op == "flash-cmd" || busy || !wel {
 			break
@@ -493,7 +493,7 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 
 		default:
 			if !busy {
-				fc.logUnhandled(cpu, tconf, cmdW, cmdR)
+				fc.logUnhandled(cpu, "read", tconf, cmdW, cmdR)
 			}
 		}
 		if busy || op == "flash-cmd" {
@@ -566,10 +566,11 @@ func (fc *FlashController) erase(cpu *mcs51.CPU, base, n int, busyCycles uint64)
 	fc.startBusy(cpu, busyCycles)
 }
 
-// logUnhandled reports an erase or program opcode the controller does not model.
-func (fc *FlashController) logUnhandled(cpu *mcs51.CPU, tconf, cmdW, cmdR byte) {
-	key := fmt.Sprintf("tconf=0x%02X,cmd=0x%02X,cmd_r=0x%02X", tconf, cmdW, cmdR)
-	detail := fmt.Sprintf("TCONF=0x%02X CMD=0x%02X CMD_R=0x%02X", tconf, cmdW, cmdR)
+// logUnhandled reports an unmodeled SPI flash command bucketed by transfer class so fuzzing
+// cannot grow the UnsupportedTracker key space without bound.
+func (fc *FlashController) logUnhandled(cpu *mcs51.CPU, class string, tconf, cmdW, cmdR byte) {
+	key := "unhandled-" + class
+	detail := fmt.Sprintf("tconf=0x%02X cmd=0x%02X cmd_r=0x%02X", tconf, cmdW, cmdR)
 	ReportUnsupported(fc.Unsupported, "spi-flash", key, detail, cpu)
 }
 

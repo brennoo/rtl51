@@ -116,9 +116,10 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 		if chipSel&1 != 0 {
 			chipID = ChipIDRTL8367C
 		}
+		tracker := soc.NewUnsupportedTracker(nil)
 		fab := New(fabric.Config{
 			ChipID:      uint32(chipID),
-			Unsupported: soc.NewUnsupportedTracker(nil),
+			Unsupported: tracker,
 		}, fabric.Callbacks{})
 		a := fab.ASIC
 		regs := []uint16{
@@ -127,6 +128,7 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 			RegMIBAddress, RegMIBCtrl0, RegIntrCtrl, RegIntrStatus, RegPortLinkDownInd, RegPortLinkUpInd,
 			RegIndrectAccessCtrl, RegIndrectAccessAddr,
 			RegDW8051Rdy, 0x09DA, 0x0302, 0x0900, 0x1410, 0x000F, 0x038C,
+			RegChipID, RegChipVer, RegPort0Status, RegRLDPLoopPortMask, RegTableAccessStatus, RegMIBCounter0, RegGPIOIn0,
 		}
 		for i := 0; i+4 <= len(ops); i += 4 {
 			isWrite := ops[i]&1 != 0
@@ -137,10 +139,20 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 				reg = regs[int(ops[i+1])%len(regs)]
 			}
 			val := binary.LittleEndian.Uint16(ops[i+2 : i+4])
+			ro := isRegReadOnly(reg)
+			unmodeled := !isRegModeled(reg)
+			beforeRaw := a.Regs[reg]
+			beforeHits := tracker.TotalHits()
 			if isWrite {
 				a.WriteReg16(reg, val)
+				if ro && a.Regs[reg] != beforeRaw {
+					t.Fatalf("RO reg 0x%04X mutated from 0x%X to 0x%X", reg, beforeRaw, a.Regs[reg])
+				}
 			} else {
 				_ = a.ReadReg16(reg)
+			}
+			if unmodeled && tracker.TotalHits() <= beforeHits {
+				t.Fatalf("unmodeled reg 0x%04X (write=%v) not reported", reg, isWrite)
 			}
 			if a.highestL2Idx < 0 || a.highestL2Idx >= len(a.L2Table) {
 				t.Fatalf("highestL2Idx out of range: %d", a.highestL2Idx)

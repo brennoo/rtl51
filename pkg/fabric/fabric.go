@@ -73,3 +73,30 @@ func WriteSortedMapU32U16(h hash.Hash, m map[uint32]uint16, buf *[1024]byte) {
 		_, _ = h.Write(buf[:6])
 	}
 }
+
+// SetBoundedMapU32U16 updates an existing key in m unconditionally, or inserts a new key while
+// len(m) < limit. It returns false without mutating m if inserting would exceed limit.
+func SetBoundedMapU32U16(m map[uint32]uint16, key uint32, val uint16, limit int) bool {
+	if _, exists := m[key]; !exists && len(m) >= limit {
+		return false
+	}
+	m[key] = val
+	return true
+}
+
+// SatAdd adds delta to cur, clamping at 0 on underflow and ^T(0) on overflow.
+func SatAdd[T ~uint16 | ~uint32](cur T, delta int) T {
+	v := uint64(cur)
+	if delta < 0 {
+		sub := uint64(-int64(delta))
+		if v <= sub {
+			return 0
+		}
+		return T(v - sub)
+	}
+	add := uint64(delta)
+	if uint64(^T(0))-v < add {
+		return ^T(0)
+	}
+	return T(v + add)
+}

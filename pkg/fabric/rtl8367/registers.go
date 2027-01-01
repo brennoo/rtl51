@@ -414,27 +414,121 @@ func (a *ASIC) Tracer() *soc.Tracer {
 	return a.tracer.Load()
 }
 
+const (
+	maxPHYOCPEntries      = 4096
+	maxPHYRTCTSRAMEntries = 4096
+)
+
+const (
+	regFlagModeled uint8 = 1 << iota
+	regFlagRO
+	regFlagW1C
+)
+
+var rtl8367RegAccess = func() [65536]uint8 {
+	var access [65536]uint8
+	mark := func(flags uint8, regs ...uint16) {
+		for _, r := range regs {
+			access[r] |= flags
+		}
+	}
+	markRange := func(flags uint8, start, end uint16) {
+		for r := uint32(start); r <= uint32(end); r++ {
+			access[r] |= flags
+		}
+	}
+	mark(regFlagModeled|regFlagRO,
+		RegTableAccessStatus,
+		RegChipID, RegChipVer,
+		RegRLDPLoopPortMask,
+		RegNICRXRDRL, RegNICRXRDRH, RegNICTXASRL, RegNICTXASRH,
+		RegNICCRXCPRL, RegNICCRXCPRH, RegNICCTXCPRL, RegNICCTXCPRH,
+		RegNICSTXCURPKTRL, RegNICSTXCURPKTRH,
+		RegGPIOIn0, RegGPIOIn1, RegGPIOIn2, RegGPIOIn3,
+		RegIndrectAccessStatus, RegIndrectAccessReadData,
+	)
+	markRange(regFlagModeled|regFlagRO, RegTableReadData0, RegTableReadData0+9)
+	markRange(regFlagModeled|regFlagRO, RegMIBCounter0, RegMIBCounter0+3)
+	markRange(regFlagModeled|regFlagRO, RegPort0Status, RegPort0Status+mibMaxPorts-1)
+	mark(regFlagModeled|regFlagW1C,
+		RegIntrStatus, RegPortLinkDownInd, RegPortLinkUpInd, RegNICIMS,
+	)
+	mark(regFlagModeled,
+		RegTableAccessCtrl, RegTableAccessAddr,
+		RegVLANCtrl, RegVLANIngress,
+		RegRMACtrlCDP, RegRMACtrlCSSTP, RegRMACtrlLLDP, RegRMALLDPEn,
+		RegUnknUCFloodMask, RegUnknMCFloodMask, RegBCFloodMask,
+		RegPortSecurityCtrl,
+		RegUnknIP4MCBehavior0, RegUnknIP4MCBehavior0+1,
+		RegUnknIP6MCBehavior0, RegUnknIP6MCBehavior0+1,
+		RegUnknL2MCBehavior0, RegUnknL2MCBehavior1,
+		RegPortTrunkCtrl, RegPortTrunkGroupMask,
+		RegMSTI0Ctrl0, RegMSTI0Ctrl1,
+		RegLUTCfg,
+		RegL2FlushCtrl3, RegL2FlushCtrl2, RegL2FlushCtrl0, RegL2FlushCtrl1,
+		RegMIBAddress, RegMIBCtrl0,
+		RegIntrCtrl,
+		RegSwitchMAC0, RegSwitchMAC1, RegSwitchMAC2,
+		RegCPUCtrl, RegMirrorCtrl, RegMirrorSrcMask,
+		RegChipReset, RegDW8051Rdy, RegMagicID,
+		RegRLDPCtrl0, RegRLDPRetryPeriodLoop, RegRLDPRetryPeriodChk, RegRLDPTxPortMask,
+		RegRLDPMagicNum0, RegRLDPMagicNum1, RegRLDPMagicNum2,
+		RegNICRXCMDR, RegNICTXCMDR, RegNICIMR,
+		RegNICTXBuffCtrlL, RegNICTXBuffCtrlH, RegNICRXBuffCtrlL, RegNICRXBuffCtrlH,
+		RegIGMPMLDCfg3,
+		RegGPHYOCPMSB0,
+		RegIndrectAccessCtrl, RegIndrectAccessAddr, RegIndrectAccessWriteData,
+	)
+	for p := range uint16(mibMaxPorts) {
+		access[RegPort0MiscCfg+(p<<5)] |= regFlagModeled
+	}
+	markRange(regFlagModeled, RegTableWriteData0, RegTableWriteData0+5)
+	markRange(regFlagModeled, RegVLANPVIDCtrl0, RegVLANPVIDCtrl0+5)
+	markRange(regFlagModeled, RegVLANMemberCfgBase, RegVLANMemberCfgBase+4*32-1)
+	markRange(regFlagModeled, RegVLANAcceptFrameType0, RegVLANAcceptFrameType0+1)
+	for xx := range uint8(0x30) {
+		if r, ok := RMARegForIndex(xx); ok {
+			access[r] |= regFlagModeled
+		}
+	}
+	markRange(regFlagModeled, RegPortIsolationBase, RegPortIsolationBase+mibMaxPorts-1)
+	markRange(regFlagModeled, RegLUTPort0LearnLimit, RegLUTPort0LearnLimit+7)
+	markRange(regFlagModeled, RegLUTPort8LearnLimit, RegLUTPort8LearnLimit+2)
+	markRange(regFlagModeled, RegIGMPPort0Ctrl, RegIGMPPort0Ctrl+7)
+	markRange(regFlagModeled, RegIGMPExtPort0Ctrl, RegIGMPExtPort0Ctrl+2)
+	markRange(regFlagModeled, GPHYDirectBase, GPHYDirectEnd)
+	return access
+}()
+
+func isRegReadOnly(reg uint16) bool {
+	return rtl8367RegAccess[reg]&regFlagRO != 0
+}
+
+func isRegModeled(reg uint16) bool {
+	return rtl8367RegAccess[reg]&regFlagModeled != 0
+}
+
 var rtl8367UnsupportedRegRules = []soc.UnsupportedRegRule{
 	{
 		Subsystem:    "rtl8367-qos",
 		KeyPrefix:    "qos-",
 		Start:        RegQoSCtrl,
 		End:          RegQoSCtrl,
-		IgnoreValues: []uint32{0},
+		BenignValues: []uint32{0},
 	},
 	{
 		Subsystem:    "rtl8367-qos",
 		KeyPrefix:    "qos-",
 		Start:        RegQoSPriSelBase,
 		End:          RegQoSPriSelEnd,
-		IgnoreValues: []uint32{0},
+		BenignValues: []uint32{0},
 	},
 	{
 		Subsystem:    "rtl8367-storm",
 		KeyPrefix:    "storm-",
 		Start:        RegStormCtrlBase,
 		End:          RegStormCtrlEnd,
-		IgnoreValues: []uint32{0},
+		BenignValues: []uint32{0},
 	},
 	{
 		Subsystem:    "rtl8367-ratelimit",
@@ -442,7 +536,15 @@ var rtl8367UnsupportedRegRules = []soc.UnsupportedRegRule{
 		Start:        RegRateIngressBase,
 		End:          RegRateIngressEnd,
 		Stride:       RateIngressStride,
-		IgnoreValues: []uint32{0xFFFF},
+		BenignValues: []uint32{0xFFFF},
+	},
+	{
+		Subsystem:    "rtl8367-ratelimit",
+		KeyPrefix:    "rate-",
+		Start:        RegRateIngressBase + 1,
+		End:          RegRateIngressEnd + 1,
+		Stride:       RateIngressStride,
+		BenignValues: []uint32{0, 1},
 	},
 	{
 		Subsystem:    "rtl8367-ratelimit",
@@ -450,8 +552,35 @@ var rtl8367UnsupportedRegRules = []soc.UnsupportedRegRule{
 		Start:        RegRateEgressBase,
 		End:          RegRateEgressEnd,
 		Stride:       RateEgressStride,
-		IgnoreValues: []uint32{0xFFFF},
+		BenignValues: []uint32{0xFFFF},
 	},
+	{
+		Subsystem:    "rtl8367-ratelimit",
+		KeyPrefix:    "rate-",
+		Start:        RegRateEgressBase + 1,
+		End:          RegRateEgressEnd + 1,
+		Stride:       RateEgressStride,
+		BenignValues: []uint32{0, 1},
+	},
+	{
+		Subsystem:    "rtl8367-mirror",
+		KeyPrefix:    "mirror-",
+		Start:        RegMirrorCtrl2,
+		End:          RegMirrorCtrl2,
+		BenignValues: []uint32{0, uint32(MirrorCtrl2SDefault)},
+	},
+	{
+		Subsystem:    "rtl8367-swc",
+		KeyPrefix:    "swc-",
+		Start:        RegSWC0,
+		End:          RegSWC0,
+		BenignValues: []uint32{0, uint32(SWC0SDefault)},
+	},
+}
+
+// Unsupported returns the attached UnsupportedReporter, if any.
+func (a *ASIC) Unsupported() soc.UnsupportedReporter {
+	return a.unsupported
 }
 
 // NewASIC initializes a 16-bit switchcore ASIC for chipID, normalizing unrecognized IDs to ChipIDRTL8370B.
@@ -560,6 +689,9 @@ func (a *ASIC) ReadReg16(reg uint16) uint16 {
 			return v
 		}
 	}
+	if a.unsupported != nil && !isRegModeled(reg) {
+		soc.ReportUnsupportedRegRead(a.unsupported, rtl8367UnsupportedRegRules, "rtl8367-reg", reg, a.cpu)
+	}
 	if reg >= GPHYDirectBase && reg <= GPHYDirectEnd {
 		phy, ocpAddr := a.decodeDirectPHYAddr(reg)
 		return a.readPHYOCP(phy, ocpAddr)
@@ -584,6 +716,17 @@ func (a *ASIC) ReadReg16(reg uint16) uint16 {
 
 // WriteReg16 writes a 16-bit switchcore register and runs reset/clock/OCP/MIB handlers.
 func (a *ASIC) WriteReg16(reg uint16, val uint16) {
+	flags := rtl8367RegAccess[reg]
+	if flags&regFlagRO != 0 {
+		return
+	}
+	if flags&regFlagW1C != 0 {
+		a.Regs[reg] &^= val
+		if a.OnRegWrite != nil {
+			a.OnRegWrite(reg, val)
+		}
+		return
+	}
 	switch {
 	case reg >= GPHYDirectBase && reg <= GPHYDirectEnd:
 		phy, ocpAddr := a.decodeDirectPHYAddr(reg)
@@ -614,8 +757,6 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 			}
 			a.emitResetTrace("nic-reset")
 		}
-	case reg == RegGPIOIn0 || reg == RegGPIOIn1 || reg == RegGPIOIn2 || reg == RegGPIOIn3:
-		// GPIO input registers are hardware-driven and read-only to firmware writes.
 	case reg == RegDW8051Rdy:
 		a.Regs[RegDW8051Rdy] = val
 		a.cyclesPerSecond.Store(CyclesPerSecondFromStrap(val))
@@ -628,8 +769,6 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 	case reg == RegMIBCtrl0:
 		a.Regs[RegMIBCtrl0] = 0
 		a.resetMIBs(val)
-	case reg == RegIntrStatus || reg == RegPortLinkDownInd || reg == RegPortLinkUpInd:
-		a.Regs[reg] &^= val
 	case reg == RegTableAccessCtrl:
 		a.Regs[RegTableAccessCtrl] = val
 		a.execTableAccess(val)
@@ -653,7 +792,9 @@ func (a *ASIC) WriteReg16(reg uint16, val uint16) {
 		}
 	default:
 		a.Regs[reg] = val
-		soc.ReportUnsupportedRegWrite(a.unsupported, rtl8367UnsupportedRegRules, reg, uint32(val), 4, a.cpu)
+		if a.unsupported != nil && flags&regFlagModeled == 0 {
+			soc.ReportUnsupportedRegWrite(a.unsupported, rtl8367UnsupportedRegRules, "rtl8367-reg", reg, uint32(val), 4, a.cpu)
+		}
 	}
 
 	if a.OnRegWrite != nil {
