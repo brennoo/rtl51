@@ -260,21 +260,123 @@ type ASIC struct {
 	OnNICReset    func()
 }
 
+const (
+	maxSDSRegEntries  = 4096
+	maxPHYRegEntries  = 4096
+	maxPHYSRAMEntries = 4096
+)
+
+const (
+	regFlagModeled uint8 = 1 << iota
+	regFlagRO
+	regFlagW1C
+	regFlagMasked
+)
+
+var (
+	rtl837xRegWriteMask = map[uint16]uint32{
+		RegChipInfo: ChipInfoEnableMask,
+		RegTblData0: 0x007FC000,
+	}
+	rtl837xRegAccess = func() [65536]uint8 {
+		var access [65536]uint8
+		mark := func(flags uint8, regs ...uint16) {
+			for _, r := range regs {
+				access[r] |= flags
+			}
+		}
+		mark(regFlagModeled|regFlagRO,
+			RegModelNameInfo, RegChipUUID, RegChipLotNo,
+			RegGPIOIn0, RegGPIOIn1, RegTMResult,
+			RegSDSIndacsRD,
+			RegStatVHigh, RegStatVLow,
+			RegRandNum0, RegRandNum1, RegRLDPLoopedState,
+			RegL2LearnCnt,
+			RegL2DataOutA, RegL2DataOutB, RegL2DataOutC,
+			RegLinksSts, RegLinks, RegLinks89, RegLinksDuplex, RegLinksPause, RegLinksRXPause,
+			RegNICRXBuffData, RegCPURXCurrPkt, RegNICTXBuffAvail, RegNICTXCurrPkt, RegCPUTXCurrPkt,
+			RegBondInfo,
+		)
+		for p := range uint16(CPUPort + 1) {
+			access[RegL2PortLearnCnt+4*p] |= regFlagModeled | regFlagRO
+		}
+		mark(regFlagModeled|regFlagW1C,
+			RegIntrLinkSts, RegNICIntSts,
+		)
+		for r, mask := range rtl837xRegWriteMask {
+			if mask == 0 {
+				panic(fmt.Sprintf("rtl837x: reg 0x%04X has zero write mask", r))
+			}
+			access[r] |= regFlagModeled | regFlagMasked
+		}
+		mark(regFlagModeled,
+			RegReset,
+			RegSDSIndacsCmd, RegSDSIndacsWD,
+			RegI2CCtrl, RegI2CRegAddr, RegI2CData,
+			RegSecCounter,
+			RegStatReset, RegStatPortReset, RegStatGet,
+			RegRLDPCtrl, RegRLDPTimeCtrl, RegRLDPTXPortMask, RegRLDPMagic0, RegRLDPMagic1,
+			RegACLActCtrl+4*aclRuleLACP, RegACLActCtrl+4*aclRuleBPDU,
+			RegVLANPortAFT, RegVLANCtrl, RegVLANPortIgrFltr,
+			RegRMACtrlCDP, RegRMACtrlCSSTP, RegRMACtrlLLDP, RegRMACfg,
+			RegL2PortLimitAct, RegIGMPTrapCtrl,
+			RegL2Ctrl, RegL2AgeCtrl, RegL2PortAgeCtrl,
+			RegL2UnknUCFloodMsk, RegL2UnknMCFloodMsk, RegIPv4UnknMCFloodMsk, RegIPv6UnknMCFloodMsk, RegL2BCFloodMsk,
+			RegL2FlushCtrl, RegL2FlushMode, RegL2FlushXID,
+			RegTblCtrl, RegTblDataInA, RegTblDataInB, RegTblDataInC,
+			RegIntrLinkMask, RegIntrGlbCtrl, RegIntrMiscCtrl,
+			RegCPUTagTPIDCtrl, RegCPUTagAwareCtrl, RegClkCtrl, RegSMIPortMask,
+			RegCPUTagCtrl, RegExtCPUCtrl, RegVLANPortEgrTag,
+			RegNICBuffSizeCtrl, RegNICRXBuffCtrl, RegNICRXCmd, RegNICTXCmd,
+			RegNICIntMsk, RegNICRXCtrl, RegNICTXCtrl, RegSDSModeSel,
+		)
+		for p := range uint16(CPUPort + 1) {
+			access[RegMACL2PortMaxLen+(p<<8)] |= regFlagModeled
+			access[RegPortIsolation+4*p] |= regFlagModeled
+			access[RegIGMPPortCtrl+4*p] |= regFlagModeled
+			access[RegL2PortLearnLimit+4*p] |= regFlagModeled
+		}
+		for i := range uint16((CPUPort + 2) / 2) {
+			access[RegVLANPortPVID+4*i] |= regFlagModeled
+		}
+		for n := range uint16(0x11) {
+			access[RegRMACtrl00+4*n] |= regFlagModeled
+		}
+		for g := range uint16(trkGroups) {
+			access[RegTrkMbrCtrl+4*g] |= regFlagModeled
+			access[RegTrkHashCtrl+4*g] |= regFlagModeled
+		}
+		for msti := range uint16(MSTPInstanceCount) {
+			access[RegMSTPState+4*msti] |= regFlagModeled
+		}
+		return access
+	}()
+)
+
+func isRegModeled(reg uint16) bool {
+	return rtl837xRegAccess[reg]&regFlagModeled != 0
+}
+
 var rtl837xUnsupportedRegRules = []soc.UnsupportedRegRule{
 	{
-		// Ignore 0x00 (disabled) and 0xFF (inferred clear/inactive entry written by both the 96-rule
+		// Classify 0x00 (disabled) and 0xFF (inferred clear/inactive entry written by both the 96-rule
 		// boot-init sweep in SWTG118AS-v2.0.bin@0x0A896A / @0x0A8987 and runtime rule delete
-		// @0x0A88F9). Trade-off: 0xFF has bit 5 (FWD) set, so suppressing 0xFF globally would also
-		// silence an active non-vendor unmodeled rule that deliberately writes 0x000000FF.
+		// @0x0A88F9) as benign writes. Trade-off: 0xFF has bit 5 (FWD) set, so classifying 0xFF as
+		// benign would also suppress an enabling tag for a non-vendor rule that writes 0x000000FF.
 		Subsystem:    "rtl837x-acl",
 		KeyPrefix:    "acl-rule-",
 		KeyByIndex:   true,
 		Start:        RegACLActCtrl,
 		End:          RegACLActCtrl + 4*63,
 		Stride:       4,
-		IgnoreValues: []uint32{0, 0xFF},
+		BenignValues: []uint32{0, 0xFF},
 		SkipRegs:     []uint16{RegACLActCtrl + 4*aclRuleLACP, RegACLActCtrl + 4*aclRuleBPDU},
 	},
+}
+
+// Unsupported returns the attached UnsupportedReporter, if any.
+func (a *ASIC) Unsupported() soc.UnsupportedReporter {
+	return a.unsupported
 }
 
 // SetTracer attaches an optional Tracer for switchcore register and PHY events.
@@ -460,33 +562,54 @@ func (a *ASIC) initNICDefaults() {
 	a.Regs[RegNICIntMsk] = 0
 }
 
+func (a *ASIC) setSDSReg(key uint32, val uint16) {
+	if !fabric.SetBoundedMapU32U16(a.SDSRegs, key, val, maxSDSRegEntries) && a.unsupported != nil {
+		soc.ReportUnsupported(a.unsupported, "rtl837x-phy", "sds-reg-cap", fmt.Sprintf("key=0x%08X", key), a.cpu)
+	}
+}
+
+func (a *ASIC) setPHYReg(key uint32, val uint16) {
+	if !fabric.SetBoundedMapU32U16(a.PHYRegs, key, val, maxPHYRegEntries) && a.unsupported != nil {
+		soc.ReportUnsupported(a.unsupported, "rtl837x-phy", "phy-reg-cap", fmt.Sprintf("key=0x%08X", key), a.cpu)
+	}
+}
+
+func (a *ASIC) setPHYSRAM(key uint32, val uint16) {
+	if !fabric.SetBoundedMapU32U16(a.PHYSRAM, key, val, maxPHYSRAMEntries) && a.unsupported != nil {
+		soc.ReportUnsupported(a.unsupported, "rtl837x-phy", "phy-sram-cap", fmt.Sprintf("key=0x%08X", key), a.cpu)
+	}
+}
+
 func (a *ASIC) readSDS(sdsID, page, reg uint32) uint16 {
-	return a.SDSRegs[((sdsID&1)<<16)|(page<<8)|reg]
+	return a.SDSRegs[((sdsID&1)<<16)|((page&0x3F)<<8)|(reg&0x1F)]
 }
 
 // ReadSDS reads a 16-bit SerDes register addressed by raw SFR_SDS_PAGE and SFR_SDS_REG values.
 func (a *ASIC) ReadSDS(sdsPage, sdsReg byte) uint16 {
-	return a.readSDS(uint32(sdsPage)&1, uint32(sdsPage)>>1, uint32(sdsReg))
+	return a.readSDS(uint32(sdsPage)&1, (uint32(sdsPage)>>1)&0x3F, uint32(sdsReg)&0x1F)
 }
 
 // WriteSDS writes a 16-bit SerDes register and refreshes the corresponding lane link status.
 func (a *ASIC) WriteSDS(sdsPage, sdsReg byte, val uint16) {
 	sdsID := uint32(sdsPage) & 1
-	sdsKey := (sdsID << 16) | (uint32(sdsPage)>>1)<<8 | uint32(sdsReg)
-	a.SDSRegs[sdsKey] = val
+	page := (uint32(sdsPage) >> 1) & 0x3F
+	reg := uint32(sdsReg) & 0x1F
+	sdsKey := (sdsID << 16) | (page << 8) | reg
+	a.setSDSReg(sdsKey, val)
 	a.refreshSDSLane(sdsID)
 }
 
 // ReadSMI reads a 16-bit Clause 45 / MDIO PHY register via the SMI backend contract.
 func (a *ASIC) ReadSMI(phyID, dev uint8, reg uint16) uint16 {
-	return a.readPHY(uint32(phyID), uint32(dev), uint32(reg))
+	return a.readPHY(uint32(phyID), uint32(dev&0x1F), uint32(reg))
 }
 
 // WriteSMI writes a 16-bit Clause 45 / MDIO PHY register across all ports enabled in phyMask.
 func (a *ASIC) WriteSMI(phyMask uint16, dev uint8, reg uint16, val uint16) {
+	d := uint32(dev & 0x1F)
 	for p := range uint32(10) {
 		if phyMask>>p&1 != 0 {
-			a.writePHY(p, uint32(dev), uint32(reg), val)
+			a.writePHY(p, d, uint32(reg), val)
 		}
 	}
 }
@@ -502,6 +625,13 @@ func isClause45IDDev(dev uint32) bool {
 }
 
 func (a *ASIC) readPHY(phyID, dev, reg uint32) uint16 {
+	if phyID >= 16 {
+		if a.unsupported != nil {
+			soc.ReportUnsupportedKind(a.unsupported, soc.UnsupportedRead, "rtl837x-phy", "phy-out-of-range", fmt.Sprintf("phy=%d dev=%d reg=0x%04X", phyID, dev&0x1F, reg), a.cpu)
+		}
+		return 0
+	}
+	dev &= 0x1F
 	if dev == 31 && reg == phyRegPHYSR {
 		return a.synthesizePHYSR(phyID)
 	}
@@ -531,6 +661,13 @@ func (a *ASIC) readPHY(phyID, dev, reg uint32) uint16 {
 }
 
 func (a *ASIC) writePHY(phyID, dev, reg uint32, val uint16) {
+	if phyID >= 16 {
+		if a.unsupported != nil {
+			soc.ReportUnsupported(a.unsupported, "rtl837x-phy", "phy-out-of-range", fmt.Sprintf("phy=%d dev=%d reg=0x%04X", phyID, dev&0x1F, reg), a.cpu)
+		}
+		return
+	}
+	dev &= 0x1F
 	// Handle RTL8224 top-level SDS indirect access (reg 0x03F8 = SDS_INDACS_CMD, 0x03FC = RD, 0x0400 = WD)
 	if reg == uint32(RegSDSIndacsCmd) && (val&0x8000) != 0 {
 		sdsID := uint32(val & 1)
@@ -539,7 +676,7 @@ func (a *ASIC) writePHY(phyID, dev, reg uint32, val uint16) {
 		key := ((phyID + 2) << 16) | (sdsID << 15) | (page << 8) | sdsReg
 		if (val & 0x4000) != 0 {
 			wd := a.PHYRegs[(phyID<<24)|(dev<<16)|uint32(RegSDSIndacsWD)]
-			a.SDSRegs[key] = wd
+			a.setSDSReg(key, wd)
 		} else {
 			rd := a.SDSRegs[key]
 			if page == 0x05 && sdsReg == 0x00 && rd == 0 {
@@ -547,19 +684,20 @@ func (a *ASIC) writePHY(phyID, dev, reg uint32, val uint16) {
 			} else if page == 0x1F && sdsReg == 0x15 && rd == 0 {
 				rd = 0x0080 // RXIDLE=1, NSQ=0
 			}
-			a.PHYRegs[(phyID<<24)|(dev<<16)|uint32(RegSDSIndacsRD)] = rd
+			a.setPHYReg((phyID<<24)|(dev<<16)|uint32(RegSDSIndacsRD), rd)
 		}
 		val &^= 0x8000 // Auto-clear bit 15 (SDS_CMD execute bit)
 	}
 
-	a.PHYRegs[(phyID<<24)|(dev<<16)|reg] = val
+	a.setPHYReg((phyID<<24)|(dev<<16)|reg, val)
 	if dev == 31 && reg == 0xA438 {
 		sramAddr := uint32(a.PHYRegs[(phyID<<24)|(31<<16)|0xA436])
-		a.PHYSRAM[(phyID<<16)|sramAddr] = val
+		a.setPHYSRAM((phyID<<16)|sramAddr, val)
 	}
 	// Keep pcs_state and patch_rdy asserted
 	if dev == 31 && reg == 0xB820 && (val&(1<<4)) != 0 {
-		a.PHYRegs[(phyID<<24)|(31<<16)|0xB800] |= (1 << 6)
+		k := (phyID << 24) | (31 << 16) | 0xB800
+		a.setPHYReg(k, a.PHYRegs[k]|(1<<6))
 	}
 	if phyID < CPUPort {
 		a.refreshPortStatus(uint8(phyID))
@@ -629,6 +767,9 @@ func (a *ASIC) ReadReg(reg uint16) uint32 {
 			return v
 		}
 	}
+	if a.unsupported != nil && !isRegModeled(reg) {
+		soc.ReportUnsupportedRegRead(a.unsupported, rtl837xUnsupportedRegRules, "rtl837x-reg", reg, a.cpu)
+	}
 	if reg == RegChipInfo {
 		// Horaco RTL8372 silicon: 0x000C defaults to 0x00200000, echoes bits [19:16], and exposes
 		// RL_VID=2 (Rev C) + RL_ID=0x6818 (0x202A6818) only while bits [19:16] == 0xA.
@@ -654,8 +795,20 @@ func (a *ASIC) nextRand32() uint32 {
 
 // WriteReg writes a 32-bit Switchcore register and executes any hardware table/reset state machines.
 func (a *ASIC) WriteReg(reg uint16, val uint32) {
+	flags := rtl837xRegAccess[reg]
+	if flags&regFlagRO != 0 {
+		return
+	}
 	prev := a.Regs[reg]
-	a.Regs[reg] = val
+	switch {
+	case flags&regFlagW1C != 0:
+		a.Regs[reg] = prev &^ val
+	case flags&regFlagMasked != 0:
+		mask := rtl837xRegWriteMask[reg]
+		a.Regs[reg] = (prev &^ mask) | (val & mask)
+	default:
+		a.Regs[reg] = val
+	}
 
 	switch reg {
 	case RegReset:
@@ -700,7 +853,7 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 			sdsReg := (val >> 7) & 0x1F
 			key := (sdsID << 16) | (page << 8) | sdsReg
 			if (val & 0x4000) != 0 {
-				a.SDSRegs[key] = uint16(a.Regs[RegSDSIndacsWD])
+				a.setSDSReg(key, uint16(a.Regs[RegSDSIndacsWD]))
 				a.refreshSDSLane(sdsID)
 			} else {
 				a.Regs[RegSDSIndacsRD] = uint32(a.readSDS(sdsID, page, sdsReg))
@@ -820,9 +973,6 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 			a.Regs[RegTblCtrl] = val &^ 0x01
 		}
 
-	case RegIntrLinkSts:
-		a.Regs[RegIntrLinkSts] = prev &^ val
-
 	case RegClkCtrl:
 		hz := SystemClockHzFromClkCtrl(val)
 		cps := hz / clocksPerCycle
@@ -841,7 +991,9 @@ func (a *ASIC) WriteReg(reg uint16, val uint32) {
 		}
 
 	default:
-		soc.ReportUnsupportedRegWrite(a.unsupported, rtl837xUnsupportedRegRules, reg, val, 8, a.cpu)
+		if a.unsupported != nil && flags&regFlagModeled == 0 {
+			soc.ReportUnsupportedRegWrite(a.unsupported, rtl837xUnsupportedRegRules, "rtl837x-reg", reg, val, 8, a.cpu)
+		}
 	}
 
 	if a.OnRegWrite != nil {

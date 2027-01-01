@@ -576,3 +576,137 @@ func TestStatTriggerBitsSelfClear(t *testing.T) {
 		t.Errorf("RegStatReset = 0x%X after reset, want 0", got)
 	}
 }
+
+func TestRegisterAccessMasksSaturateAndBoundedMaps(t *testing.T) {
+	tracker := soc.NewUnsupportedTracker(nil)
+	fab := New(fabric.Config{ChipID: chip8372, Unsupported: tracker}, fabric.Callbacks{})
+	a := fab.ASIC
+
+	// Read-only registers must ignore writes and topology must follow a.chipID.
+	roRegs := []struct {
+		reg uint16
+		val uint32
+	}{
+		{RegModelNameInfo, chip8373},
+		{RegChipUUID, 0x11223344},
+		{RegChipLotNo, 0x55667788},
+		{RegGPIOIn0, 0},
+		{RegGPIOIn1, 0},
+		{RegTMResult, 0},
+		{RegSDSIndacsRD, 0xDEAD},
+		{RegStatVHigh, 0xDEAD},
+		{RegStatVLow, 0xBEEF},
+		{RegRandNum0, 0},
+		{RegRandNum1, 0},
+		{RegRLDPLoopedState, 0x3FF},
+		{RegL2LearnCnt, 999},
+		{RegL2PortLearnCnt + 4*3, 999},
+		{RegL2DataOutA, 0xDEAD},
+		{RegL2DataOutB, 0xDEAD},
+		{RegL2DataOutC, 0xDEAD},
+		{RegLinksSts, 0x3FF},
+		{RegLinks, 0x12345678},
+		{RegLinks89, 0x99},
+		{RegLinksDuplex, 0x3FF},
+		{RegLinksPause, 0x3FF},
+		{RegLinksRXPause, 0x3FF},
+		{RegNICRXBuffData, 99},
+		{RegCPURXCurrPkt, 99},
+		{RegNICTXBuffAvail, 99},
+		{RegNICTXCurrPkt, 99},
+		{RegCPUTXCurrPkt, 99},
+		{RegBondInfo, 0xFF},
+	}
+	for _, tc := range roRegs {
+		beforeRaw := a.Regs[tc.reg]
+		beforeRead := a.ReadReg(tc.reg)
+		a.WriteReg(tc.reg, tc.val)
+		if a.Regs[tc.reg] != beforeRaw || a.ReadReg(tc.reg) != beforeRead {
+			t.Fatalf("RO reg 0x%04X mutated: raw 0x%X->0x%X read 0x%X->0x%X",
+				tc.reg, beforeRaw, a.Regs[tc.reg], beforeRead, a.ReadReg(tc.reg))
+		}
+	}
+	if topo := fab.Topology(); topo.FrontPortMask != FrontPortMask(chip8372) {
+		t.Fatalf("Topology().FrontPortMask = 0x%03X, want 0x%03X", topo.FrontPortMask, FrontPortMask(chip8372))
+	}
+
+	// Masked registers preserve RO bits while updating writable control bits.
+	a.Regs[RegTblData0] = 0x00001ABC
+	a.WriteReg(RegTblData0, 0xFF7FCFFF)
+	if got := a.Regs[RegTblData0]; got != 0x007FDABC {
+		t.Fatalf("masked RegTblData0 = 0x%08X, want 0x007FDABC", got)
+	}
+	a.WriteReg(RegChipInfo, 0xDE0AFFFF)
+	if got := a.Regs[RegChipInfo]; got != 0x002A0000 {
+		t.Fatalf("masked RegChipInfo = 0x%08X, want 0x002A0000", got)
+	}
+	if got := a.ReadReg(RegChipInfo); got != ChipInfoUnlocked {
+		t.Fatalf("unlocked RegChipInfo = 0x%08X, want 0x%08X", got, ChipInfoUnlocked)
+	}
+
+	// countL2 saturates at 0 and 0xFFFFFFFF.
+	rec := EncodeL2Unicast([6]byte{0x02, 0, 0, 0, 0, 1}, 1, 3, false, 7)
+	a.Regs[RegL2LearnCnt] = 0
+	a.Regs[RegL2PortLearnCnt+4*3] = 0
+	a.countL2(rec, -1)
+	if a.Regs[RegL2LearnCnt] != 0 || a.Regs[RegL2PortLearnCnt+4*3] != 0 {
+		t.Fatalf("countL2 underflowed: glb=%d port=%d", a.Regs[RegL2LearnCnt], a.Regs[RegL2PortLearnCnt+4*3])
+	}
+	a.Regs[RegL2LearnCnt] = ^uint32(0)
+	a.Regs[RegL2PortLearnCnt+4*3] = ^uint32(0)
+	a.countL2(rec, 1)
+	if a.Regs[RegL2LearnCnt] != ^uint32(0) || a.Regs[RegL2PortLearnCnt+4*3] != ^uint32(0) {
+		t.Fatalf("countL2 overflowed: glb=0x%X port=0x%X", a.Regs[RegL2LearnCnt], a.Regs[RegL2PortLearnCnt+4*3])
+	}
+
+	// PHY/SDS/SRAM maps are bounded and out-of-range phyID reads/writes are rejected.
+	if got := a.readPHY(16, 1, 0); got != 0 {
+		t.Fatalf("out-of-range readPHY returned 0x%04X, want 0", got)
+	}
+	if tracker.EnablingLen() != 0 {
+		t.Fatalf("out-of-range readPHY tripped EnablingLen: %+v", tracker.Snapshot())
+	}
+	a.writePHY(16, 1, 0, 0x1234)
+	for i := range maxSDSRegEntries + 10 {
+		a.setSDSReg(uint32(i), uint16(i))
+	}
+	for i := range maxPHYRegEntries + 10 {
+		a.setPHYReg(uint32(i), uint16(i))
+	}
+	for i := range maxPHYSRAMEntries + 10 {
+		a.setPHYSRAM(uint32(i), uint16(i))
+	}
+	if len(a.SDSRegs) > maxSDSRegEntries || len(a.PHYRegs) > maxPHYRegEntries || len(a.PHYSRAM) > maxPHYSRAMEntries {
+		t.Fatalf("map caps exceeded: sds=%d phy=%d sram=%d", len(a.SDSRegs), len(a.PHYRegs), len(a.PHYSRAM))
+	}
+	got := make(map[string]bool)
+	for _, ev := range tracker.Snapshot() {
+		got[string(ev.Kind)+":"+ev.Subsystem+":"+ev.Key] = true
+	}
+	for _, want := range []string{
+		"read:rtl837x-phy:phy-out-of-range",
+		"enabling:rtl837x-phy:phy-out-of-range",
+		"enabling:rtl837x-phy:sds-reg-cap",
+		"enabling:rtl837x-phy:phy-reg-cap",
+		"enabling:rtl837x-phy:phy-sram-cap",
+	} {
+		if !got[want] {
+			t.Fatalf("missing event %q; snapshot=%+v", want, tracker.Snapshot())
+		}
+	}
+
+	// Zero-allocation fast path when no UnsupportedReporter is attached.
+	a.unsupported = nil
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = a.ReadReg(0x4321)
+		a.WriteReg(0x4321, 0x1234)
+		_ = a.readPHY(16, 1, 0)
+		a.writePHY(16, 1, 0, 0x1234)
+		a.setSDSReg(0xFFFFFF, 1)
+		a.setPHYReg(0xFFFFFF, 1)
+		a.setPHYSRAM(0xFFFFFF, 1)
+	})
+	if allocs != 0 {
+		t.Fatalf("rtl837x unsupported paths with nil reporter allocated %v", allocs)
+	}
+}

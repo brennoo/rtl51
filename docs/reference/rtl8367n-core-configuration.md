@@ -148,12 +148,19 @@ Per-port MIB counters occupy a `0x7C`-word (`124` × 16-bit words) SRAM stride p
 
 ---
 
-## Unmodeled Feature Reporting (`UnsupportedReporter`)
+## Register Access Model & Unmodeled Feature Reporting (`UnsupportedReporter`)
 
-When constructed with a non-nil `soc.UnsupportedReporter` (`-warn-unsupported` / `-strict-unsupported`), [`pkg/fabric/rtl8367/registers.go`](../../pkg/fabric/rtl8367/registers.go), [`pkg/fabric/rtl8367/tables.go`](../../pkg/fabric/rtl8367/tables.go), and [`pkg/fabric/rtl8367/vlan.go`](../../pkg/fabric/rtl8367/vlan.go) surface explicit warnings while latching register values cleanly:
+[`pkg/fabric/rtl8367/registers.go`](../../pkg/fabric/rtl8367/registers.go) enforces a 64K-entry access table (`rtl8367RegAccess`) on `WriteReg16` (**Inferred** from SDK/hardware register roles unless individually probed):
 
-- **QoS scheduling (`0x0302` `QOS_CTRL` & `0x0900`–`0x0903` priority selection, non-zero writes):** Register roles are **Inferred** from `sal_qos_config_restore()`.
-- **Storm control (`0x1400`–`0x14FF`, non-zero writes):** Broadcast/multicast/unknown-unicast storm suppression is **Inferred** from `sal_rate_config_restore()` (which writes `0` when disabled).
-- **Bandwidth rate limits (`0x000F`–`0x00EF` stride `0x20` ingress & `0x038C`–`0x039B` stride `2` egress, `val != 0xFFFF`):** Ingress/egress meter register layout is **Inferred** from `sal_rate_config_restore()` (`0xFFFF` represents unlimited).
+- **Read-only (`RO`):** `0x0502`, `0x0520`–`0x0529`, `0x1000`–`0x1003`, `0x1300`–`0x1301`, `0x1352`–`0x135C`, `0x18F1`, `0x1A04`–`0x1A05`, `0x1A08`–`0x1A09`, `0x1A50`–`0x1A53`, `0x1A56`–`0x1A57`, `0x1D19`–`0x1D1C`, `0x1F01`, `0x1F04` ignore firmware writes.
+- **Write-1-to-clear (`W1C`):** `0x1102`, `0x1106`–`0x1107`, `0x1A0E`.
+- **Saturating counters & bounded PHY maps:** `l2PortLearnCnt` saturates at `0`/`0xFFFF`; `PHYOCP`/`PHYRTCTSRAM` reject `phy >= 8` on write and cap insertions at 4096 entries each (reporting under `rtl8367-phy`).
+
+When constructed with a non-nil `soc.UnsupportedReporter` (`-warn-unsupported` / `-strict-unsupported`), reads of any register outside the explicit modeled set report `UnsupportedRead`, and writes classify into `UnsupportedBenignWrite` (value `0` or rule-specific benign defaults) vs. `UnsupportedEnabling` (all other values). `-strict-unsupported` halts only on `UnsupportedEnabling` events:
+
+- **QoS scheduling (`0x0302` `QOS_CTRL` & `0x0900`–`0x0903` priority selection, benign `0`):** Register roles are **Inferred** from `sal_qos_config_restore()`.
+- **Storm control (`0x1400`–`0x14FF`, benign `0`):** Broadcast/multicast/unknown-unicast storm suppression is **Inferred** from `sal_rate_config_restore()` (which writes `0` when disabled).
+- **Bandwidth rate limits (`0x000F`–`0x00EF` stride `0x20` & `0x038C`–`0x039B` stride `2` low words benign `0xFFFF`; paired high words benign `0`/`1`):** Ingress/egress meter register layout is **Inferred** from `sal_rate_config_restore()`.
+- **Mirror/SWC defaults (`0x09DA` benign `0`/`0x0013`, `0x1200` benign `0`/`0x7FCB`):** Classified separately under `rtl8367-mirror` / `rtl8367-swc`.
 - **Unmodeled indirect tables (`0x0500`) & `IGMPActionASIC` fallthrough:** Unmodeled `RegTableAccessCtrl` table types and per-port `IGMPActionASIC` frames falling through to general multicast lookup report under `rtl8367-table` / `rtl8367-igmp`.
 

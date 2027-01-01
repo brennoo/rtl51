@@ -87,7 +87,7 @@ func NewFabric(cfg fabric.Config, cb fabric.Callbacks) (fabric.Fabric, error) {
 
 // Topology returns the resolved RTL8372 / RTL8373 chip port geometry.
 func (f *Fabric) Topology() fabric.Topology {
-	chipID := f.ASIC.Regs[RegModelNameInfo]
+	chipID := f.ASIC.chipID
 	return fabric.Topology{
 		Family:        chip.FamilyRTL837x,
 		ChipID:        chipID,

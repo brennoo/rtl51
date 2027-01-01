@@ -313,7 +313,7 @@ func TestFlashReportsUnhandledCommandOnce(t *testing.T) {
 				t.Fatalf("TCONF=0x%02X: unhandled command changed WEL to %v", tconf, got)
 			}
 		}
-		want := fmt.Sprintf("TCONF=0x%02X CMD=0x99", tconf)
+		want := fmt.Sprintf("tconf=0x%02X cmd=0x99", tconf)
 		if n := strings.Count(out.String(), want); n != 1 {
 			t.Fatalf("%q reported %d times, want once: %q", want, n, out.String())
 		}
@@ -606,7 +606,27 @@ func TestFlashUnknownReadCmdDoesNotReadData(t *testing.T) {
 	if got := execFlashRead(cpu, 0x04, 0x00, 0x00, 0); got != [4]byte{0xFF, 0xFF, 0xFF, 0xFF} {
 		t.Fatalf("unknown cmdR=0x00 = %X, want FF FF FF FF", got)
 	}
-	if snap := tracker.Snapshot(); len(snap) != 3 {
-		t.Fatalf("Unsupported snapshot count = %d, want 3 (%+v)", len(snap), snap)
+	if snap := tracker.Snapshot(); len(snap) != 2 || tracker.TotalHits() != 3 {
+		t.Fatalf("Unsupported snapshot = %+v (totalHits=%d), want 2 unique / 3 hits", snap, tracker.TotalHits())
+	}
+
+	// 4096 distinct (tconf, cmd, cmd_r) combinations must stay bucketed into <= 6 class keys.
+	tracker.Reset()
+	for i := range 4096 {
+		tconf := byte((i >> 8) & 0xFF)
+		cmd := byte(i & 0xFF)
+		execFlashCmd(cpu, tconf, cmd, 0, 0)
+	}
+	if tracker.Len() > 6 {
+		t.Fatalf("flash unhandled keys unbounded: Len()=%d, want <= 6 (%+v)", tracker.Len(), tracker.Snapshot())
+	}
+
+	// Zero-allocation fast path when no UnsupportedReporter is attached.
+	fc.Unsupported = nil
+	allocs := testing.AllocsPerRun(50, func() {
+		fc.logUnhandled(cpu, "single-cmd", 0x18, 0x99, 0x00)
+	})
+	if allocs != 0 {
+		t.Fatalf("logUnhandled with nil reporter allocated %v", allocs)
 	}
 }

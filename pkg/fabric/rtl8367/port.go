@@ -1,6 +1,8 @@
 package rtl8367
 
 import (
+	"fmt"
+
 	"github.com/brennoo/rtl51/pkg/fabric"
 	"github.com/brennoo/rtl51/pkg/soc"
 )
@@ -155,7 +157,25 @@ func (a *ASIC) emitPHYTrace(op string, key uint32, val uint16) {
 	})
 }
 
+func (a *ASIC) setPHYOCP(key uint32, val uint16) {
+	if !fabric.SetBoundedMapU32U16(a.PHYOCP, key, val, maxPHYOCPEntries) && a.unsupported != nil {
+		soc.ReportUnsupported(a.unsupported, "rtl8367-phy", "phy-ocp-cap", fmt.Sprintf("key=0x%08X", key), a.cpu)
+	}
+}
+
+func (a *ASIC) setPHYRTCTSRAM(key uint32, val uint16) {
+	if !fabric.SetBoundedMapU32U16(a.PHYRTCTSRAM, key, val, maxPHYRTCTSRAMEntries) && a.unsupported != nil {
+		soc.ReportUnsupported(a.unsupported, "rtl8367-phy", "phy-rtct-cap", fmt.Sprintf("key=0x%08X", key), a.cpu)
+	}
+}
+
 func (a *ASIC) readPHYOCP(phy uint8, ocpAddr uint16) uint16 {
+	if phy >= maxFrontPorts {
+		if a.unsupported != nil {
+			soc.ReportUnsupportedKind(a.unsupported, soc.UnsupportedRead, "rtl8367-phy", "phy-out-of-range", fmt.Sprintf("phy=%d ocp=0x%04X", phy, ocpAddr), a.cpu)
+		}
+		return 0
+	}
 	key := (uint32(phy) << 16) | uint32(ocpAddr)
 	var val uint16
 	if ocpAddr == OCPMIIBMSR {
@@ -188,6 +208,12 @@ func (a *ASIC) readPHYOCP(phy uint8, ocpAddr uint16) uint16 {
 }
 
 func (a *ASIC) writePHYOCP(phy uint8, ocpAddr, val uint16) {
+	if phy >= maxFrontPorts {
+		if a.unsupported != nil {
+			soc.ReportUnsupported(a.unsupported, "rtl8367-phy", "phy-out-of-range", fmt.Sprintf("phy=%d ocp=0x%04X", phy, ocpAddr), a.cpu)
+		}
+		return
+	}
 	key := (uint32(phy) << 16) | uint32(ocpAddr)
 	a.emitPHYTrace("write", key, val)
 
@@ -196,44 +222,44 @@ func (a *ASIC) writePHYOCP(phy uint8, ocpAddr, val uint16) {
 		if val&fabric.BMCRReset != 0 {
 			a.initPHYDefaults(phy)
 		} else {
-			a.PHYOCP[key] = val &^ (fabric.BMCRReset | fabric.BMCRRestartAN)
+			a.setPHYOCP(key, val&^(fabric.BMCRReset|fabric.BMCRRestartAN))
 		}
 		a.refreshPortStatus(phy)
 	case OCPMIIBMSR:
 		// BMSR is read-only per IEEE 802.3.
 	case OCPMIIANAR, OCPMIIGBCR:
-		a.PHYOCP[key] = val
+		a.setPHYOCP(key, val)
 		a.refreshPortStatus(phy)
 	case OCPPatchCtrl:
-		a.PHYOCP[key] = val
+		a.setPHYOCP(key, val)
 		statusKey := (uint32(phy) << 16) | uint32(OCPPatchStatus)
 		if val&OCPPatchReqBit != 0 {
-			a.PHYOCP[statusKey] |= OCPPatchReadyBit
+			a.setPHYOCP(statusKey, a.PHYOCP[statusKey]|OCPPatchReadyBit)
 		} else {
-			a.PHYOCP[statusKey] &^= OCPPatchReadyBit
+			a.setPHYOCP(statusKey, a.PHYOCP[statusKey]&^OCPPatchReadyBit)
 		}
 	case OCPRTCTSRAMData:
 		sramAddr := a.PHYOCP[(uint32(phy)<<16)|uint32(OCPRTCTSRAMAddr)]
-		a.PHYRTCTSRAM[(uint32(phy)<<16)|uint32(sramAddr)] = val
+		a.setPHYRTCTSRAM((uint32(phy)<<16)|uint32(sramAddr), val)
 	case OCPRTCTCtrl:
 		if val&0x0001 != 0 {
 			// Hardware RTCT: mark done (bit 15) and populate 4 pair status/length words at 0x802A/0x802C.
-			a.PHYOCP[key] = val | 0x8000
+			a.setPHYOCP(key, val|0x8000)
 			attached := a.isValidFrontPort(phy) && (a.attachedMask>>phy)&1 != 0
 			base := uint32(phy) << 16
 			for pair := range uint32(4) {
 				if attached {
-					a.PHYRTCTSRAM[base|0x802A+pair*4] = 0x0060 // Done | OK
-					a.PHYRTCTSRAM[base|0x802C+pair*4] = 0x0000
+					a.setPHYRTCTSRAM(base|0x802A+pair*4, 0x0060) // Done | OK
+					a.setPHYRTCTSRAM(base|0x802C+pair*4, 0x0000)
 				} else {
-					a.PHYRTCTSRAM[base|0x802A+pair*4] = 0x0048 // Done | Open
-					a.PHYRTCTSRAM[base|0x802C+pair*4] = 0x0021 // ~0.4 m open jack (1.25 cm/LSB)
+					a.setPHYRTCTSRAM(base|0x802A+pair*4, 0x0048) // Done | Open
+					a.setPHYRTCTSRAM(base|0x802C+pair*4, 0x0021) // ~0.4 m open jack (1.25 cm/LSB)
 				}
 			}
 		} else {
-			a.PHYOCP[key] = val
+			a.setPHYOCP(key, val)
 		}
 	default:
-		a.PHYOCP[key] = val
+		a.setPHYOCP(key, val)
 	}
 }

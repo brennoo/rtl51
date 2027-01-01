@@ -267,3 +267,82 @@ func TestRegBusLiveTracerSource(t *testing.T) {
 		t.Fatalf("live 16-bit tracer missed read: %q", buf16.String())
 	}
 }
+
+type fakeUnsupportedBackend32 struct {
+	regs map[uint16]uint32
+	rep  UnsupportedReporter
+}
+
+func (b *fakeUnsupportedBackend32) ReadReg(reg uint16) uint32        { return b.regs[reg] }
+func (b *fakeUnsupportedBackend32) WriteReg(reg uint16, val uint32)  { b.regs[reg] = val }
+func (b *fakeUnsupportedBackend32) Unsupported() UnsupportedReporter { return b.rep }
+
+type fakeUnsupportedBackend16 struct {
+	fakeBackend16
+	rep UnsupportedReporter
+}
+
+func (b *fakeUnsupportedBackend16) Unsupported() UnsupportedReporter { return b.rep }
+
+func TestRegBusUnknownCommandReporting(t *testing.T) {
+	tracker := NewUnsupportedTracker(nil)
+	cpu32 := mcs51.NewCPU(func(uint16) byte { return 0 })
+	AttachRegBus32(cpu32, &fakeUnsupportedBackend32{regs: map[uint16]uint32{}, rep: tracker})
+
+	// Reads of missing SDS/SMI backends must report UnsupportedRead and leave EnablingLen at 0.
+	cpu32.WriteDirect(SFR_EXEC_GO, ExecReadSDS)
+	cpu32.WriteDirect(SFR_EXEC_GO, ExecReadSMI)
+	cpu32.WriteDirect(SFR_EXEC_GO, 0x00)
+	if tracker.EnablingLen() != 0 {
+		t.Fatalf("reads/cmd=0 tripped EnablingLen: %+v", tracker.Snapshot())
+	}
+	cpu32.WriteDirect(SFR_EXEC_GO, ExecWriteSDS)
+	cpu32.WriteDirect(SFR_EXEC_GO, ExecWriteSMI)
+	cpu32.WriteDirect(SFR_EXEC_GO, 0x7F)
+
+	cpu16 := mcs51.NewCPU(func(uint16) byte { return 0 })
+	AttachSplitRegBus16(cpu16, &fakeUnsupportedBackend16{fakeBackend16: fakeBackend16{regs: map[uint16]uint16{}}, rep: tracker})
+	cpu16.WriteDirect(SFR_EXEC_GO, 0x00)
+	cpu16.WriteDirect(SFR_EXEC_GO, 0x55)
+
+	got := make(map[string]bool)
+	for _, ev := range tracker.Snapshot() {
+		got[string(ev.Kind)+":"+ev.Subsystem+":"+ev.Key] = true
+	}
+	want := []string{
+		"read:regbus:unsupported-sds",
+		"enabling:regbus:unsupported-sds",
+		"read:regbus:unsupported-smi",
+		"enabling:regbus:unsupported-smi",
+		"benign-write:regbus:exec-cmd-zero",
+		"enabling:regbus:unknown-cmd-reg32",
+		"enabling:regbus:unknown-cmd-reg16",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for _, wk := range want {
+		if !got[wk] {
+			t.Fatalf("missing event %q; snapshot=%+v", wk, tracker.Snapshot())
+		}
+	}
+
+	// Zero-allocation fast path when backend has no reporter or returns nil.
+	cpu32Nil := mcs51.NewCPU(func(uint16) byte { return 0 })
+	AttachRegBus32(cpu32Nil, &fakeUnsupportedBackend32{regs: map[uint16]uint32{}})
+	cpu16Nil := mcs51.NewCPU(func(uint16) byte { return 0 })
+	AttachSplitRegBus16(cpu16Nil, &fakeUnsupportedBackend16{fakeBackend16: fakeBackend16{regs: map[uint16]uint16{}}})
+	allocs := testing.AllocsPerRun(50, func() {
+		cpu32Nil.WriteDirect(SFR_EXEC_GO, ExecReadSDS)
+		cpu32Nil.WriteDirect(SFR_EXEC_GO, ExecWriteSDS)
+		cpu32Nil.WriteDirect(SFR_EXEC_GO, ExecReadSMI)
+		cpu32Nil.WriteDirect(SFR_EXEC_GO, ExecWriteSMI)
+		cpu32Nil.WriteDirect(SFR_EXEC_GO, 0x00)
+		cpu32Nil.WriteDirect(SFR_EXEC_GO, 0x7F)
+		cpu16Nil.WriteDirect(SFR_EXEC_GO, 0x00)
+		cpu16Nil.WriteDirect(SFR_EXEC_GO, 0x55)
+	})
+	if allocs != 0 {
+		t.Fatalf("regbus unknown commands with nil reporter allocated %v", allocs)
+	}
+}

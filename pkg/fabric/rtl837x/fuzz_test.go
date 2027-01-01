@@ -118,11 +118,43 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 		3, 0x3A, 0x00, 0x00, 0x00, 0x24,
 	})
 
+	// Independent test-owned expectations (do not reuse rtl837xRegAccess helpers).
+	knownRO := map[uint16]bool{
+		RegModelNameInfo: true, RegChipUUID: true, RegChipLotNo: true,
+		RegGPIOIn0: true, RegGPIOIn1: true, RegTMResult: true,
+		RegSDSIndacsRD: true, RegStatVHigh: true, RegStatVLow: true,
+		RegRandNum0: true, RegRandNum1: true, RegRLDPLoopedState: true,
+		RegL2LearnCnt: true, RegL2DataOutA: true, RegL2DataOutB: true, RegL2DataOutC: true,
+		RegLinksSts: true, RegLinks: true, RegLinks89: true, RegLinksDuplex: true,
+		RegLinksPause: true, RegLinksRXPause: true,
+		RegNICRXBuffData: true, RegCPURXCurrPkt: true, RegNICTXBuffAvail: true,
+		RegNICTXCurrPkt: true, RegCPUTXCurrPkt: true, RegBondInfo: true,
+	}
+	for p := range uint16(CPUPort + 1) {
+		knownRO[RegL2PortLearnCnt+4*p] = true
+	}
+	knownUnmodeled := func(reg uint16) bool {
+		if reg >= RegACLActCtrl && reg <= RegACLActCtrl+4*63 && (reg-RegACLActCtrl)%4 == 0 {
+			rule := (reg - RegACLActCtrl) / 4
+			return rule != aclRuleLACP && rule != aclRuleBPDU
+		}
+		switch reg {
+		case 0x0040, 0x4321, 0x6520, 0x7124:
+			return true
+		}
+		return false
+	}
+
 	f.Fuzz(func(t *testing.T, chipSel byte, ops []byte) {
 		if len(ops) > 1024 {
 			return
 		}
-		fab := newFuzzFabric(t, chipSel, [6]byte{}, nil)
+		tracker := soc.NewUnsupportedTracker(nil)
+		fab := New(fabric.Config{ChipID: chip8373, Unsupported: tracker}, fabric.Callbacks{})
+		if chipSel&1 != 0 {
+			fab = New(fabric.Config{ChipID: chip8372, Unsupported: tracker}, fabric.Callbacks{})
+		}
+		initialTopo := fab.Topology()
 		a := fab.ASIC
 		cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
 		a.AttachSFRs(cpu)
@@ -135,6 +167,9 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 			RegRLDPTXPortMask, RegVLANPortEgrTag,
 			RegIntrLinkSts, RegIntrLinkMask, RegIntrGlbCtrl, RegIntrMiscCtrl,
 			RegClkCtrl, RegReset,
+			RegModelNameInfo, RegChipUUID, RegChipLotNo, RegL2LearnCnt,
+			RegL2PortLearnCnt + 4*3, RegLinksSts, RegRLDPLoopedState, RegBondInfo,
+			0x0040, 0x4321, 0x6520, 0x7124,
 		}
 		for i := 0; i+6 <= len(ops); i += 6 {
 			isWrite := ops[i]&1 != 0
@@ -145,10 +180,30 @@ func FuzzASICRegAndTableRW(f *testing.F) {
 				reg = regs[int(ops[i+1])%len(regs)]
 			}
 			val := binary.LittleEndian.Uint32(ops[i+2 : i+6])
+			beforeRaw := a.Regs[reg]
+			var beforeRead uint32
+			if isWrite && knownRO[reg] {
+				beforeRead = a.ReadReg(reg)
+			}
+			beforeHits := tracker.TotalHits()
+			beforeEnabling := tracker.EnablingLen()
 			if isWrite {
 				a.WriteReg(reg, val)
+				if knownRO[reg] && (a.Regs[reg] != beforeRaw || a.ReadReg(reg) != beforeRead) {
+					t.Fatalf("RO reg 0x%04X mutated: raw 0x%X->0x%X read 0x%X->0x%X",
+						reg, beforeRaw, a.Regs[reg], beforeRead, a.ReadReg(reg))
+				}
 			} else {
 				_ = a.ReadReg(reg)
+				if tracker.EnablingLen() != beforeEnabling {
+					t.Fatalf("read of reg 0x%04X tripped EnablingLen", reg)
+				}
+			}
+			if knownUnmodeled(reg) && tracker.TotalHits() <= beforeHits {
+				t.Fatalf("unmodeled reg 0x%04X (write=%v) not reported", reg, isWrite)
+			}
+			if fab.Topology() != initialTopo {
+				t.Fatalf("Topology mutated from %+v to %+v after reg 0x%04X", initialTopo, fab.Topology(), reg)
 			}
 			if ops[i]&4 != 0 {
 				cpu.SetRawSFR(mcs51.SFR_TCON, ops[i+2]&0x01)
