@@ -1133,7 +1133,7 @@ func TestSFRReadModifyWriteSemantics(t *testing.T) {
 			r[VecExt0] = 0x32
 			r[VecTimer0] = 0x32
 			c.SetRawSFR(SFR_IE, tc.ie)
-			c.SetRawSFR(SFR_TCON, 0x22) // IE0=1, TF0=1
+			c.SetRawSFR(SFR_TCON, 0x23) // IT0=1, IE0=1, TF0=1
 			c.SetRawSFR(SFR_IE, tc.ie|0x02)
 			c.PC = 0x0040
 			c.Step()

@@ -197,25 +197,28 @@ func TestNIC16BitRXPaddingAndIRQ(t *testing.T) {
 		t.Fatalf("rxRing[6:8] = %d, want 64", gotBE)
 	}
 
-	// Verify EX1 IRQ gating via RegNICIMR (0x1A0F) and RegNICIMS (0x1A0E) bit 0x0080.
+	// Verify EX1 IRQ gating via RegNICIMR (0x1A0F) and RegNICIMS (0x1A0E) bit 0x0080, independent of IE.EX1.
 	n.PumpIRQ(cpu)
-	if cpu.RawSFR(mcs51.SFR_TCON)&(1<<3) != 0 {
-		t.Fatal("IE1 asserted while IMR and EX1 disabled")
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) != 0 {
+		t.Fatal("IE1 asserted while IMR disabled")
 	}
 	a.WriteReg16(RegNICIMR, NICIntRXIE)
+	n.PumpIRQ(cpu)
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) == 0 {
+		t.Fatal("IE1 not asserted when RXIS and IMR.RXIE are set with IE.EX1=0")
+	}
 	cpu.SetRawSFR(mcs51.SFR_IE, 1<<2) // EX1=1
 	n.PumpIRQ(cpu)
-	if cpu.RawSFR(mcs51.SFR_TCON)&(1<<3) == 0 {
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) == 0 {
 		t.Fatal("IE1 not asserted when RXIS, IMR.RXIE, and IE.EX1 are set")
 	}
-	cpu.SetRawSFR(mcs51.SFR_TCON, 0)
 	a.WriteReg16(RegNICIMS, NICIntRXIS)
 	if got := a.ReadReg16(RegNICIMS); got&NICIntRXIS != 0 {
 		t.Fatalf("RegNICIMS after W1C = 0x%04X, want 0", got)
 	}
 	n.PumpIRQ(cpu)
-	if cpu.RawSFR(mcs51.SFR_TCON)&(1<<3) != 0 {
-		t.Fatal("IE1 re-asserted after W1C of RegNICIMS")
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) != 0 {
+		t.Fatal("IE1 remained asserted after W1C of RegNICIMS")
 	}
 
 	// Flood queue up to headroom and ensure control frame (01:80:C2:00:00:00) still preempts behind slot 0.

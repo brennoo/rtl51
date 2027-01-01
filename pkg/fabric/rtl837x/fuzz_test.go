@@ -245,10 +245,11 @@ func FuzzClockAndEX0State(f *testing.F) {
 				t.Fatalf("EX0Pending() = %v, want %v (5F84=0x%X 5F30=0x%X 5F34=0x%X)",
 					got, wantPending, a.ReadReg(RegIntrGlbCtrl), a.ReadReg(RegIntrLinkSts), a.ReadReg(RegIntrLinkMask))
 			}
-			if (cpu.RawSFR(mcs51.SFR_TCON) & 0x01) == 0 {
-				ie0 := (cpu.RawSFR(mcs51.SFR_TCON) & 0x02) != 0
+			tcon := cpu.ReadDirect(mcs51.SFR_TCON)
+			if (tcon & 0x01) == 0 {
+				ie0 := (tcon & 0x02) != 0
 				if ie0 != wantPending {
-					t.Fatalf("level mode IE0 = %v, want %v (TCON=0x%02X)", ie0, wantPending, cpu.RawSFR(mcs51.SFR_TCON))
+					t.Fatalf("level mode IE0 = %v, want %v (TCON=0x%02X)", ie0, wantPending, tcon)
 				}
 			}
 		}

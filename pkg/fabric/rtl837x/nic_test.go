@@ -85,25 +85,34 @@ func TestNICRXInterruptFlow(t *testing.T) {
 	if got := a.ReadReg(RegNICIntSts); got&NICIntRXIS == 0 {
 		t.Fatalf("RegNICIntSts = 0x%08X, want NICIntRXIS set", got)
 	}
+	// IE1 stays clear while NIC_INT_MSK.RXIE is disabled, even if IE.EX1 is set.
 	n.PumpIRQ(cpu)
-	if cpu.RawSFR(mcs51.SFR_TCON)&(1<<3) != 0 {
-		t.Fatal("IE1 asserted while NIC_INT_MSK.RXIE and EX1 were disabled")
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) != 0 {
+		t.Fatal("IE1 asserted while NIC_INT_MSK.RXIE was disabled")
 	}
 
-	// Enabling NIC_INT_MSK.RXIE and IE.EX1 allows PumpIRQ to assert TCON.3 (IE1).
+	// Enabling NIC_INT_MSK.RXIE drives int1_n low / IE1=1 even while IE.EX1 == 0 (polling).
 	a.WriteReg(RegNICIntMsk, NICIntRXIE)
+	n.PumpIRQ(cpu)
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) == 0 {
+		t.Fatal("IE1 not asserted when frames queued with RXIE enabled and EX1 disabled")
+	}
 	cpu.SetRawSFR(mcs51.SFR_IE, 1<<2) // EX1=1
 	n.PumpIRQ(cpu)
-	if cpu.RawSFR(mcs51.SFR_TCON)&(1<<3) == 0 {
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) == 0 {
 		t.Fatal("IE1 not asserted when frames queued with RXIE and EX1 enabled")
 	}
 
-	// Simulate ISR disabling EX1, clearing IE1, W1C RegNICIntSts, and acking only the first frame.
+	// Simulate ISR disabling EX1, W1C RegNICIntSts (without manually clearing TCON.3),
+	// and verifying int1_n / IE1 de-asserts cleanly.
 	cpu.SetRawSFR(mcs51.SFR_IE, 0)
-	cpu.SetRawSFR(mcs51.SFR_TCON, 0)
 	a.WriteReg(RegNICIntSts, NICIntRXIS)
 	if got := a.ReadReg(RegNICIntSts); got&NICIntRXIS != 0 {
 		t.Fatalf("RegNICIntSts after W1C = 0x%08X, want RXIS cleared", got)
+	}
+	n.PumpIRQ(cpu)
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) != 0 {
+		t.Fatal("stale IE1 remained set after W1C RegNICIntSts")
 	}
 	a.WriteReg(RegNICRXCmd, 1)
 
@@ -113,20 +122,49 @@ func TestNICRXInterruptFlow(t *testing.T) {
 	}
 	cpu.SetRawSFR(mcs51.SFR_IE, 1<<2) // EX1=1
 	n.PumpIRQ(cpu)
-	if cpu.RawSFR(mcs51.SFR_TCON)&(1<<3) == 0 {
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) == 0 {
 		t.Fatal("IE1 stalled for queued frame 2 after acking frame 1")
 	}
 
-	// Acking the final frame clears NICIntRXIS; PumpIRQ must not re-assert IE1 once drained.
-	cpu.SetRawSFR(mcs51.SFR_TCON, 0)
+	// Acking the final frame clears NICIntRXIS; PumpIRQ must de-assert IE1 once drained.
 	a.WriteReg(RegNICRXCmd, 1)
 	if got := a.ReadReg(RegNICIntSts); got&NICIntRXIS != 0 {
 		t.Fatalf("RegNICIntSts after draining queue = 0x%08X, want RXIS cleared", got)
 	}
 	n.PumpIRQ(cpu)
-	if cpu.RawSFR(mcs51.SFR_TCON)&(1<<3) != 0 {
-		t.Fatal("IE1 asserted after RX queue drained")
+	if cpu.ReadDirect(mcs51.SFR_TCON)&(1<<3) != 0 {
+		t.Fatal("IE1 remained asserted after RX queue drained")
 	}
+
+	// End-to-end 8051 EX1 ISR: ack RXIS and RETI without touching TCON.3; must enter exactly once.
+	var rom [64]byte
+	rom[0], rom[1] = 0x80, 0xFE // 0x0000: SJMP $
+	copy(rom[mcs51.VecExt1:], []byte{
+		0x05, 0x30, // INC IRAM[0x30]
+		0x75, soc.SFR_REG_ADDRH, byte((RegNICIntSts >> 8) & 0xFF),
+		0x75, soc.SFR_REG_ADDRL, byte(RegNICIntSts & 0xFF),
+		0x75, soc.SFR_DATA_24, 0,
+		0x75, soc.SFR_DATA_16, 0,
+		0x75, soc.SFR_DATA_8, 0,
+		0x75, soc.SFR_DATA_0, byte(NICIntRXIS),
+		0x75, soc.SFR_EXEC_GO, soc.ExecWriteReg,
+		0x32, // RETI (does not touch TCON.3)
+	})
+	e2eCPU := mcs51.NewCPU(func(pc uint16) byte { return rom[pc] })
+	a.AttachSFRs(e2eCPU)
+	n.InjectRXFrameWithReason(eth(bcast, macA, -1, 0x0806), 1, 0)
+	e2eCPU.SetRawSFR(mcs51.SFR_IE, 0x84) // EA=1, EX1=1
+	for range 24 {
+		n.PumpIRQ(e2eCPU)
+		e2eCPU.Step()
+	}
+	if e2eCPU.IRAM[0x30] != 1 {
+		t.Fatalf("EX1 ISR ran %d times without clearing TCON.3, want 1", e2eCPU.IRAM[0x30])
+	}
+	if e2eCPU.ReadDirect(mcs51.SFR_TCON)&(1<<3) != 0 {
+		t.Fatalf("IE1 stale after ISR acked RXIS: TCON=0x%02X", e2eCPU.ReadDirect(mcs51.SFR_TCON))
+	}
+	a.WriteReg(RegNICRXCmd, 1)
 }
 
 func makeValidIPv4UDP(dst, src [6]byte, udpLen int, badL3, badL4 bool) []byte {

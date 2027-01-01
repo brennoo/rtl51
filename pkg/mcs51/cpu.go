@@ -108,6 +108,14 @@ const (
 	tmodGate0    byte = 1 << 3 // TMOD GATE0 gates Timer 0 on int0_n high
 	tmodCounter1 byte = 1 << 6 // TMOD C/T1 selects the external input
 	tmodGate1    byte = 1 << 7 // TMOD GATE1 gates Timer 1 on int1_n high
+	tconIT0      byte = 1 << 0 // TCON.0: int0_n edge-triggered (1) or level-triggered (0)
+	tconIE0      byte = 1 << 1 // TCON.1: External Interrupt 0 flag
+	tconIT1      byte = 1 << 2 // TCON.2: int1_n edge-triggered (1) or level-triggered (0)
+	tconIE1      byte = 1 << 3 // TCON.3: External Interrupt 1 flag
+	tconTR0      byte = 1 << 4 // TCON.4: Timer 0 run control
+	tconTF0      byte = 1 << 5 // TCON.5: Timer 0 overflow flag
+	tconTR1      byte = 1 << 6 // TCON.6: Timer 1 run control
+	tconTF1      byte = 1 << 7 // TCON.7: Timer 1 overflow flag
 	t2conCapture byte = 1 << 0 // T2CON CP/RL2: capture mode unless overridden by RCLK or TCLK
 	t2conCounter byte = 1 << 1 // T2CON C/T2 selects the external input
 	t2conTR2     byte = 1 << 2 // T2CON TR2: Timer 2 run control
@@ -197,6 +205,7 @@ type CPU struct {
 	serial0TXRemaining uint64 // instruction cycles remaining in Serial Port 0 TX shift register; 0 = idle
 	serial0TXSkipStep  bool   // armed when StartSerial0TX runs inside Step(); consumed once by advanceTimers
 	inStep             bool   // true while CPU.Step() is executing an opcode
+	pendingReset       bool   // deferred Reset() requested from inside Step()
 
 	// External pin state inputs (idle high when false for active-low int0_n/int1_n).
 	int0Low bool
@@ -214,12 +223,22 @@ func NewCPU(codeReader CodeBankReader) *CPU {
 	return c
 }
 
-// Reset initializes the CPU registers to hardware reset defaults without clearing IRAM.
+// Reset initializes the CPU registers to hardware reset defaults without clearing IRAM
+// or external pin levels (int0_n, int1_n, pfi). If called from inside Step(), the reset
+// is deferred until the end of the current instruction.
 func (c *CPU) Reset() {
+	if c.inStep {
+		c.pendingReset = true
+		return
+	}
+	c.resetNow()
+}
+
+func (c *CPU) resetNow() {
 	c.PC = VecReset
 	c.irqActiveMask, c.irqInhibit, c.clk12 = 0, false, 0
-	c.serial0TXRemaining, c.serial0TXSkipStep, c.inStep = 0, false, false
-	c.int0Low, c.int1Low, c.pfiPin, c.halted = false, false, false, false
+	c.serial0TXRemaining, c.serial0TXSkipStep, c.pendingReset = 0, false, false
+	c.halted = false
 	c.SFR = sfrSetMask
 	c.SFR[SFR_SP-0x80] = 0x07
 	c.SFR[SFR_P0-0x80] = 0xFF
@@ -228,6 +247,16 @@ func (c *CPU) Reset() {
 	c.SFR[SFR_P3-0x80] = 0xFF
 	c.SFR[SFR_PSBANK-0x80] = 0x01
 	c.SFR[SFR_CKCON-0x80] = ckconReset
+	// Reflect still-asserted external pin levels after resetting SFRs (IT0=IT1=0).
+	if c.int0Low {
+		c.SFR[SFR_TCON-0x80] |= tconIE0
+	}
+	if c.int1Low {
+		c.SFR[SFR_TCON-0x80] |= tconIE1
+	}
+	if c.pfiPin {
+		c.SFR[SFR_EICON-0x80] |= eiconPFI
+	}
 	for _, fn := range c.resetHooks {
 		fn(c)
 	}
@@ -290,36 +319,89 @@ func (c *CPU) StartSerial0TX(cycles uint64) {
 	c.serial0TXSkipStep = cycles > 0 && c.inStep
 }
 
+// INT0Low reports whether the external int0_n pin is currently asserted low.
+func (c *CPU) INT0Low() bool { return c.int0Low }
+
+// INT1Low reports whether the external int1_n pin is currently asserted low.
+func (c *CPU) INT1Low() bool { return c.int1Low }
+
+// EffectiveTCON returns TCON with level-sensitive IE0/IE1 derived from the external pin levels
+// when outside Stop mode, without invoking SFR read hooks.
+func (c *CPU) EffectiveTCON() byte { return c.effectiveTCON() }
+
 // SetINT0Pin drives the external int0_n pin level (high == deasserted) used for Timer 0 GATE0
-// and level-sensitive EX0 (TCON.1 / IE0). When IT0 == 0 and the core is not in Stop mode,
-// driving the pin low asserts IE0 and releasing a held-low pin clears IE0.
+// and EX0 (TCON.1 / IE0). When the core is not in Stop mode, falling edges (high -> low) latch
+// IE0 in edge-triggered mode (IT0 == 1), while level-sensitive mode (IT0 == 0) mirrors !high.
 func (c *CPU) SetINT0Pin(high bool) {
-	wasLow := c.int0Low
-	c.int0Low = !high
-	if c.inStopMode() || (c.SFR[SFR_TCON-0x80]&0x01) != 0 {
+	low := !high
+	if c.int0Low == low {
 		return
 	}
-	if !high {
-		c.SFR[SFR_TCON-0x80] |= (1 << 1)
-	} else if wasLow {
-		c.SFR[SFR_TCON-0x80] &^= (1 << 1)
+	c.int0Low = low
+	if c.inStopMode() {
+		return
+	}
+	if (c.SFR[SFR_TCON-0x80] & tconIT0) != 0 {
+		if low {
+			c.SFR[SFR_TCON-0x80] |= tconIE0
+		}
+		return
+	}
+	if low {
+		c.SFR[SFR_TCON-0x80] |= tconIE0
+	} else {
+		c.SFR[SFR_TCON-0x80] &^= tconIE0
 	}
 }
 
 // SetINT1Pin drives the external int1_n pin level (high == deasserted) used for Timer 1 GATE1
-// and level-sensitive EX1 (TCON.3 / IE1). When IT1 == 0 and the core is not in Stop mode,
-// driving the pin low asserts IE1 and releasing a held-low pin clears IE1.
+// and EX1 (TCON.3 / IE1). When the core is not in Stop mode, falling edges (high -> low) latch
+// IE1 in edge-triggered mode (IT1 == 1), while level-sensitive mode (IT1 == 0) mirrors !high.
 func (c *CPU) SetINT1Pin(high bool) {
-	wasLow := c.int1Low
-	c.int1Low = !high
-	if c.inStopMode() || (c.SFR[SFR_TCON-0x80]&0x04) != 0 {
+	low := !high
+	if c.int1Low == low {
 		return
 	}
-	if !high {
-		c.SFR[SFR_TCON-0x80] |= (1 << 3)
-	} else if wasLow {
-		c.SFR[SFR_TCON-0x80] &^= (1 << 3)
+	c.int1Low = low
+	if c.inStopMode() {
+		return
 	}
+	if (c.SFR[SFR_TCON-0x80] & tconIT1) != 0 {
+		if low {
+			c.SFR[SFR_TCON-0x80] |= tconIE1
+		}
+		return
+	}
+	if low {
+		c.SFR[SFR_TCON-0x80] |= tconIE1
+	} else {
+		c.SFR[SFR_TCON-0x80] &^= tconIE1
+	}
+}
+
+func (c *CPU) applyLevelPins(tcon byte) byte {
+	if c.inStopMode() {
+		return tcon
+	}
+	if (tcon & tconIT0) == 0 {
+		tcon &^= tconIE0
+		if c.int0Low {
+			tcon |= tconIE0
+		}
+	}
+	if (tcon & tconIT1) == 0 {
+		tcon &^= tconIE1
+		if c.int1Low {
+			tcon |= tconIE1
+		}
+	}
+	return tcon
+}
+
+// effectiveTCON returns TCON with level-sensitive IE0/IE1 derived from the external pin levels
+// when outside Stop mode.
+func (c *CPU) effectiveTCON() byte {
+	return c.applyLevelPins(c.SFR[SFR_TCON-0x80])
 }
 
 // Halt places the CPU core in an external halted state (identical to Stop mode without mutating PCON.1)
@@ -454,6 +536,9 @@ func (c *CPU) ReadDirect(addr byte) byte {
 	}
 	idx := addr - 0x80
 	val := c.SFR[idx]
+	if addr == SFR_TCON {
+		val = c.effectiveTCON()
+	}
 	if h := c.sfrReadHooks[idx]; h != nil {
 		val = h(c, addr)
 	}
@@ -468,6 +553,9 @@ func (c *CPU) WriteDirect(addr, val byte) {
 	}
 	idx := addr - 0x80
 	norm := (val &^ sfrClearMask[idx]) | sfrSetMask[idx]
+	if addr == SFR_TCON {
+		norm = c.applyLevelPins(norm)
+	}
 	if h := c.sfrWriteHooks[idx]; h != nil {
 		h(c, addr, norm)
 	} else {
@@ -746,16 +834,19 @@ func (c *CPU) pendingIRQMaskFor(enMask uint16) uint16 {
 	var mask uint16
 	if enMask&(irqBitExt0|irqBitTimer0|irqBitExt1|irqBitTimer1) != 0 {
 		tcon := c.SFR[SFR_TCON-0x80]
-		if tcon&(1<<1) != 0 {
+		if enMask&(irqBitExt0|irqBitExt1) != 0 {
+			tcon = c.applyLevelPins(tcon)
+		}
+		if tcon&tconIE0 != 0 {
 			mask |= irqBitExt0
 		}
-		if tcon&(1<<5) != 0 {
+		if tcon&tconTF0 != 0 {
 			mask |= irqBitTimer0
 		}
-		if tcon&(1<<3) != 0 {
+		if tcon&tconIE1 != 0 {
 			mask |= irqBitExt1
 		}
-		if tcon&(1<<7) != 0 {
+		if tcon&tconTF1 != 0 {
 			mask |= irqBitTimer1
 		}
 	}
@@ -1106,38 +1197,38 @@ func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, detected uint16, highP
 		prioBit = irqPrioHigh
 	}
 	mask := ie & prioMask
-	tcon := c.SFR[SFR_TCON-0x80]
+	tcon := c.effectiveTCON()
 	scon := c.SFR[SFR_SCON-0x80]
 	t2con := c.SFR[SFR_T2CON-0x80]
 
 	// Check interrupt sources in natural priority order:
 	// 1: EX0 (IE.0, TCON.1 IE0)
-	if (mask&(1<<0)) != 0 && (detected&irqBitExt0) != 0 && (tcon&(1<<1)) != 0 {
-		// Auto-clear in edge-sensitive mode (IT0=1) or when no external pin holds int0_n low.
-		if (tcon&0x01) != 0 || !c.int0Low {
-			c.SFR[SFR_TCON-0x80] &^= (1 << 1)
+	if (mask&(1<<0)) != 0 && (detected&irqBitExt0) != 0 && (tcon&tconIE0) != 0 {
+		// Auto-clear only in edge-sensitive mode (IT0=1); level mode tracks int0_n.
+		if (tcon & tconIT0) != 0 {
+			c.SFR[SFR_TCON-0x80] &^= tconIE0
 		}
 		c.dispatchISR(VecExt0, prioBit)
 		return true
 	}
 	// 2: ET0 (IE.1, TCON.5 TF0)
-	if (mask&(1<<1)) != 0 && (detected&irqBitTimer0) != 0 && (tcon&(1<<5)) != 0 {
-		c.SFR[SFR_TCON-0x80] &^= (1 << 5)
+	if (mask&(1<<1)) != 0 && (detected&irqBitTimer0) != 0 && (tcon&tconTF0) != 0 {
+		c.SFR[SFR_TCON-0x80] &^= tconTF0
 		c.dispatchISR(VecTimer0, prioBit)
 		return true
 	}
 	// 3: EX1 (IE.2, TCON.3 IE1)
-	if (mask&(1<<2)) != 0 && (detected&irqBitExt1) != 0 && (tcon&(1<<3)) != 0 {
-		// Auto-clear in edge-sensitive mode (IT1=1) or when no external pin holds int1_n low.
-		if (tcon&0x04) != 0 || !c.int1Low {
-			c.SFR[SFR_TCON-0x80] &^= (1 << 3)
+	if (mask&(1<<2)) != 0 && (detected&irqBitExt1) != 0 && (tcon&tconIE1) != 0 {
+		// Auto-clear only in edge-sensitive mode (IT1=1); level mode tracks int1_n.
+		if (tcon & tconIT1) != 0 {
+			c.SFR[SFR_TCON-0x80] &^= tconIE1
 		}
 		c.dispatchISR(VecExt1, prioBit)
 		return true
 	}
 	// 4: ET1 (IE.3, TCON.7 TF1)
-	if (mask&(1<<3)) != 0 && (detected&irqBitTimer1) != 0 && (tcon&(1<<7)) != 0 {
-		c.SFR[SFR_TCON-0x80] &^= (1 << 7)
+	if (mask&(1<<3)) != 0 && (detected&irqBitTimer1) != 0 && (tcon&tconTF1) != 0 {
+		c.SFR[SFR_TCON-0x80] &^= tconTF1
 		c.dispatchISR(VecTimer1, prioBit)
 		return true
 	}
@@ -1203,6 +1294,7 @@ func (c *CPU) WriteStateHash(h hash.Hash) {
 	} else {
 		sfr[SFR_PSW-0x80] &^= PSW_P
 	}
+	sfr[SFR_TCON-0x80] = c.effectiveTCON()
 	_, _ = h.Write(sfr[:])
 	_, _ = h.Write(c.XDATA[:])
 

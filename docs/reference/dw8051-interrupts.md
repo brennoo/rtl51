@@ -125,12 +125,12 @@ The DW8051 samples external interrupt inputs once per instruction cycle on the r
 
 ### Implementation
 
-- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.tryDispatchPriorityLevel`), [`pkg/fabric/rtl837x/nic.go`](../../pkg/fabric/rtl837x/nic.go) (`NIC.PumpIRQ`), [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.AttachCPU`)
+- Source: [`pkg/mcs51/cpu.go`](../../pkg/mcs51/cpu.go) (`CPU.applyLevelPins`, `CPU.effectiveTCON`, `CPU.EffectiveTCON`, `CPU.ReadDirect`, `CPU.WriteDirect`, `CPU.SetINT0Pin`, `CPU.SetINT1Pin`, `CPU.INT0Low`, `CPU.INT1Low`, `CPU.tryDispatchPriorityLevel`, `CPU.Reset`), [`pkg/soc/irq.go`](../../pkg/soc/irq.go) (`PumpEX0IRQ`, `traceTCONIRQDelta`), [`pkg/soc/nic.go`](../../pkg/soc/nic.go) (`NICCore.PumpIRQ`), [`pkg/fabric/rtl837x/nic.go`](../../pkg/fabric/rtl837x/nic.go) (`NIC.PumpIRQ`), [`pkg/fabric/rtl8367/nic.go`](../../pkg/fabric/rtl8367/nic.go) (`NIC.PumpIRQ`), [`pkg/soc/uart.go`](../../pkg/soc/uart.go) (`UARTConsole.AttachCPU`)
 
 ### Tests
 
-- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestExternalInterrupts`, `TestSerialTXInterruptLevelTriggered`; [`pkg/fabric/rtl837x/nic_test.go`](../../pkg/fabric/rtl837x/nic_test.go) — `TestNICRXInterruptFlow`
-- Needed: None beyond existing `IT0`/`IT1` and `NIC` level-reassertion coverage.
+- Existing: [`pkg/mcs51/cpu_test.go`](../../pkg/mcs51/cpu_test.go) — `TestExternalInterrupts` (includes level-mode pin derivation/write masking, edge latching in `SetINTxPin`, and edge auto-clear), `TestResetPreservesPinsAndDefersInsideStep`, `TestSerialTXInterruptLevelTriggered`; [`pkg/soc/irq_test.go`](../../pkg/soc/irq_test.go) — `TestPumpEX0IRQLevelAndEdgeModes`; [`pkg/soc/nic_test.go`](../../pkg/soc/nic_test.go) — `TestNICCoreTraceNICAndIRQ`; [`pkg/fabric/rtl837x/nic_test.go`](../../pkg/fabric/rtl837x/nic_test.go) — `TestNICRXInterruptFlow`; [`pkg/fabric/rtl8367/nic_test.go`](../../pkg/fabric/rtl8367/nic_test.go)
+- Needed: None beyond existing `IT0`/`IT1` and `NIC` level-driven pin coverage.
 
 ### References
 
@@ -138,7 +138,7 @@ The DW8051 samples external interrupt inputs once per instruction cycle on the r
 
 ### Caveats
 
-- **External pin (`int0_n`/`int1_n`) level-retention & `NIC.PumpIRQ` convention:** In level-sensitive mode (`ITn = 0`) outside Stop mode, `SetINT0Pin(false)` / `SetINT1Pin(false)` assert `IE0`/`IE1` and `SetINT0Pin(true)` / `SetINT1Pin(true)` clear a previously held-low `IE0`/`IE1`. `tryDispatchPriorityLevel()` preserves `IE0`/`IE1` in level-sensitive mode whenever the external pin is held low (e.g., via `soc.PumpEX0IRQ`), and auto-clears `IE0`/`IE1` in edge-sensitive mode (`ITn = 1`) or when the pin is unasserted (`!int0Low` / `!int1Low`) so direct `TCON` software writes without a driven pin cannot re-enter forever. For RTL837x `EX0`, [`pkg/soc/irq.go`](../../pkg/soc/irq.go) (`PumpEX0IRQ`) drives both `SetINT0Pin(!pending)` and `IE0` from `ASIC.EX0Pending()` in both level-sensitive (`IT0 = 0`, asserting/deasserting `IE0`) and falling-edge (`IT0 = 1`, latching `false -> true` transitions) modes before each `CPU.Step()`; for the NIC (`EX1`), `NIC.PumpIRQ()` re-asserts `IE1` as long as `RegNICIntSts != 0`, reproducing level-held peripheral behavior until the ISR writes-1-to-clear `RegNICIntSts`.
+- **External pin (`int0_n`/`int1_n`) level derivation, edge latching & `NICCore.PumpIRQ`:** Outside Stop mode, `int0Low`/`int1Low` are preserved across `CPU.Reset()` (along with `pfiPin`). In level-sensitive mode (`ITn = 0`), `IEn` (`TCON.1`/`TCON.3`) is derived directly from `intnLow` on `ReadDirect(SFR_TCON)`, `pendingIRQMaskFor()`, `tryDispatchPriorityLevel()`, and `WriteStateHash()`, software writes to `IEn` are masked in `WriteDirect(SFR_TCON)`, and vectoring does **not** clear `IEn`. In edge-sensitive mode (`ITn = 1`), `SetINT0Pin`/`SetINT1Pin` latch `IEn` on falling edges (`high -> low`) and vectoring auto-clears `IEn`. For `EX0`, [`pkg/soc/irq.go`](../../pkg/soc/irq.go) (`PumpEX0IRQ`) drives `SetINT0Pin(!pending)` from `ASIC.EX0Pending()`; for the NIC (`EX1`), `NICCore.PumpIRQ(cpu, rxIEEnabled)` drives `SetINT1Pin(!(rxIEEnabled && RXIS))` as a level independent of `IE.EX1` (so polling `IE1` works when `EX1 == 0` and clearing `RXIS` or `RXIE` immediately de-asserts `int1_n`/`IE1` with no stale flag or spurious post-`RETI` re-entry). Both emit `TraceIRQ` deltas when enabled.
 
 ---
 
