@@ -32,6 +32,7 @@ func TestFlashJEDECIDDefaultAndCustom(t *testing.T) {
 		want [4]byte
 	}{
 		{name: "512KB", size: 0x80000, want: [4]byte{0xEF, 0x40, 0x13, 0x00}},
+		{name: "1MB", size: 0x100000, want: [4]byte{0xEF, 0x40, 0x14, 0x00}},
 		{name: "2MB", size: 0x200000, want: [4]byte{0xEF, 0x40, 0x15, 0x00}},
 		{name: "4MB", size: 0x400000, want: [4]byte{0xEF, 0x40, 0x16, 0x00}},
 		{name: "fallback_other_size", size: 0x1000, want: [4]byte{0xEF, 0x40, 0x15, 0x00}},
@@ -258,7 +259,7 @@ func TestFlashBlockAndChipErase(t *testing.T) {
 		{"32 KB block", 0x08, SPICmdBlockErase32, 0x2A123, 0x28000, 0x30000},
 		{"64 KB block", 0x08, SPICmdBlockErase64, 0x2A123, 0x20000, 0x30000},
 		{"last 64 KB block", 0x08, SPICmdBlockErase64, 0x7FFFF, 0x70000, 0x80000},
-		{"64 KB block past the flash", 0x08, SPICmdBlockErase64, 0x90000, len(fc.Data), len(fc.Data)},
+		{"64 KB block past the flash", 0x08, SPICmdBlockErase64, 0x90000, 0x10000, 0x20000},
 		{"chip (0x60)", 0x08, SPICmdChipErase, 0, 0, len(fc.Data)},
 		{"chip (0xC7)", 0x08, SPICmdChipErase2, 0, 0, len(fc.Data)},
 		{"chip (0x60) without an address phase", 0x18, SPICmdChipErase, 0, 0, len(fc.Data)},
@@ -628,5 +629,259 @@ func TestFlashUnknownReadCmdDoesNotReadData(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("logUnhandled with nil reporter allocated %v", allocs)
+	}
+}
+
+func TestFlashAddressAliasingAndTruncatedTail(t *testing.T) {
+	// 512 KB image: addresses >= 0x080000 alias modulo 0x080000, matching CodeBanker.ReadCode.
+	raw := bytes.Repeat([]byte{0xFF}, 0x80000)
+	raw[0], raw[1] = 0x00, 0x40
+	copy(raw[0x005234:], []byte{0x11, 0x22, 0x33, 0x44})
+	raw[0x07FFFE] = 0xAA
+	raw[0x07FFFF] = 0xBB
+
+	fc := NewFlashController(FlashMedia{Data: raw})
+	banker := NewCodeBanker(fc)
+	cpu := mcs51.NewCPU(banker.ReadCode)
+	banker.AttachCPU(cpu)
+	fc.AttachSFRs(cpu)
+
+	// Read at 0x085234 matches 0x005234 and banked code fetch at Bank 1 PC 0x5234 (same aliased address).
+	got := execFlashRead(cpu, 0x04, SPICmdReadData, 0, 0x085234)
+	want := [4]byte{0x11, 0x22, 0x33, 0x44}
+	if got != want {
+		t.Fatalf("aliased read 0x085234 = %X, want %X", got, want)
+	}
+	cpu.SetRawSFR(mcs51.SFR_PSBANK, 0x01)
+	if bankerByte := banker.ReadCode(0x5234); bankerByte != got[0] {
+		t.Fatalf("banker.ReadCode(0x5234) = 0x%02X, want aliased flash byte 0x%02X", bankerByte, got[0])
+	}
+	// Bank 0x0B wraps past 512 KB: 0x004000 + 10*0xC000 + 0x1234 = 0x07D234;
+	// Bank 0x0C wraps past 512 KB: 0x004000 + 11*0xC000 + 0x1234 = 0x089234 & 0x7FFFF = 0x009234.
+	raw[0x009234] = 0x77
+	cpu.SetRawSFR(mcs51.SFR_PSBANK, 0x0C)
+	if gotBank, gotFlash := banker.ReadCode(0x4000+0x1234), execFlashRead(cpu, 0x04, SPICmdReadData, 0, 0x089234)[0]; gotBank != 0x77 || gotFlash != 0x77 {
+		t.Fatalf("wrapped bank 0x0C parity: banker=0x%02X flash=0x%02X want=0x77", gotBank, gotFlash)
+	}
+
+	// 4-byte read wrapping past end of 512 KB wraps to 0x000000.
+	if wrap := execFlashRead(cpu, 0x04, SPICmdReadData, 0, 0x07FFFE); wrap != [4]byte{0xAA, 0xBB, 0x00, 0x40} {
+		t.Fatalf("wrapped read 0x07FFFE = %X, want AA BB 00 40", wrap)
+	}
+
+	// Page program at aliased 0x082000 writes 0x002000 and enters BUSY.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x09, SPICmdPageProgram, 0x082000, 0x55)
+	if fc.StatusReg&sr1Busy == 0 {
+		t.Fatal("aliased page program did not enter BUSY")
+	}
+	waitFlashReady(t, cpu)
+	if fc.Data[0x002000] != 0x55 {
+		t.Fatalf("aliased page program wrote Data[0x2000] = 0x%02X, want 0x55", fc.Data[0x002000])
+	}
+
+	// Sector erase at aliased 0x082000 erases 0x002000..0x002FFF.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x08, SPICmdSectorErase, 0x082345, 0)
+	waitFlashReady(t, cpu)
+	if fc.Data[0x002000] != 0xFF {
+		t.Fatalf("aliased sector erase left Data[0x2000] = 0x%02X, want 0xFF", fc.Data[0x002000])
+	}
+
+	// Non-power-of-two 192 KB image (enclosing 256 KB mask 0x3FFFF):
+	// tail [0x30000, 0x40000) reads 0xFF and drops program/erase without setting BUSY.
+	trunc := bytes.Repeat([]byte{0x5A}, 0x30000)
+	fcT := NewFlashController(FlashMedia{Data: trunc})
+	cpuT := mcs51.NewCPU(func(uint16) byte { return 0 })
+	fcT.AttachSFRs(cpuT)
+
+	if got := execFlashRead(cpuT, 0x04, SPICmdReadData, 0, 0x031000); got != [4]byte{0xFF, 0xFF, 0xFF, 0xFF} {
+		t.Fatalf("truncated tail read = %X, want FF FF FF FF", got)
+	}
+	if got := execFlashRead(cpuT, 0x04, SPICmdReadData, 0, 0x02FFFE); got != [4]byte{0x5A, 0x5A, 0xFF, 0xFF} {
+		t.Fatalf("boundary tail read = %X, want 5A 5A FF FF", got)
+	}
+	execFlashCmd(cpuT, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpuT, 0x09, SPICmdPageProgram, 0x031000, 0x11)
+	if fcT.StatusReg&(sr1Busy|sr1WEL) != 0 {
+		t.Fatalf("truncated tail program left SR1 = 0x%02X, want 0x00", fcT.StatusReg)
+	}
+	execFlashCmd(cpuT, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpuT, 0x08, SPICmdSectorErase, 0x031000, 0)
+	if fcT.StatusReg&(sr1Busy|sr1WEL) != 0 {
+		t.Fatalf("truncated tail erase left SR1 = 0x%02X, want 0x00", fcT.StatusReg)
+	}
+}
+
+func TestFlashPageProgramWrap256(t *testing.T) {
+	fc := NewFlashController(FlashMedia{Data: bytes.Repeat([]byte{0xFF}, 0x80000)})
+	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+	fc.AttachSFRs(cpu)
+
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashWrite4(cpu, 0x0C, SPICmdPageProgram, 0x0010FE, [4]byte{0xAA, 0x55, 0x12, 0x34})
+	waitFlashReady(t, cpu)
+
+	if fc.Data[0x10FE] != 0xAA || fc.Data[0x10FF] != 0x55 || fc.Data[0x1000] != 0x12 || fc.Data[0x1001] != 0x34 {
+		t.Fatalf("page wrap bytes = [%02X %02X %02X %02X], want AA 55 12 34",
+			fc.Data[0x10FE], fc.Data[0x10FF], fc.Data[0x1000], fc.Data[0x1001])
+	}
+	if fc.Data[0x1100] != 0xFF || fc.Data[0x1101] != 0xFF {
+		t.Fatalf("page wrap spilled into next page: [%02X %02X]", fc.Data[0x1100], fc.Data[0x1101])
+	}
+}
+
+func TestFlashBlockProtection(t *testing.T) {
+	const size = 0x80000 // 512 KB
+	setSR := func(cpu *mcs51.CPU, sr1, sr2 byte) {
+		execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+		execFlashWrite4(cpu, 0x1A, SPICmdWriteStatus, 0, [4]byte{sr1, sr2, 0, 0})
+		waitFlashReady(t, cpu)
+	}
+
+	cases := []struct {
+		name      string
+		sr1       byte
+		sr2       byte
+		wantStart int
+		wantEnd   int
+	}{
+		{"none", 0x00, 0x00, 0, 0},
+		{"cmp_all", 0x00, sr2CMP, 0, size},
+		{"bp7_all", 0x1C, 0x00, 0, size},
+		{"bp7_cmp_none", 0x1C, sr2CMP, 0, 0},
+		{"top_64k", 0x04, 0x00, size - 0x10000, size},
+		{"top_128k", 0x08, 0x00, size - 0x20000, size},
+		{"bottom_64k", sr1TB | 0x04, 0x00, 0, 0x10000},
+		{"bottom_256k", sr1TB | 0x0C, 0x00, 0, 0x40000},
+		{"bottom_64k_cmp", sr1TB | 0x04, sr2CMP, 0x10000, size},
+		{"top_64k_cmp", 0x04, sr2CMP, 0, size - 0x10000},
+		{"sec_top_4k", sr1SEC | 0x04, 0x00, size - 0x1000, size},
+		{"sec_top_8k", sr1SEC | 0x08, 0x00, size - 0x2000, size},
+		{"sec_top_16k", sr1SEC | 0x0C, 0x00, size - 0x4000, size},
+		{"sec_top_32k_bp4", sr1SEC | 0x10, 0x00, size - 0x8000, size},
+		{"sec_top_32k_bp5", sr1SEC | 0x14, 0x00, size - 0x8000, size},
+		{"sec_top_32k_bp6", sr1SEC | 0x18, 0x00, size - 0x8000, size},
+		{"sec_bottom_4k", sr1SEC | sr1TB | 0x04, 0x00, 0, 0x1000},
+		{"sec_bottom_32k_cmp", sr1SEC | sr1TB | 0x10, sr2CMP, 0x8000, size},
+	}
+
+	for _, tc := range cases {
+		t.Run("range/"+tc.name, func(t *testing.T) {
+			fc := NewFlashController(FlashMedia{Data: bytes.Repeat([]byte{0xFF}, size)})
+			cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+			fc.AttachSFRs(cpu)
+			setSR(cpu, tc.sr1, tc.sr2)
+			gotStart, gotEnd := fc.protectedRange()
+			if gotStart != tc.wantStart || gotEnd != tc.wantEnd {
+				t.Fatalf("protectedRange(SR1=0x%02X, SR2=0x%02X) = [0x%X, 0x%X), want [0x%X, 0x%X)",
+					tc.sr1, tc.sr2, gotStart, gotEnd, tc.wantStart, tc.wantEnd)
+			}
+		})
+	}
+
+	// Enforce rejection on PageProgram, SectorErase, partial-overlap BlockErase, and ChipErase,
+	// while permitting unprotected regions.
+	fc := NewFlashController(FlashMedia{Data: bytes.Repeat([]byte{0xFF}, size)})
+	fc.Data[0x70000] = 0x5A
+	fc.Data[0x6F000] = 0x5A
+	fc.Data[0x10000] = 0x5A
+	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+	fc.AttachSFRs(cpu)
+	setSR(cpu, 0x04, 0x00) // Top 64 KB protected: [0x70000, 0x80000)
+
+	// Protected page program dropped without BUSY.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x09, SPICmdPageProgram, 0x70000, 0x11)
+	if fc.Data[0x70000] != 0x5A || fc.StatusReg&(sr1Busy|sr1WEL) != 0 {
+		t.Fatalf("protected page program: data=0x%02X SR1=0x%02X", fc.Data[0x70000], fc.StatusReg)
+	}
+
+	// Protected 4 KB sector erase dropped without BUSY.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x08, SPICmdSectorErase, 0x70000, 0)
+	if fc.Data[0x70000] != 0x5A || fc.StatusReg&(sr1Busy|sr1WEL) != 0 {
+		t.Fatalf("protected sector erase: data=0x%02X SR1=0x%02X", fc.Data[0x70000], fc.StatusReg)
+	}
+
+	// Partial-overlap 32 KB block erase [0x68000, 0x70000) does NOT overlap [0x70000, 0x80000) -> succeeds.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x08, SPICmdBlockErase32, 0x68000, 0)
+	waitFlashReady(t, cpu)
+	if fc.Data[0x6F000] != 0xFF || fc.Data[0x70000] != 0x5A {
+		t.Fatalf("adjacent block erase: 0x6F000=0x%02X 0x70000=0x%02X", fc.Data[0x6F000], fc.Data[0x70000])
+	}
+
+	// Unprotected page program succeeds.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x09, SPICmdPageProgram, 0x10000, 0x0A)
+	waitFlashReady(t, cpu)
+	if fc.Data[0x10000] != 0x0A {
+		t.Fatalf("unprotected page program wrote 0x%02X, want 0x0A", fc.Data[0x10000])
+	}
+
+	// Partial-overlap 64 KB block erase under Bottom 4 KB protection is rejected.
+	setSR(cpu, sr1SEC|sr1TB|0x04, 0x00) // [0x00000, 0x01000) protected
+	fc.Data[0x0F000] = 0x5A
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x08, SPICmdBlockErase64, 0x00000, 0)
+	if fc.Data[0x0F000] != 0x5A || fc.StatusReg&(sr1Busy|sr1WEL) != 0 {
+		t.Fatalf("overlapping 64 KB block erase: data=0x%02X SR1=0x%02X", fc.Data[0x0F000], fc.StatusReg)
+	}
+
+	// Chip erase rejected when any region is protected.
+	execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+	execFlashCmd(cpu, 0x18, SPICmdChipErase, 0, 0)
+	if fc.Data[0x10000] != 0x0A || fc.StatusReg&(sr1Busy|sr1WEL) != 0 {
+		t.Fatalf("protected chip erase: data=0x%02X SR1=0x%02X", fc.Data[0x10000], fc.StatusReg)
+	}
+}
+
+func TestFlashWRENPrecedenceOverVolSRWriteEn(t *testing.T) {
+	fc := NewFlashController(FlashMedia{Data: bytes.Repeat([]byte{0xFF}, 0x80000)})
+	cpu := mcs51.NewCPU(func(uint16) byte { return 0 })
+	fc.AttachSFRs(cpu)
+
+	// WREN (0x06) followed by 0x50 followed by 0x01/0x31/0x11 must perform a non-volatile write
+	// that enters BUSY, clears WEL, and persists across Reset.
+	for _, tc := range []struct {
+		name string
+		cmd  byte
+		val  byte
+		read func() byte
+	}{
+		{"SR1", SPICmdWriteStatus, 0x04, func() byte { return execFlashRead(cpu, 0x11, SPICmdReadStatus, 0, 0)[0] }},
+		{"SR2", SPICmdWriteStatus2, 0x02, func() byte { return execFlashRead(cpu, 0x11, SPICmdReadStatus2, 0, 0)[0] }},
+		{"SR3", SPICmdWriteStatus3, 0x64, func() byte { return execFlashRead(cpu, 0x11, SPICmdReadStatus3, 0, 0)[0] }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			execFlashCmd(cpu, 0x18, SPICmdWriteEnable, 0, 0)
+			execFlashCmd(cpu, 0x18, SPICmdVolSRWriteEn, 0, 0)
+			if fc.volSRWriteEn {
+				t.Fatal("0x50 armed volSRWriteEn while WEL was set")
+			}
+			execFlashCmd(cpu, 0x19, tc.cmd, 0, tc.val)
+			if fc.StatusReg&sr1Busy == 0 {
+				t.Fatalf("%s write after WREN+0x50 did not enter BUSY (treated as volatile)", tc.name)
+			}
+			if fc.StatusReg&sr1WEL != 0 {
+				t.Fatalf("%s write after WREN+0x50 left WEL set", tc.name)
+			}
+			waitFlashReady(t, cpu)
+			fc.Reset()
+			if got := tc.read(); got != tc.val {
+				t.Fatalf("%s after Reset = 0x%02X, want NV 0x%02X", tc.name, got, tc.val)
+			}
+		})
+	}
+
+	// Standalone 0x50 (without WREN) still performs a volatile write cleared by Reset or WRDI.
+	execFlashCmd(cpu, 0x18, SPICmdVolSRWriteEn, 0, 0)
+	if !fc.volSRWriteEn {
+		t.Fatal("standalone 0x50 did not set volSRWriteEn")
+	}
+	execFlashCmd(cpu, 0x18, SPICmdWriteDisable, 0, 0)
+	if fc.volSRWriteEn {
+		t.Fatal("WRDI did not clear volSRWriteEn")
 	}
 }

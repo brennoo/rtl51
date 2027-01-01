@@ -13,9 +13,14 @@ import (
 
 func TestAssembleFullFlashPureNoVendorNVRAM(t *testing.T) {
 	update := makeSyntheticUpdate(t, syntheticUpdateOpts{b1Fill: new(byte(0x11)), b2Fill: new(byte(0x22)), b3Fill: new(byte(0x33))})
-	full, err := assembleFullFlash(update)
+	full, patches, err := assembleFullFlash(update)
 	if err != nil {
 		t.Fatalf("assembleFullFlash: %v", err)
+	}
+	if len(patches) != 2 ||
+		patches[0].Kind != FlashPatchVectorStubs || !patches[0].SyntheticCode || patches[0].Offset != 2 || patches[0].Length != 0x5E ||
+		patches[1].Kind != FlashPatchHandoffStub || !patches[1].SyntheticCode || patches[1].Offset != 2+0x80 || patches[1].Length != 6 {
+		t.Fatalf("unexpected assembleFullFlash patches: %+v", patches)
 	}
 	if len(full) != 0x200000 {
 		t.Fatalf("len(full) = 0x%X, want 0x200000", len(full))
@@ -86,6 +91,19 @@ func TestProfileCapabilitySegregation(t *testing.T) {
 		if _, ok := full.(LiveIPReader); !ok {
 			t.Errorf("%T must implement LiveIPReader", full)
 		}
+		if _, ok := full.(WriteSectorProvider); !ok {
+			t.Errorf("%T must implement WriteSectorProvider", full)
+		}
+	}
+
+	if _, ok := any(rtlPlaygroundProfile{}).(FlashProvisioner); !ok {
+		t.Errorf("%T must implement FlashProvisioner", rtlPlaygroundProfile{})
+	}
+	if _, ok := any(rtlPlaygroundProfile{}).(WriteSectorProvider); !ok {
+		t.Errorf("%T must implement WriteSectorProvider", rtlPlaygroundProfile{})
+	}
+	if _, ok := any(unmanagedProfile{}).(WriteSectorProvider); ok {
+		t.Errorf("%T should not implement WriteSectorProvider", unmanagedProfile{})
 	}
 
 	for _, p := range []Profile{rtlPlaygroundProfile{}, unmanagedProfile{}} {
@@ -95,15 +113,15 @@ func TestProfileCapabilitySegregation(t *testing.T) {
 		if _, ok := any(p).(UpdateSeeder); ok {
 			t.Errorf("%T should not implement UpdateSeeder", p)
 		}
-		if _, ok := any(p).(FlashProvisioner); ok {
-			t.Errorf("%T should not implement FlashProvisioner", p)
-		}
 		if _, ok := any(p).(BoardResolver); ok {
 			t.Errorf("%T should not implement BoardResolver", p)
 		}
 		if _, ok := any(p).(LiveIPReader); ok {
 			t.Errorf("%T should not implement LiveIPReader", p)
 		}
+	}
+	if _, ok := any(unmanagedProfile{}).(FlashProvisioner); ok {
+		t.Errorf("%T should not implement FlashProvisioner", unmanagedProfile{})
 	}
 }
 
@@ -235,6 +253,14 @@ func TestProvisionFlash(t *testing.T) {
 			if raw[0] != 0x00 {
 				t.Fatal("ProvisionFlash aliased input slice")
 			}
+			if tc.info.Profile == ProfileRTLPlayground {
+				if len(img.Data) != rtlPlaygroundMinFlashSize {
+					t.Fatalf("RTLPlayground flash len = 0x%X, want 0x%X", len(img.Data), rtlPlaygroundMinFlashSize)
+				}
+				if slices.ContainsFunc(img.Data[len(raw):], func(b byte) bool { return b != 0xFF }) {
+					t.Fatal("RTLPlayground padded tail contains non-0xFF bytes")
+				}
+			}
 			if img.UID != tc.wantUID {
 				t.Fatalf("UID = %x, want %x", img.UID, tc.wantUID)
 			}
@@ -259,8 +285,19 @@ func TestProvisionFlash(t *testing.T) {
 			if img.SecReg != wantSecReg {
 				t.Fatalf("SecReg[0] mismatch: got %x want %x", img.SecReg[0][:80], wantSecReg[0][:80])
 			}
-			if len(img.Patches) != 0 {
-				t.Fatalf("unexpected pre-boot patches for %s: %v", tc.name, img.Patches)
+			if tc.algo == OTPAlgoNone {
+				if len(img.Patches) != 0 {
+					t.Fatalf("unexpected pre-boot patches for %s: %v", tc.name, img.Patches)
+				}
+			} else {
+				wantLen := 16
+				if tc.hexOTP {
+					wantLen = 64
+				}
+				if len(img.Patches) != 1 || img.Patches[0].Kind != FlashPatchOTPProvision ||
+					img.Patches[0].Offset != 0 || img.Patches[0].Length != wantLen || img.Patches[0].SyntheticCode {
+					t.Fatalf("unexpected OTP patches for %s: %+v (want len=%d)", tc.name, img.Patches, wantLen)
+				}
 			}
 		})
 	}
@@ -409,5 +446,143 @@ func TestFlashImageApplyPatchBounds(t *testing.T) {
 	}
 	if !bytes.Equal(img.Data, []byte{0x10, 0x99, 0x88, 0x40}) || len(img.Patches) != 1 || img.Patches[0].String() != "updated" {
 		t.Fatalf("unexpected state after valid applyPatch: Data=%x Patches=%+v", img.Data, img.Patches)
+	}
+}
+
+func TestLegitimateWriteSectors(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		profile   ProfileID
+		wantCount int
+	}{
+		{"oem", ProfileRealtekOEM, 4},
+		{"tplink", ProfileTPLinkEasySmart, 3},
+		{"rtlplayground", ProfileRTLPlayground, 2},
+		{"unmanaged", ProfileUnmanaged, 0},
+		{"unknown", ProfileUnknown, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sectors := LegitimateWriteSectors(ImageInfo{Profile: tc.profile})
+			if len(sectors) != tc.wantCount {
+				t.Fatalf("len(sectors) = %d, want %d (%+v)", len(sectors), tc.wantCount, sectors)
+			}
+			prevEnd := -1
+			for _, s := range sectors {
+				if s.Start < 0 || s.Start&0xFFF != 0 || s.Length <= 0 || s.Length&0xFFF != 0 || s.Purpose == "" {
+					t.Fatalf("invalid sector range: %+v", s)
+				}
+				if s.Start < prevEnd {
+					t.Fatalf("sectors not sorted and non-overlapping: %+v (prevEnd=0x%X)", sectors, prevEnd)
+				}
+				prevEnd = s.Start + s.Length
+			}
+			// Mutating returned slice must not affect subsequent calls.
+			if len(sectors) > 0 {
+				sectors[0].Start = 0xDEADBEEF
+				if got := LegitimateWriteSectors(ImageInfo{Profile: tc.profile})[0].Start; got == 0xDEADBEEF {
+					t.Fatal("LegitimateWriteSectors aliased internal slice")
+				}
+			}
+		})
+	}
+}
+
+func TestFlashPatchRecordFullFlow(t *testing.T) {
+	// OEM update -> ExpandUpdateToFull -> OverrideMAC -> ProvisionFlash carries all patches forward.
+	upd := makeSyntheticUpdate(t, syntheticUpdateOpts{b1Fill: new(byte(0x11)), b2Fill: new(byte(0x22)), b3Fill: new(byte(0x33))})
+	updInfo, err := Inspect(upd, "oem-upd.bin")
+	if err != nil {
+		t.Fatalf("Inspect(upd): %v", err)
+	}
+	full, fullInfo, err := ExpandUpdateToFull(upd)
+	if err != nil {
+		t.Fatalf("ExpandUpdateToFull: %v", err)
+	}
+	if len(fullInfo.Patches) != 4 ||
+		fullInfo.Patches[0].Kind != FlashPatchVectorStubs || !fullInfo.Patches[0].SyntheticCode ||
+		fullInfo.Patches[1].Kind != FlashPatchHandoffStub || !fullInfo.Patches[1].SyntheticCode ||
+		fullInfo.Patches[2].Kind != FlashPatchSeededMAC || fullInfo.Patches[2].SyntheticCode ||
+		fullInfo.Patches[3].Kind != FlashPatchSeededPSE || fullInfo.Patches[3].SyntheticCode {
+		t.Fatalf("ExpandUpdateToFull patches = %+v", fullInfo.Patches)
+	}
+
+	// OverrideMAC on update records vector + handoff + seeded MAC + seeded PSE + mac-override.
+	overrideMAC := net.HardwareAddr{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
+	over, overInfo, err := OverrideMAC(upd, updInfo, overrideMAC)
+	if err != nil {
+		t.Fatalf("OverrideMAC(upd): %v", err)
+	}
+	if len(overInfo.Patches) != 5 || overInfo.Patches[4].Kind != FlashPatchMACOverride ||
+		overInfo.Patches[4].Offset != ConfigMACOffset || overInfo.Patches[4].Length != 6 {
+		t.Fatalf("OverrideMAC(upd) patches = %+v", overInfo.Patches)
+	}
+
+	// Re-applying the exact same MAC records no extra patch.
+	_, sameInfo, err := OverrideMAC(over, overInfo, overrideMAC)
+	if err != nil {
+		t.Fatalf("OverrideMAC(same): %v", err)
+	}
+	if len(sameInfo.Patches) != 5 {
+		t.Fatalf("OverrideMAC(same) appended duplicate patch: %+v", sameInfo.Patches)
+	}
+
+	// ProvisionFlash preserves prior patches (and adds OTP when set).
+	prov, err := ProvisionFlash(full, fullInfo)
+	if err != nil {
+		t.Fatalf("ProvisionFlash: %v", err)
+	}
+	if len(prov.Patches) != 4 {
+		t.Fatalf("ProvisionFlash dropped prior patches: %+v", prov.Patches)
+	}
+	fullInfo.OTPAlgo = OTPAlgoV1_1
+	provOTP, err := ProvisionFlash(full, fullInfo)
+	if err != nil {
+		t.Fatalf("ProvisionFlash(OTP): %v", err)
+	}
+	if len(provOTP.Patches) != 5 || provOTP.Patches[4].Kind != FlashPatchOTPProvision {
+		t.Fatalf("ProvisionFlash(OTP) patches = %+v", provOTP.Patches)
+	}
+}
+
+func TestInvalidNVRAMMACRejectedOEMAndTPLink(t *testing.T) {
+	badMACs := [][]byte{
+		{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+		{0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+		{0x01, 0x00, 0x5E, 0x00, 0x00, 0x01},
+	}
+
+	for _, tc := range []struct {
+		name     string
+		magic    uint32
+		reserved uint32
+	}{
+		{"oem", HeaderMagic, HeaderReserved},
+		{"tplink", 0x12341085, 0x332255FF},
+	} {
+		upd := makeSyntheticUpdate(t, syntheticUpdateOpts{
+			magic:    tc.magic,
+			reserved: tc.reserved,
+			b1Fill:   new(byte(0x11)),
+			b2Fill:   new(byte(0x22)),
+			b3Fill:   new(byte(0x33)),
+		})
+		baseFull, _, err := ExpandUpdateToFull(upd)
+		if err != nil {
+			t.Fatalf("%s ExpandUpdateToFull: %v", tc.name, err)
+		}
+		for _, bad := range badMACs {
+			img := bytes.Clone(baseFull)
+			copy(img[ConfigMACOffset:ConfigMACOffset+6], bad)
+			info, err := Inspect(img, tc.name+".bin")
+			if err != nil {
+				t.Fatalf("%s Inspect(%x): %v", tc.name, bad, err)
+			}
+			if info.MAC != nil {
+				t.Fatalf("%s accepted invalid NVRAM MAC %x as %v", tc.name, bad, info.MAC)
+			}
+			if info.MACOffset != ConfigMACOffset {
+				t.Fatalf("%s cleared MACOffset to 0x%X, want 0x%X", tc.name, info.MACOffset, ConfigMACOffset)
+			}
+		}
 	}
 }

@@ -475,8 +475,8 @@ func TestBootEmulatorTPLinkPatchNoticeAndWriteFlashWarning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("machine.New: %v", err)
 	}
-	if len(m.FlashPatches) != 3 {
-		t.Fatalf("m.FlashPatches = %v, want 3 entries", m.FlashPatches)
+	if len(m.FlashPatches) != 7 {
+		t.Fatalf("m.FlashPatches = %v, want 7 entries", m.FlashPatches)
 	}
 
 	outPath := filepath.Join(t.TempDir(), "persisted.bin")
@@ -492,7 +492,9 @@ func TestBootEmulatorTPLinkPatchNoticeAndWriteFlashWarning(t *testing.T) {
 
 	stderr := errBuf.String()
 	for _, want := range []string{
-		"[rtl51] Notice: applied 3 in-memory pre-boot flash patch(es) (input file is unchanged):",
+		"[rtl51] Notice: applied 7 in-memory pre-boot flash patch(es) (input file is unchanged):",
+		"vector stubs",
+		"handoff stub",
 		"PUBLICKEYBLOB",
 		"0x1FC026..0x1FC0A5",
 		"runtime header checksum",

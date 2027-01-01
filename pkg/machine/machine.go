@@ -117,7 +117,7 @@ func New(rawImage []byte, info firmware.ImageInfo, opts Options) (*Machine, erro
 		Tracer:      opts.Tracer,
 		Unsupported: opts.Unsupported,
 	}
-	if len(info.MAC) == 6 {
+	if len(info.MAC) == 6 && info.MAC[0]&1 == 0 && ([6]byte(info.MAC) != [6]byte{}) {
 		fabCfg.SwitchMAC = [6]byte(info.MAC)
 	}
 	fab, err := desc.FabricCtor(fabCfg, fabric.Callbacks{

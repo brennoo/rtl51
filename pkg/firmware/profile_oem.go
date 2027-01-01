@@ -55,7 +55,9 @@ func (oemProfile) PopulateInfo(data []byte, info *ImageInfo) {
 
 	if info.Kind == ImageKindFullManaged && len(data) >= configWebDumbOffset+2 {
 		info.MACOffset = ConfigMACOffset
-		info.MAC = bytes.Clone(data[ConfigMACOffset : ConfigMACOffset+6])
+		if mac := data[ConfigMACOffset : ConfigMACOffset+6]; isValidUnicastMAC(mac) {
+			info.MAC = bytes.Clone(mac)
+		}
 		info.WebDumbMode = new([2]byte{data[configWebDumbOffset], data[configWebDumbOffset+1]})
 		if ip, _, ok := readFlashConfigIP(oemConfigMagic, data, ConfigUserOffset, false, false); ok {
 			info.IP = net.IPv4(ip[0], ip[1], ip[2], ip[3])
@@ -63,15 +65,37 @@ func (oemProfile) PopulateInfo(data []byte, info *ImageInfo) {
 	}
 }
 
-func (oemProfile) SeedExpandedNVRAM(full []byte, _ ImageInfo) error {
+func (oemProfile) SeedExpandedNVRAM(full []byte, _ ImageInfo) ([]FlashPatch, error) {
 	// Populate default MAC at 0x1FC000 and Hasivo factory PSE config (valid=1, bt_no=1, power_bank=100W) at 0x1FC028.
 	copy(full[ConfigMACOffset:ConfigMACOffset+6], []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF})
 	copy(full[configHSPSEOffset:configHSPSEOffset+9], []byte{0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x64})
-	return nil
+	return []FlashPatch{
+		{
+			Kind:    FlashPatchSeededMAC,
+			Offset:  ConfigMACOffset,
+			Length:  6,
+			Summary: fmt.Sprintf("seeded default MAC AA:BB:CC:DD:EE:FF at flash 0x%06X..0x%06X", ConfigMACOffset, ConfigMACOffset+5),
+		},
+		{
+			Kind:    FlashPatchSeededPSE,
+			Offset:  configHSPSEOffset,
+			Length:  9,
+			Summary: fmt.Sprintf("seeded default Hasivo PSE config at flash 0x%06X..0x%06X", configHSPSEOffset, configHSPSEOffset+8),
+		},
+	}, nil
+}
+
+func (oemProfile) LegitimateWriteSectors(_ ImageInfo) []FlashSectorRange {
+	return []FlashSectorRange{
+		{Start: 0x1F9000, Length: 0x2000, Purpose: "oem-logo-nvram"},
+		{Start: 0x1FC000, Length: 0x1000, Purpose: "factory-mac-nvram"},
+		{Start: 0x1FD000, Length: 0x1000, Purpose: "factory-branding-nvram"},
+		{Start: 0x1FE000, Length: 0x2000, Purpose: "user-config-nvram"},
+	}
 }
 
 func (oemProfile) ProvisionFlash(raw []byte, info ImageInfo) (FlashImage, error) {
-	img := defaultFlashImage(raw)
+	img := defaultFlashImage(raw, info.Patches)
 	img.SecRegZeroAlias = true
 	if err := provisionOTP(&img, info.OTPAlgo); err != nil {
 		return FlashImage{}, err

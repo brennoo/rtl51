@@ -220,10 +220,11 @@ func validateUpdateLayout(update []byte) error {
 }
 
 // assembleFullFlash lays out a standalone 3-block update image into a 2 MB full flash image
-// with minimal LJMP vector forwarding stubs and zero vendor NVRAM writes.
-func assembleFullFlash(update []byte) ([]byte, error) {
+// with minimal LJMP vector forwarding stubs and zero vendor NVRAM writes, returning FlashPatch
+// records for the emulator-authored code ranges.
+func assembleFullFlash(update []byte) ([]byte, []FlashPatch, error) {
 	if err := validateUpdateLayout(update); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	full := bytes.Repeat([]byte{0xFF}, 0x200000)
@@ -255,6 +256,23 @@ func assembleFullFlash(update []byte) ([]byte, error) {
 		full[off+2] = byte(vec)
 	}
 
+	patches := []FlashPatch{
+		{
+			Kind:          FlashPatchVectorStubs,
+			Offset:        2 + int(mcs51.VecReset),
+			Length:        int(mcs51.VecExt5) + 3,
+			SyntheticCode: true,
+			Summary:       fmt.Sprintf("synthesized LJMP interrupt vector stubs at flash 0x%06X..0x%06X (CODE 0x0000..0x%04X)", 2+int(mcs51.VecReset), 2+int(mcs51.VecExt5)+2, mcs51.VecExt5+2),
+		},
+		{
+			Kind:          FlashPatchHandoffStub,
+			Offset:        2 + 0x0080,
+			Length:        6,
+			SyntheticCode: true,
+			Summary:       "synthesized bootloader handoff stub at flash 0x000082..0x000087 (CODE 0x0080..0x0085)",
+		},
+	}
+
 	// Place PayloadBlock1 (Runtime Common 0x1000..0x3FFD) at 0x001002.
 	b1 := update[UpdatePayloadBlock1Offset : UpdatePayloadBlock1Offset+PayloadBlock1Length]
 	copy(full[FullPayloadBlock1Offset:FullPayloadBlock1Offset+PayloadBlock1Length], b1)
@@ -267,5 +285,5 @@ func assembleFullFlash(update []byte) ([]byte, error) {
 	b3 := update[UpdatePayloadBlock3Offset:]
 	copy(full[FullPayloadBlock3Offset:FullPayloadBlock3Offset+len(b3)], b3)
 
-	return full, nil
+	return full, patches, nil
 }
