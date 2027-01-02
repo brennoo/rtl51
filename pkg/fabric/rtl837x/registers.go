@@ -646,6 +646,11 @@ func (a *ASIC) readPHY(phyID, dev, reg uint32) uint16 {
 			return phyIDRTL8221B
 		}
 	}
+	// RTL8224 chip ID probed by RTLPlayground on RTL8373 boards; low half (0x0004) is UNCERTAIN, left at 0.
+	// Gating explicitly on ModelRTL8373 (excluding RTL8372, whose chip ports are 3..8) is UNCERTAIN — unprobed at SMI PHY 0 on RTL8372 silicon.
+	if chip.ModelRTL8373.Matches(a.chipID) && phyID == rtl8224PHYAddr && dev == rtl8224DevChipID && reg == rtl8224RegChipIDHi {
+		return rtl8224ChipID
+	}
 	// Handle indirect PHY SRAM reads via dev=31, reg=0xA438 (addr in 0xA436)
 	if dev == 31 && reg == 0xA438 {
 		sramAddr := uint32(a.PHYRegs[(phyID<<24)|(31<<16)|0xA436])

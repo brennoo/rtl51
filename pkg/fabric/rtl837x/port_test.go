@@ -912,3 +912,61 @@ func TestPHYStatusRegister0xA434(t *testing.T) {
 		t.Fatalf("SFR soc.ExecReadSMI 0xA434 = 0x%04X, want 0x021C", gotSFR)
 	}
 }
+
+func TestRTL8224ChipIDProbe(t *testing.T) {
+	a := NewASIC(0)
+	if got := a.ReadSMI(rtl8224PHYAddr, rtl8224DevChipID, rtl8224RegChipIDHi); got != rtl8224ChipID {
+		t.Fatalf("RTL8373 RTL8224 chip ID hi = %#04x, want %#04x", got, rtl8224ChipID)
+	}
+	if got := a.ReadSMI(rtl8224PHYAddr, rtl8224DevChipID, rtl8224RegChipIDLo); got != 0 {
+		t.Fatalf("RTL8373 RTL8224 chip ID lo = %#04x, want 0", got)
+	}
+
+	// Read-only ID register: readPHY returns rtl8224ChipID regardless of prior SMI writes.
+	a.WriteSMI(1<<rtl8224PHYAddr, rtl8224DevChipID, rtl8224RegChipIDHi, 0x1234)
+	if got := a.ReadSMI(rtl8224PHYAddr, rtl8224DevChipID, rtl8224RegChipIDHi); got != rtl8224ChipID {
+		t.Fatalf("after WriteSMI, RTL8224 chip ID hi = %#04x, want %#04x", got, rtl8224ChipID)
+	}
+	if got := a.ReadSMI(1, rtl8224DevChipID, rtl8224RegChipIDHi); got != 0 {
+		t.Fatalf("RTL8373 PHY 1 chip ID hi = %#04x, want 0", got)
+	}
+
+	a.Reset()
+	if got := a.ReadSMI(rtl8224PHYAddr, rtl8224DevChipID, rtl8224RegChipIDHi); got != rtl8224ChipID {
+		t.Fatalf("after Reset(), RTL8224 chip ID hi = %#04x, want %#04x", got, rtl8224ChipID)
+	}
+
+	// Explicit ModelRTL8373 gate excludes RTL8372 and unknown chip IDs.
+	for _, id := range []uint32{chip8372, 0x83790000} {
+		other := NewASIC(id)
+		if got := other.ReadSMI(rtl8224PHYAddr, rtl8224DevChipID, rtl8224RegChipIDHi); got != 0 {
+			t.Fatalf("chip %#08x RTL8224 chip ID hi = %#04x, want 0", id, got)
+		}
+		if got := other.ReadSMI(rtl8224PHYAddr, rtl8224DevChipID, rtl8224RegChipIDLo); got != 0 {
+			t.Fatalf("chip %#08x RTL8224 chip ID lo = %#04x, want 0", id, got)
+		}
+	}
+
+	// 0x7B20 bits 21/22 select external RTL8221B only on ports 3 and 8, leaving PHY 0 unaffected.
+	a.WriteReg(RegSDSModeSel, sds0ExtPHYBit|sds1ExtPHYBit)
+	if got := a.ReadSMI(rtl8224PHYAddr, rtl8224DevChipID, rtl8224RegChipIDHi); got != rtl8224ChipID {
+		t.Fatalf("with 0x7B20 ext PHY bits set, RTL8224 chip ID hi = %#04x, want %#04x", got, rtl8224ChipID)
+	}
+	if got := a.ReadSMI(3, 1, 0x0003); got != phyIDRTL8221B {
+		t.Fatalf("with 0x7B20 ext PHY bits set, port 3 PHY ID = %#04x, want %#04x", got, phyIDRTL8221B)
+	}
+
+	// Verify SFR soc.ExecReadSMI path once.
+	code := []byte{0x75, soc.SFR_EXEC_GO, soc.ExecReadSMI} // MOV 0xA0, #ExecReadSMI
+	cpu := mcs51.NewCPU(func(pc uint16) byte { return code[pc] })
+	a.AttachSFRs(cpu)
+	cpu.SetRawSFR(soc.SFR_SMI_REG_H, rtl8224RegChipIDHi>>8)
+	cpu.SetRawSFR(soc.SFR_SMI_REG_L, rtl8224RegChipIDHi&0xFF)
+	cpu.SetRawSFR(soc.SFR_SMI_DEV, rtl8224DevChipID<<3|2)
+	cpu.SetRawSFR(soc.SFR_DATA_16, rtl8224PHYAddr)
+	cpu.Step()
+	gotSFR := uint16(cpu.RawSFR(soc.SFR_DATA_8))<<8 | uint16(cpu.RawSFR(soc.SFR_DATA_0))
+	if gotSFR != rtl8224ChipID {
+		t.Fatalf("SFR soc.ExecReadSMI RTL8224 chip ID = %#04x, want %#04x", gotSFR, rtl8224ChipID)
+	}
+}
