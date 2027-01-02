@@ -130,6 +130,9 @@ const (
 	irqPrioHigh    byte = 1 << 1
 	irqPrioHighest byte = 1 << 2
 
+	postStepReset byte = 1 << 0 // deferred Reset() requested from inside Step()
+	postStepEdge  byte = 1 << 1 // guest edge-map instrumentation active
+
 	movxBaseCycles = 2 // MOVX takes these plus the CKCON stretch
 	vectorCycles   = 4 // the LCALL the core inserts to reach an interrupt vector
 	cyclesPerClk12 = 3 // instruction cycles (four clocks each) per clk/12 timer tick
@@ -272,7 +275,7 @@ type CPU struct {
 	serial0TXRemaining uint64 // instruction cycles remaining in Serial Port 0 TX shift register; 0 = idle
 	serial0TXSkipStep  bool   // armed when StartSerial0TX runs inside Step(); consumed once by advanceTimers
 	inStep             bool   // true while CPU.Step() is executing an opcode
-	pendingReset       bool   // deferred Reset() requested from inside Step()
+	postStep           byte   // bitmask of postStepReset | postStepEdge checked once after each opcode
 
 	// External pin state inputs (idle high when false for active-low int0_n/int1_n).
 	int0Low bool
@@ -288,6 +291,13 @@ type CPU struct {
 	stepFaults    StepFault
 	stepIRQTaken  bool
 	stepIRQVector uint16
+
+	// Optional guest edge-map instrumentation (excluded from WriteStateHash and Snapshot).
+	edgeMap     []byte
+	edgeMask    uint
+	isrEdgeMap  []byte
+	isrEdgeMask uint
+	edgePrev    [4]uint32
 }
 
 // NewCPU creates and resets a DW8051 CPU instance.
@@ -304,7 +314,7 @@ func NewCPU(codeReader CodeBankReader) *CPU {
 // is deferred until the end of the current instruction.
 func (c *CPU) Reset() {
 	if c.inStep {
-		c.pendingReset = true
+		c.postStep |= postStepReset
 		return
 	}
 	c.resetNow()
@@ -313,8 +323,10 @@ func (c *CPU) Reset() {
 func (c *CPU) resetNow() {
 	c.PC = VecReset
 	c.irqActiveMask, c.irqInhibit, c.clk12 = 0, false, 0
-	c.serial0TXRemaining, c.serial0TXSkipStep, c.pendingReset = 0, false, false
+	c.serial0TXRemaining, c.serial0TXSkipStep = 0, false
+	c.postStep &^= postStepReset
 	c.halted = false
+	c.ResetEdgeState()
 	c.SFR = sfrSetMask
 	c.SFR[SFR_SP-0x80] = 0x07
 	c.SFR[SFR_P0-0x80] = 0xFF
@@ -1438,6 +1450,9 @@ func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, detected uint16, highP
 func (c *CPU) dispatchISR(vec uint16, prioBit byte) {
 	c.SFR[SFR_PCON-0x80] &^= pconIdle // Any enabled interrupt wakes the CPU from Idle Mode (PCON.0).
 	c.irqActiveMask |= prioBit
+	if len(c.isrEdgeMap) != 0 {
+		c.recordISREntry(vec)
+	}
 	if c.trackStep {
 		c.stepIRQTaken = true
 		c.stepIRQVector = vec

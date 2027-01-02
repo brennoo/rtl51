@@ -44,3 +44,28 @@ func BenchmarkCPUStepHotLoop(b *testing.B) {
 	}
 	b.ReportMetric(float64(cpu.Cycles)/float64(b.N), "cycles/op")
 }
+
+func BenchmarkCPUStepHotLoopEdgeMap(b *testing.B) {
+	rom := hotLoopROM()
+	cpu := NewCPU(func(pc uint16) byte {
+		return rom[pc&0x3FFF]
+	})
+	cpu.SetCodeWindows(&rom, nil)
+	edgeMap := make([]byte, 65536)
+	if err := cpu.SetEdgeMap(edgeMap); err != nil {
+		b.Fatal(err)
+	}
+
+	cpu.WriteDirect(SFR_TMOD, 0x11)
+	cpu.WriteDirect(SFR_TCON, 0x10)
+	cpu.WriteDirect(SFR_RCAP2H, 0xFF)
+	cpu.WriteDirect(SFR_RCAP2L, 0xBD)
+	cpu.WriteDirect(SFR_T2CON, 0x34)
+	cpu.WriteDirect(SFR_SCON, 0x52) // Mode 1, REN=1, TI=1
+	cpu.WriteDirect(SFR_IE, 0x82)   // EA=1, ET0=1, ES0=0
+
+	for b.Loop() {
+		cpu.Step()
+	}
+	b.ReportMetric(float64(cpu.Cycles)/float64(b.N), "cycles/op")
+}
