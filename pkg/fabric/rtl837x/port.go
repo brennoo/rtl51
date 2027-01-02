@@ -78,6 +78,13 @@ const (
 	physrTXPauseBit  uint16 = 1 << 6
 	physrRXPauseBit  uint16 = 1 << 7
 	physrSpeedHShift        = 9
+
+	// RTL8224 PHY identity probed by RTLPlayground (phy_config_8224 in rtl837x_phy.c).
+	rtl8224PHYAddr            = 0      // RTL8224_PHY_ID
+	rtl8224DevChipID          = 30     // MMD 30 (vendor-specific)
+	rtl8224RegChipIDLo        = 0x0004 // RTL837X_REG_CHIP_ID low half (UNCERTAIN, left at 0)
+	rtl8224RegChipIDHi        = 0x0005 // RTL837X_REG_CHIP_ID upper half (0x8224)
+	rtl8224ChipID      uint16 = 0x8224
 )
 
 func linkSpeedForPeer(s soc.PortSpeed) uint32 {
