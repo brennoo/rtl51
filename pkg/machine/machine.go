@@ -434,6 +434,29 @@ func (m *Machine) SetStepHook(notify mcs51.StepNotify, fn func(mcs51.StepResult)
 	m.CPU.SetStepHook(notify, fn)
 }
 
+// SetEdgeMap installs a caller-owned power-of-two byte slice for main-line guest edge coverage.
+// Passing nil or an empty slice disables main-line recording with zero callback overhead.
+func (m *Machine) SetEdgeMap(buf []byte) error {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.CPU.SetEdgeMap(buf)
+}
+
+// SetISREdgeMap installs a caller-owned power-of-two byte slice for ISR guest edge coverage.
+// Passing nil or an empty slice suppresses ISR edge writes without polluting the main map.
+func (m *Machine) SetISREdgeMap(buf []byte) error {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return m.CPU.SetISREdgeMap(buf)
+}
+
+// ResetEdgeState clears internal CPU edge-tracking state without modifying caller-owned map slices.
+func (m *Machine) ResetEdgeState() {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.CPU.ResetEdgeState()
+}
+
 // FlashBytes returns a snapshot copy of the in-memory SPI NOR flash array.
 func (m *Machine) FlashBytes() []byte {
 	m.stateMu.Lock()

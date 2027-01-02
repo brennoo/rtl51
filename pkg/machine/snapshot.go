@@ -66,9 +66,10 @@ func (m *Machine) Snapshot() *Snapshot {
 }
 
 // Restore restores s into m in place, preserving all wiring (hooks, callbacks, code
-// window pointers, egressSink, pcap, tracer, SerialOut). It validates compatibility
-// before mutating any state, clears pending Schedule events, and resets any attached
-// UnsupportedTracker so prior hits cannot leak across iterations.
+// window pointers, egressSink, pcap, tracer, SerialOut, edge-map slices). It validates
+// compatibility before mutating any state, clears pending Schedule events, resets CPU
+// edge state, and resets any attached UnsupportedTracker so prior hits cannot leak across
+// iterations.
 func (m *Machine) Restore(s *Snapshot) error {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()

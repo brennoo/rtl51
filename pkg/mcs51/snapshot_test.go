@@ -65,7 +65,7 @@ func TestCPUSnapshotRestore(t *testing.T) {
 	c.int1Low = false
 	c.pfiPin = false
 	c.halted = false
-	c.pendingReset = true
+	c.postStep |= postStepReset
 	c.lastStep = StepResult{Executed: true, PC: 0x5555}
 	c.stepFaults = FaultReservedOpcode
 	c.stepIRQTaken = true
@@ -81,7 +81,7 @@ func TestCPUSnapshotRestore(t *testing.T) {
 	if got := cpuStateDigest(c); got != wantDigest {
 		t.Fatalf("post-Restore digest mismatch: got %x, want %x", got, wantDigest)
 	}
-	if c.pendingReset || c.lastStep != (StepResult{}) || c.stepFaults != 0 || c.stepIRQTaken || c.stepIRQVector != 0 {
+	if (c.postStep&postStepReset) != 0 || c.lastStep != (StepResult{}) || c.stepFaults != 0 || c.stepIRQTaken || c.stepIRQVector != 0 {
 		t.Fatal("Restore did not clear transient step/reset state")
 	}
 	// Verify hooks, stepHook, and code window wiring were preserved.

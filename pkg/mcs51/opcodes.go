@@ -506,16 +506,19 @@ func (c *CPU) Step() uint32 {
 	c.inStep = false
 
 	c.Cycles += uint64(cyc)
-	if c.pendingReset {
-		faults := c.stepFaults
-		c.pendingReset = false
-		c.resetNow()
-		dt := uint32(c.Cycles - before)
-		if track {
-			c.stepFaults = faults
-			c.finishStep(dt, startPC, startBank, op, true)
+	if c.postStep != 0 {
+		if (c.postStep & postStepReset) != 0 {
+			faults := c.stepFaults
+			c.postStep &^= postStepReset
+			c.resetNow()
+			dt := uint32(c.Cycles - before)
+			if track {
+				c.stepFaults = faults
+				c.finishStep(dt, startPC, startBank, op, true)
+			}
+			return dt
 		}
-		return dt
+		c.recordEdgeOp(op)
 	}
 	c.stepTimersAndInterrupts(cyc, preFlags, enMask)
 	dt := uint32(c.Cycles - before) // includes the vectoring LCALL when an interrupt was taken

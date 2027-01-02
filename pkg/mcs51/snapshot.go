@@ -43,8 +43,8 @@ func (c *CPU) Snapshot() *Snapshot {
 	}
 }
 
-// Restore copies s back into c and clears transient step-observer/reset flags,
-// leaving all hooks, callbacks, code windows, and step-hook wiring untouched.
+// Restore copies s back into c and clears transient step-observer/reset flags and edge state,
+// leaving all hooks, callbacks, code windows, step-hook wiring, and edge-map slices untouched.
 func (c *CPU) Restore(s *Snapshot) error {
 	if s == nil {
 		return errors.New("mcs51: cannot restore nil snapshot")
@@ -63,10 +63,11 @@ func (c *CPU) Restore(s *Snapshot) error {
 	c.int1Low = s.int1Low
 	c.pfiPin = s.pfiPin
 	c.halted = s.halted
-	c.pendingReset = false
+	c.postStep &^= postStepReset
 	c.lastStep = StepResult{}
 	c.stepFaults = 0
 	c.stepIRQTaken = false
 	c.stepIRQVector = 0
+	c.ResetEdgeState()
 	return nil
 }
