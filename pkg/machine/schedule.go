@@ -29,6 +29,19 @@ type InputEvent struct {
 	Data  []byte
 }
 
+func (m *Machine) clearScheduleLocked() {
+	clear(m.schedule)
+	m.schedule = m.schedule[:0]
+	m.schedHead = 0
+}
+
+// ClearSchedule drops all pending scheduled input events without altering guest state.
+func (m *Machine) ClearSchedule() {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.clearScheduleLocked()
+}
+
 // Schedule appends cycle-keyed input events to be applied inside StepBatch and StepUntilCycle.
 // Events with equal Cycle values execute in FIFO insertion order. Scheduled events survive
 // guest-initiated soft resets.

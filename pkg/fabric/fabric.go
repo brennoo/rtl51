@@ -38,6 +38,10 @@ type Callbacks struct {
 // Constructor instantiates a switchcore Fabric implementation for a chip family.
 type Constructor func(cfg Config, cb Callbacks) (Fabric, error)
 
+// Snapshot is an opaque, immutable capture of a Fabric's volatile state returned by Fabric.Snapshot
+// and accepted by Fabric.Restore on a Fabric of the same chip family and topology.
+type Snapshot any
+
 // Fabric is the switchcore ASIC + NIC + forwarding contract implemented by each chip family.
 type Fabric interface {
 	Topology() Topology
@@ -71,6 +75,18 @@ type Fabric interface {
 	CountRXDrop(port uint8)
 	CountTXDrop(port uint8)
 	WriteStateHash(h hash.Hash)
+	Snapshot() Snapshot
+	Restore(s Snapshot) error
+}
+
+// RestoreMapU32U16 replaces the entries in *dst with src while reusing *dst's map storage when non-nil.
+func RestoreMapU32U16(dst *map[uint32]uint16, src map[uint32]uint16) {
+	if *dst == nil {
+		*dst = make(map[uint32]uint16, len(src))
+	} else {
+		clear(*dst)
+	}
+	maps.Copy(*dst, src)
 }
 
 // WriteSortedMapU32U16 writes a length-prefixed map to h in deterministic ascending key order.

@@ -181,6 +181,8 @@ func (f *fakeClockFabric) CountTX(uint8, []byte)                       {}
 func (f *fakeClockFabric) CountRXDrop(uint8)                           {}
 func (f *fakeClockFabric) CountTXDrop(uint8)                           {}
 func (f *fakeClockFabric) WriteStateHash(hash.Hash)                    {}
+func (f *fakeClockFabric) Snapshot() fabric.Snapshot                   { return nil }
+func (f *fakeClockFabric) Restore(fabric.Snapshot) error               { return nil }
 
 func TestDynamicClockFractionalAccumulator(t *testing.T) {
 	// NOP; NOP; SJMP $-2 -> cycles per Step() = 1, 1, 3 (or simple NOP loop: 0x00, 0x00, ...).

@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"hash"
 	"math/bits"
+	"sync/atomic"
 
 	"github.com/brennoo/rtl51/pkg/mcs51"
 )
+
+var nextFlashSnapID atomic.Uint64
 
 // DW8051 SPI Flash controller SFR addresses.
 const (
@@ -105,7 +108,10 @@ type FlashController struct {
 	nvStatusReg3 byte
 	volSRWriteEn bool
 	busyUntil    uint64
-	pageStatus   []uint8 // lazy 4 KB page cache: 0=unknown, 1=programmed, 2=erased (not hashed)
+	pageStatus   []uint8  // lazy 4 KB page cache: 0=unknown, 1=programmed, 2=erased (not hashed)
+	dirtyPages   []uint64 // 1 bit per 4 KB page modified since Snapshot (not hashed)
+	dirtyAny     bool
+	baseSnapID   uint64
 	Unsupported  UnsupportedReporter
 	Tracer       *Tracer
 }
@@ -506,7 +512,7 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 				}
 			}
 			if wrote {
-				fc.invalidatePages(int(pageBase), 256)
+				fc.markPagesModified(int(pageBase), 256)
 				fc.startBusy(cpu, flashBusyProgramCycles)
 			} else {
 				fc.StatusReg &^= sr1WEL
@@ -684,8 +690,8 @@ func (fc *FlashController) PageErased(page int) bool {
 	return true
 }
 
-func (fc *FlashController) invalidatePages(base, n int) {
-	if len(fc.pageStatus) == 0 || n <= 0 || base >= len(fc.Data) {
+func (fc *FlashController) markPagesModified(base, n int) {
+	if n <= 0 || base >= len(fc.Data) {
 		return
 	}
 	if base < 0 {
@@ -697,9 +703,37 @@ func (fc *FlashController) invalidatePages(base, n int) {
 	}
 	first := base >> 12
 	last := min(base+n-1, len(fc.Data)-1) >> 12
-	if first < len(fc.pageStatus) {
+	if len(fc.pageStatus) > 0 && first < len(fc.pageStatus) {
 		clear(fc.pageStatus[first:min(last+1, len(fc.pageStatus))])
 	}
+	numPages := (len(fc.Data) + 0xFFF) >> 12
+	wantWords := (numPages + 63) >> 6
+	if len(fc.dirtyPages) < wantWords {
+		grown := make([]uint64, wantWords)
+		copy(grown, fc.dirtyPages)
+		fc.dirtyPages = grown
+	}
+	for p := first; p <= last; p++ {
+		fc.dirtyPages[p>>6] |= 1 << (uint(p) & 63)
+	}
+	fc.dirtyAny = true
+}
+
+// DirtyPages returns the sorted 4 KB flash page indices modified since creation or the last Snapshot/Restore.
+// Returns nil with zero allocations when no pages are dirty.
+func (fc *FlashController) DirtyPages() []int {
+	if fc == nil || !fc.dirtyAny {
+		return nil
+	}
+	var pages []int
+	for w, mask := range fc.dirtyPages {
+		for mask != 0 {
+			b := bits.TrailingZeros64(mask)
+			pages = append(pages, (w<<6)+b)
+			mask &= mask - 1
+		}
+	}
+	return pages
 }
 
 // erase sets n bytes from base to 0xFF, clipped to the flash size. It needs Write Enable and enters BUSY.
@@ -720,7 +754,7 @@ func (fc *FlashController) erase(cpu *mcs51.CPU, base, n int, busyCycles uint64)
 	for idx := base; idx < end; idx++ {
 		fc.Data[idx] = 0xFF
 	}
-	fc.invalidatePages(base, end-base)
+	fc.markPagesModified(base, end-base)
 	fc.startBusy(cpu, busyCycles)
 }
 
