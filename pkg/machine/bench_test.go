@@ -9,6 +9,7 @@ import (
 	"github.com/brennoo/rtl51/pkg/firmware"
 	"github.com/brennoo/rtl51/pkg/machine"
 	"github.com/brennoo/rtl51/pkg/mcs51"
+	"github.com/brennoo/rtl51/pkg/soc"
 )
 
 func hotLoopFlashImage() []byte {
@@ -77,6 +78,74 @@ func BenchmarkMachineStepBatch(b *testing.B) {
 				m.StepBatch(batchSteps)
 			}
 			b.ReportMetric(float64(m.Cycles())/float64(b.N), "cycles/op")
+		})
+	}
+}
+
+func BenchmarkMachineRestore(b *testing.B) {
+	cases := []struct {
+		name      string
+		flashSize int
+		info      firmware.ImageInfo
+	}{
+		{
+			name:      "rtl837x-2MB",
+			flashSize: 0x200000,
+			info: firmware.ImageInfo{
+				Kind:           firmware.ImageKindFullUnmanaged,
+				ChipFamily:     chip.FamilyRTL837x,
+				ExpectedChipID: chip.IDRTL8373,
+			},
+		},
+		{
+			name:      "rtl8367-512KB",
+			flashSize: 0x80000,
+			info: firmware.ImageInfo{
+				Profile:        firmware.ProfileTPLinkEasySmart,
+				Kind:           firmware.ImageKindFullManaged,
+				ChipFamily:     chip.FamilyRTL8367,
+				ExpectedChipID: uint32(rtl8367.ChipIDRTL8370B),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		raw := bytes.Repeat([]byte{0xFF}, tc.flashSize)
+		raw[0], raw[1] = 0x00, 0x40
+		raw[2], raw[3] = 0x80, 0xFE
+
+		b.Run(tc.name+"/clean", func(b *testing.B) {
+			m, err := machine.New(raw, tc.info, machine.Options{})
+			if err != nil {
+				b.Fatalf("machine.New: %v", err)
+			}
+			snap := m.Snapshot()
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := m.Restore(snap); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+
+		b.Run(tc.name+"/dirty-1-page", func(b *testing.B) {
+			m, err := machine.New(raw, tc.info, machine.Options{})
+			if err != nil {
+				b.Fatalf("machine.New: %v", err)
+			}
+			snap := m.Snapshot()
+			b.ReportAllocs()
+			for b.Loop() {
+				m.Flash.StatusReg = 0x02 // WEL
+				m.CPU.SetRawSFR(soc.SFR_FLASH_TCONF, 0x09)
+				m.CPU.SetRawSFR(soc.SFR_FLASH_CMD, soc.SPICmdPageProgram)
+				m.CPU.SetRawSFR(soc.SFR_FLASH_ADDR8, 0x50)
+				m.CPU.SetRawSFR(soc.SFR_FLASH_DATA0, 0x5A)
+				m.CPU.WriteDirect(soc.SFR_FLASH_EXEC, 0x04)
+				if err := m.Restore(snap); err != nil {
+					b.Fatal(err)
+				}
+			}
 		})
 	}
 }
